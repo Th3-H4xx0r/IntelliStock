@@ -223,20 +223,28 @@ nonisolated enum LiveEquityGeometry {
 
 /// The position card's range move (`_rangePct`) and direction (`_isUp`).
 nonisolated enum LivePositionMath {
-    static func rangePct(_ hist: [HistPoint]) -> Double {
+    /// What the move is measured from: the previous close when the server
+    /// sent one (1D), else the range's first bar.
+    private static func start(_ hist: [HistPoint], _ previousClose: Double?) -> Double {
+        if let previousClose, previousClose > 0 { return previousClose }
+        return hist[0].value
+    }
+
+    static func rangePct(_ hist: [HistPoint], previousClose: Double? = nil) -> Double {
         guard hist.count >= 2 else { return 0 }
-        let start = hist[0].value
+        let start = start(hist, previousClose)
         if start == 0 { return 0 }
         return (hist[hist.count - 1].value - start) / start * 100
     }
 
-    static func isUp(_ hist: [HistPoint], unrealizedPnl: Double?) -> Bool {
+    static func isUp(_ hist: [HistPoint], unrealizedPnl: Double?, previousClose: Double? = nil) -> Bool {
         if hist.count < 2 { return (unrealizedPnl ?? 0) >= 0 }
-        return hist[hist.count - 1].value >= hist[0].value
+        return hist[hist.count - 1].value >= start(hist, previousClose)
     }
 
     /// `+1.23%  1D` / `-0.50%  1W`.
-    static func rangeText(_ hist: [HistPoint], range: String, unrealizedPnl: Double?) -> String {
-        "\(isUp(hist, unrealizedPnl: unrealizedPnl) ? "+" : "")\(dartToStringAsFixed(rangePct(hist), 2))%  \(range)"
+    static func rangeText(_ hist: [HistPoint], range: String, unrealizedPnl: Double?, previousClose: Double? = nil) -> String {
+        let up = isUp(hist, unrealizedPnl: unrealizedPnl, previousClose: previousClose)
+        return "\(up ? "+" : "")\(dartToStringAsFixed(rangePct(hist, previousClose: previousClose), 2))%  \(range)"
     }
 }

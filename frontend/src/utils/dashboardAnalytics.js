@@ -40,6 +40,17 @@ export function pctChangeOf(values) {
 }
 
 /**
+ * A 1D series led by the previous close, so first-to-last is the day's change
+ * as brokers quote it (previous close to now), not open to now. Unchanged when
+ * the previous close is unknown.
+ */
+export function anchorAtPreviousClose(values, previousClose) {
+  const prev = Number(previousClose)
+  if (!values || previousClose == null || !Number.isFinite(prev) || prev <= 0) return values
+  return [prev, ...values]
+}
+
+/**
  * Largest holding's weight (0-100), position count, Herfindahl index (0-1)
  * and a 0-100 diversification score (100 = perfectly even).
  */

@@ -21,6 +21,8 @@ nonisolated struct LiveTradingState: Hashable, Sendable {
     var notRunning = false
     var equityHistory: PortfolioHistory?
     var positionHistoricals: [String: [HistPoint]] = [:]
+    /// Symbol → previous close, sent with the 1D range only.
+    var positionPreviousClose: [String: Double] = [:]
     var currentRange = "1D"
     var commandToast: CommandToast?
     var fetchError: String?
@@ -187,10 +189,11 @@ final class LiveTradingModel {
         if symbols.isEmpty { return }
         let range = prev.currentRange
         do {
-            let hist = try await repository().symbolHistoricals(symbols, range)
+            let hist = try await repository().symbolHistory(symbols, range)
             guard state.value?.currentRange == range else { return }
             update {
-                $0.positionHistoricals = hist
+                $0.positionHistoricals = hist.points
+                $0.positionPreviousClose = hist.previousClose
                 $0.positionHistoricalsRange = range
             }
         } catch {}
