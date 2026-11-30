@@ -28,6 +28,7 @@ from strategy_lab import (  # noqa: E402
     bars_for,
     decide,
     decision_slot,
+    hold_overlay_units,
     last_price,
     mode_of,
     strategy_lab_universe,
@@ -139,12 +140,20 @@ class StrategyLab:
                 cash = max(cash, float(bp))
         except (AttributeError, TypeError):
             pass
+        if lab_mode == "noise_momentum" and nav > 0:
+            held = {str(s).strip().upper(): float(q or 0.0) * float(eff.get(str(s).strip().upper()) or 0.0) / nav
+                    for s, q in positions.items()}
+            targets = hold_overlay_units(targets, held, cfg)
         # targets_to_orders skips a top-up smaller than the drift band when the
-        # position exists; once idle cash exceeds the band, trade the whole
-        # book to target with no band, once (strategy_ht's fix for stranded cash).
+        # position exists; once cash beyond what the targets mean to leave idle
+        # exceeds the band, trade the whole book to target with no band, once
+        # (strategy_ht's fix for stranded cash). The intended cash matters
+        # here: the intraday overlay and the trend sleeves leave cash on
+        # purpose, and topping it up would churn the book every slot.
         order_cfg = cfg
         band = float(cfg.get("core_band_pct", 0.05) or 0.0)
-        if nav > 0 and cash / nav > band:
+        intended_cash = max(0.0, 1.0 - sum(float(w) for w in targets.values()))
+        if nav > 0 and cash / nav - intended_cash > band:
             order_cfg = {**cfg, "core_band_pct": 0.0}
         decisions, sizes = targets_to_orders(
             targets, nav=nav, positions=positions, prices=eff, cash=cash,

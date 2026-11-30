@@ -631,6 +631,28 @@ def overlay_targets(direction: int, exposure: float, cfg) -> dict:
     return targets
 
 
+def hold_overlay_units(targets: dict, held_weights: dict, cfg) -> dict:
+    """While the overlay keeps its direction, keep the units bought at entry.
+
+    The paper (and the red-team loop) trades only when the signal changes:
+    a long stays the same number of shares until it is stopped or flattened.
+    Re-targeting the drifted weight at every 30-minute slot would add trades
+    the rule does not make. Applies only when the overlay leg wanted is the
+    leg held; a flip, an exit or a fresh entry is traded to target. The core
+    is never frozen.
+    """
+    core = _s(cfg, "noise_core_symbol")
+    legs = {_s(cfg, "noise_long_symbol"), _s(cfg, "noise_short_symbol")} - {"", core}
+    want = {s for s, w in (targets or {}).items() if s in legs and w > 0}
+    have = {s for s, w in (held_weights or {}).items() if s in legs and w > 0}
+    if not want or want != have:
+        return dict(targets or {})
+    out = dict(targets)
+    for s in want:
+        out[s] = float(held_weights[s])
+    return out
+
+
 # ── ibs_overlay ───────────────────────────────────────────────────────────
 
 def ibs_value(bars) -> float:

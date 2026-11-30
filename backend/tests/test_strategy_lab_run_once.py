@@ -228,6 +228,26 @@ def test_a_reversal_funds_the_inverse_leg_from_the_pending_sell():
     assert out["_nexus_position_sizes"]["SQQQ"]["buy_cash"] > 3000.0
 
 
+def test_a_held_long_is_not_rebalanced_while_the_signal_stays_long():
+    # 10:30 is still long; TQQQ has drifted to 70% of NAV against a ~64% target.
+    # The paper trades only on a signal change, so the units bought at entry stay.
+    emu = FakeEmulator(cash=3000.0, positions={"TQQQ": 140.0})
+    assert run(cfg(), at(TODAY, "10:30"), noise_data(), emu=emu) == {}
+
+
+def test_intended_cash_does_not_trigger_the_idle_cash_top_up():
+    # trend_sleeve with both sleeves off holds 90% SPY and 10% cash by design;
+    # SPY at 88% is inside the drift band and must not be topped up
+    days = sessions_from(date(2026, 6, 1), 60)
+    data = {"SPY": [b for d in days for b in day_bars(d, open_px=500.0)],
+            "IBIT": [b for i, d in enumerate(days) for b in day_bars(d, open_px=60.0 - 0.1 * i)],
+            "ETHA": [b for i, d in enumerate(days) for b in day_bars(d, open_px=30.0 - 0.1 * i)]}
+    emu = FakeEmulator(cash=1200.0, positions={"SPY": 17.6})
+    out = run(cfg(mode="trend_sleeve"), at(days[-1], "15:45"), data, emu=emu,
+              prices={"SPY": 500.0, "IBIT": 54.1, "ETHA": 24.1})
+    assert out == {}
+
+
 def test_holiday_slot_is_refused_and_remembered(capsys):
     cache = {}
     holiday = date(2026, 11, 26)

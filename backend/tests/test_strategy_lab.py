@@ -18,6 +18,7 @@ from strategy_lab import (  # noqa: E402
     decide,
     decision_slot,
     easter_sunday,
+    hold_overlay_units,
     ibs_targets,
     ibs_value,
     month_end_contains,
@@ -271,6 +272,20 @@ def test_overlay_targets_map_exposure_onto_the_leveraged_legs():
     assert overlay_targets(0, 3.0, core) == {"SPY": 0.5}
     plain = cfg(noise_long_symbol="QQQ", noise_long_leverage=1.0)
     assert overlay_targets(1, 2.5, plain) == {"QQQ": 1.0}
+
+
+def test_hold_overlay_units_keeps_the_entry_size_while_the_direction_holds():
+    c = cfg()
+    # still long: keep the TQQQ actually held, whatever it has drifted to
+    assert hold_overlay_units({"TQQQ": 0.64}, {"TQQQ": 0.70}, c) == {"TQQQ": 0.70}
+    # a flip, an exit or a fresh entry is traded to target
+    assert hold_overlay_units({"SQQQ": 0.64}, {"TQQQ": 0.70}, c) == {"SQQQ": 0.64}
+    assert hold_overlay_units({}, {"TQQQ": 0.70}, c) == {}
+    assert hold_overlay_units({"TQQQ": 0.64}, {}, c) == {"TQQQ": 0.64}
+    # the core is never frozen
+    core = cfg(noise_core_symbol="SPY", noise_core_weight=0.5)
+    assert hold_overlay_units({"SPY": 0.5, "TQQQ": 0.4}, {"SPY": 0.4, "TQQQ": 0.45}, core) == {
+        "SPY": 0.5, "TQQQ": 0.45}
 
 
 # ── noise_momentum: decisions through the slot clock ──────────────────────
