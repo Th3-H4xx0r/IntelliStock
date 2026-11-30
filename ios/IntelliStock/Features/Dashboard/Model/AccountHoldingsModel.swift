@@ -289,12 +289,20 @@ nonisolated struct HoldingRowPnl: Equatable, Sendable {
     let abs: Double
     let pct: Double
 
-    /// Daily is derived from the 1D sparkline (previous close → now); Total is
-    /// the lifetime unrealized P&L.
+    /// Daily is the broker's own figure for today when it reports one (it
+    /// counts shares bought today from their cost, so the rows add up to the
+    /// account's day), else derived from the 1D sparkline (previous close →
+    /// now); Total is the lifetime unrealized P&L.
     init(position p: AccountPosition, spark: [Double]?, mode: HoldingsPnlMode) {
         let daily = mode == .daily
         var ratio: Double?
         if let s = spark, s.count >= 2, s[0] != 0 { ratio = s[s.count - 1] / s[0] }
+        if daily, let dayPnl = p.dayPnl {
+            hasPnl = true
+            abs = dayPnl
+            pct = p.dayPnlPct ?? ratio.map { ($0 - 1) * 100 } ?? 0
+            return
+        }
         hasPnl = !daily || ratio != nil
         abs = daily ? (ratio.map { p.marketValue * (1 - 1 / $0) } ?? 0) : p.unrealizedPnl
         pct = daily ? (ratio.map { ($0 - 1) * 100 } ?? 0) : p.unrealizedPnlPct

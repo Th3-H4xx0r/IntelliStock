@@ -54,6 +54,8 @@ export async function loadPositions(brokerageId) {
       unrealizedPnlPct: Number(p.unrealizedPnlPct) || 0,
       lastPrice: n(p.lastPrice),
       avgEntryPrice: n(p.avgEntryPrice),
+      dayPnl: n(p.dayPnl),
+      dayPnlPct: n(p.dayPnlPct),
     })),
   }
 }

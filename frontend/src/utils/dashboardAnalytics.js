@@ -126,8 +126,14 @@ export function aggregateBySector(valueBySymbol, sectorBySymbol) {
  */
 export function holdingPnl(position, spark, mode) {
   if (mode !== 'daily') return { hasPnl: true, abs: position.unrealizedPnl, pct: position.unrealizedPnlPct }
-  if (!spark || spark.length < 2 || spark[0] === 0) return { hasPnl: false, abs: 0, pct: 0 }
-  const ratio = spark[spark.length - 1] / spark[0]
+  const ratio = spark && spark.length >= 2 && spark[0] !== 0 ? spark[spark.length - 1] / spark[0] : null
+  // The broker's own figure for today, when it reports one: it counts shares
+  // bought today from their cost, so the rows add up to the account's day.
+  if (position.dayPnl != null && Number.isFinite(position.dayPnl)) {
+    const pct = position.dayPnlPct ?? (ratio != null ? (ratio - 1) * 100 : 0)
+    return { hasPnl: true, abs: position.dayPnl, pct }
+  }
+  if (ratio == null) return { hasPnl: false, abs: 0, pct: 0 }
   return { hasPnl: true, abs: position.marketValue * (1 - 1 / ratio), pct: (ratio - 1) * 100 }
 }
 

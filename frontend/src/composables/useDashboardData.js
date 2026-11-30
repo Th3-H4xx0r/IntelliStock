@@ -68,6 +68,8 @@ export function useAccountHoldings(brokerageId) {
             unrealizedPnlPct: Number(p.unrealizedPnlPct) || 0,
             lastPrice: p.lastPrice == null ? null : Number(p.lastPrice),
             avgEntryPrice: p.avgEntryPrice == null ? null : Number(p.avgEntryPrice),
+            dayPnl: p.dayPnl == null ? null : Number(p.dayPnl),
+            dayPnlPct: p.dayPnlPct == null ? null : Number(p.dayPnlPct),
           })),
       }
     } catch {
