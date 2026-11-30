@@ -149,9 +149,14 @@ DEFAULTS = {
     # the backtest engine honours a wider cap for a lane that sets BOTH keys.
     "broker_max_single_position_pct": 1.0,
     "honour_single_position_cap": True,
-    # Size a buy against this bar's own funding sell (the emulator's pending-
-    # sell credit, 0.95 haircut); without it every swap spends a bar in cash.
+    # Same-tick funding: a swap's buy is paid for by its own sell, which only
+    # fills at the next quote. Both flags are needed, as on the swing lab
+    # (scripts/swing_lab_setup.py): the first lets the emulator count the
+    # submitted sell (0.95 haircut), the second lets the broker's backtest buy
+    # gate count it (broker.py _scp_bt); without it the gate clamps the buy to
+    # raw cash. The wrapper sizes the buy off 0.95 x the sell's proceeds.
     "backtest_credit_pending_sell_proceeds": True,
+    "backtest_credit_sell_proceeds_enabled": True,
 }
 
 

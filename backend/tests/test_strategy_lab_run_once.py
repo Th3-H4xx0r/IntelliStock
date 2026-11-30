@@ -219,13 +219,14 @@ def test_flatten_at_15_45_sells_the_whole_leg_with_the_etf_intent():
     assert out["_nexus_sell_enforcement"] == ["TQQQ"]
 
 
-def test_a_reversal_funds_the_inverse_leg_from_the_pending_sell():
-    # long TQQQ, no cash; the 12:00 signal is short: sell TQQQ, buy SQQQ off the credit
-    emu = FakeEmulator(cash=0.0, positions={"TQQQ": 130.0}, pending_credit=0.0)
-    emu.get_buying_power = lambda reserved=0.0, *, prices=None: 0.95 * 130.0 * 50.0
+def test_a_reversal_funds_the_inverse_leg_from_its_own_sell():
+    # long TQQQ, no cash; the 12:00 signal is short: sell TQQQ, buy SQQQ. Like
+    # the real emulator, buying power does not yet hold the unsubmitted sell.
+    emu = FakeEmulator(cash=0.0, positions={"TQQQ": 130.0})
     out = run(cfg(), at(TODAY, "12:00"), noise_data(), emu=emu)
     assert out.get("TQQQ") == -1 and out.get("SQQQ") == 1
-    assert out["_nexus_position_sizes"]["SQQQ"]["buy_cash"] > 3000.0
+    nav = 130.0 * 50.0
+    assert 0.6 * nav < out["_nexus_position_sizes"]["SQQQ"]["buy_cash"] < 0.7 * nav
 
 
 def test_a_held_long_is_not_rebalanced_while_the_signal_stays_long():
@@ -272,15 +273,40 @@ def ibs_day(d, signal_close):
     return day_bars(d, closes=closes, open_px=500.0)
 
 
-def test_ibs_swap_sells_a_quarter_of_spy_and_buys_upro_off_the_credit():
+def test_ibs_swap_sells_a_quarter_of_spy_and_buys_upro_off_that_sale():
     d1 = sessions_from(date(2026, 9, 8), 1)[0]
     emu = FakeEmulator(cash=0.0, positions={"SPY": 20.0})
-    emu.get_buying_power = lambda reserved=0.0, *, prices=None: 0.95 * 2500.0
-    out = run(cfg(mode="ibs_overlay"), at(d1, "15:45"), {"SPY": ibs_day(d1, 496.0)}, emu=emu)
+    out = run(cfg(mode="ibs_overlay"), at(d1, "15:45"), {"SPY": ibs_day(d1, 496.0)}, emu=emu,
+              prices=dict(PRICES, SPY=500.0))
     assert out.get("SPY") == -1
     assert out["_nexus_position_sizes"]["SPY"]["sell_fraction"] == pytest.approx(0.25)
     assert out.get("UPRO") == 1
-    assert 2000.0 < out["_nexus_position_sizes"]["UPRO"]["buy_cash"] <= 2375.0
+    # 95% of the $2,500 sale, less the 0.6% cost haircut
+    assert out["_nexus_position_sizes"]["UPRO"]["buy_cash"] == pytest.approx(0.95 * 2500.0 * 0.994, rel=1e-6)
+
+
+def test_without_the_broker_gate_flag_a_swap_buys_only_from_cash():
+    """broker.py's backtest buy gate counts a same-tick sale only with
+    backtest_credit_sell_proceeds_enabled; sizing past it would be clamped."""
+    d1 = sessions_from(date(2026, 9, 8), 1)[0]
+    emu = FakeEmulator(cash=0.0, positions={"SPY": 20.0})
+    out = run(cfg(mode="ibs_overlay", backtest_credit_sell_proceeds_enabled=False), at(d1, "15:45"),
+              {"SPY": ibs_day(d1, 496.0)}, emu=emu, prices=dict(PRICES, SPY=500.0))
+    assert out.get("SPY") == -1 and "UPRO" not in out
+
+
+def test_the_swap_is_funded_against_the_real_emulator():
+    from portfolio_emulator import PortfolioEmulator
+    d1 = sessions_from(date(2026, 9, 8), 1)[0]
+    emu = PortfolioEmulator(initial_cash=100000.0)
+    emu.credit_pending_sell_proceeds = True
+    assert emu.buy("SPY", 198.0, 500.0)              # ~99% of NAV in SPY, ~$900 cash
+    nav = emu.get_portfolio_value({"SPY": 500.0})
+    out = run(cfg(mode="ibs_overlay"), at(d1, "15:45"), {"SPY": ibs_day(d1, 496.0)}, emu=emu,
+              prices=dict(PRICES, SPY=500.0))
+    assert out.get("SPY") == -1 and out.get("UPRO") == 1
+    # without the same-tick credit this buy was $766 (the cash on hand)
+    assert out["_nexus_position_sizes"]["UPRO"]["buy_cash"] > 0.23 * nav
 
 
 def test_ibs_no_signal_with_the_core_held_is_no_churn():
@@ -292,8 +318,9 @@ def test_ibs_no_signal_with_the_core_held_is_no_churn():
 def test_calendar_month_end_rotates_into_the_overlay_book():
     d = date(2026, 10, 27)
     emu = FakeEmulator(cash=0.0, positions={"SPY": 20.0})
-    emu.get_buying_power = lambda reserved=0.0, *, prices=None: 0.95 * 10000.0
     out = run(cfg(mode="calendar_overlay"), at(d, "15:45"), {"SPY": day_bars(d, open_px=500.0)}, emu=emu)
     assert out.get("SPY") == -1 and out["_nexus_position_sizes"]["SPY"]["sell_fraction"] == 1.0
-    assert out.get("SSO") == 1 and out.get("TMF") == 1
+    assert out.get("SSO") == 1 and out.get("TMF") == 1 and out.get("BIL") == 1
+    sizes = out["_nexus_position_sizes"]
+    assert sizes["SSO"]["buy_cash"] == pytest.approx(5000.0) and sizes["TMF"]["buy_cash"] == pytest.approx(3300.0)
     assert out["_nexus_discovered"] == ["BIL", "SPY", "SSO", "TMF"]

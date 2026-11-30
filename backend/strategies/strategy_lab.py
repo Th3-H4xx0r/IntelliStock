@@ -1,4 +1,4 @@
-# INTELLISTOCK_SCHEMA: {"strategy": "strategy_lab", "weight": 1.0, "execution_position": 10, "decision_phase": "pre", "execution_scope": "run_once", "conditions": {}, "config": {"strategy_lab_enabled": false, "mode": "noise_momentum", "rth_open": "09:30", "rth_close": "16:00", "early_close": "13:00", "use_nyse_rules": true, "calendar_symbol": "SPY", "noise_signal_symbol": "QQQ", "noise_lookback_sessions": 14, "noise_band_mult": 1.0, "noise_gap_adjust": true, "noise_vwap_stop": true, "noise_vwap_price": "typical", "noise_first_decision": "10:00", "noise_last_decision": "15:30", "noise_step_minutes": 30, "noise_flatten_time": "15:45", "noise_vol_target": 0.02, "noise_vol_lookback_sessions": 14, "noise_max_leverage": 4.0, "noise_long_symbol": "TQQQ", "noise_long_leverage": 3.0, "noise_short_symbol": "SQQQ", "noise_short_leverage": 3.0, "noise_overlay_weight": 1.0, "noise_core_symbol": "", "noise_core_weight": 0.0, "ibs_signal_symbol": "SPY", "ibs_core_symbol": "SPY", "ibs_core_weight": 1.0, "ibs_swap_symbol": "UPRO", "ibs_swap_fraction": 0.25, "ibs_threshold": 0.2, "ibs_signal_time": "15:45", "ibs_unswap_at": "signal", "ibs_unswap_time": "09:45", "cal_decision_time": "15:45", "cal_base_book": {"SPY": 1.0}, "cal_windows": [{"name": "treasury_month_end", "type": "month_end", "enabled": true, "last_n_sessions": 3, "book": {"SSO": 0.5, "TMF": 0.33, "BIL": 0.17}}, {"name": "pre_fomc", "type": "dates", "enabled": false, "dates": "fomc", "lead_sessions": 1, "book": {"SSO": 1.0}}], "trend_decision_time": "15:45", "trend_base_book": {"SPY": 0.9}, "trend_sleeves": [{"symbol": "IBIT", "weight": 0.05, "sma_sessions": 50}, {"symbol": "ETHA", "weight": 0.05, "sma_sessions": 50}], "trend_off_symbol": "", "trend_use_intraday_price": true, "core_band_pct": 0.05, "min_order_usd": 50.0, "cost_haircut_pct": 0.006, "broker_max_single_position_pct": 1.0, "honour_single_position_cap": true, "backtest_credit_pending_sell_proceeds": true}}
+# INTELLISTOCK_SCHEMA: {"strategy": "strategy_lab", "weight": 1.0, "execution_position": 10, "decision_phase": "pre", "execution_scope": "run_once", "conditions": {}, "config": {"strategy_lab_enabled": false, "mode": "noise_momentum", "rth_open": "09:30", "rth_close": "16:00", "early_close": "13:00", "use_nyse_rules": true, "calendar_symbol": "SPY", "noise_signal_symbol": "QQQ", "noise_lookback_sessions": 14, "noise_band_mult": 1.0, "noise_gap_adjust": true, "noise_vwap_stop": true, "noise_vwap_price": "typical", "noise_first_decision": "10:00", "noise_last_decision": "15:30", "noise_step_minutes": 30, "noise_flatten_time": "15:45", "noise_vol_target": 0.02, "noise_vol_lookback_sessions": 14, "noise_max_leverage": 4.0, "noise_long_symbol": "TQQQ", "noise_long_leverage": 3.0, "noise_short_symbol": "SQQQ", "noise_short_leverage": 3.0, "noise_overlay_weight": 1.0, "noise_core_symbol": "", "noise_core_weight": 0.0, "ibs_signal_symbol": "SPY", "ibs_core_symbol": "SPY", "ibs_core_weight": 1.0, "ibs_swap_symbol": "UPRO", "ibs_swap_fraction": 0.25, "ibs_threshold": 0.2, "ibs_signal_time": "15:45", "ibs_unswap_at": "signal", "ibs_unswap_time": "09:45", "cal_decision_time": "15:45", "cal_base_book": {"SPY": 1.0}, "cal_windows": [{"name": "treasury_month_end", "type": "month_end", "enabled": true, "last_n_sessions": 3, "book": {"SSO": 0.5, "TMF": 0.33, "BIL": 0.17}}, {"name": "pre_fomc", "type": "dates", "enabled": false, "dates": "fomc", "lead_sessions": 1, "book": {"SSO": 1.0}}], "trend_decision_time": "15:45", "trend_base_book": {"SPY": 0.9}, "trend_sleeves": [{"symbol": "IBIT", "weight": 0.05, "sma_sessions": 50}, {"symbol": "ETHA", "weight": 0.05, "sma_sessions": 50}], "trend_off_symbol": "", "trend_use_intraday_price": true, "core_band_pct": 0.05, "min_order_usd": 50.0, "cost_haircut_pct": 0.006, "broker_max_single_position_pct": 1.0, "honour_single_position_cap": true, "backtest_credit_pending_sell_proceeds": true, "backtest_credit_sell_proceeds_enabled": true}}
 # INTELLISTOCK_DESCRIPTION: Strategy Lab (BACKTEST ONLY) — the hunt-3 rule-based strategies, chosen by config "mode": noise_momentum (QQQ noise-band intraday momentum held as TQQQ/SQQQ, flat by the close), ibs_overlay (SPY core, 25% swapped into UPRO overnight when IBS < 0.2 at 15:45), calendar_overlay (Treasury month-end and pre-FOMC overlay books) and trend_sleeve (sleeves held above their SMA). Refuses to run live.
 """Strategy Lab wrapper: broker contract, the backtest-only guard, order
 emission, cache row.
@@ -46,6 +46,11 @@ _SELL_INTENT = "etf_sell"
 calls that etf_sell (see strategies/strategy_xs.py)."""
 
 _CACHE_KEY = "_strategy_lab_last"
+
+_PENDING_SELL_CREDIT = 0.95
+"""Share of a same-tick sale a buy may spend: the emulator credits 95% of a
+sale at once (portfolio_emulator.SETTLED_SELL_PROCEEDS_FRACTION) and the
+broker's backtest buy gate lifts its ceiling by the same 95% (buy_ceiling)."""
 
 
 def _truthy(value) -> bool:
@@ -108,12 +113,13 @@ class StrategyLab:
 
         lab_mode = mode_of(cfg)
         decision = decide(cfg, data, current_time, slot)
-        cache[_CACHE_KEY] = {
+        row = {
             "slot": slot.key, "mode": lab_mode,
             "targets": dict(decision.targets or {}), "notes": list(decision.notes),
             "refused": decision.refused,
         }
         if decision.targets is None:
+            cache[_CACHE_KEY] = row
             _log(f"StrategyLab[{lab_mode}] {slot.key}: no trade — {decision.refused}", "yellow")
             return {}
 
@@ -155,9 +161,29 @@ class StrategyLab:
         intended_cash = max(0.0, 1.0 - sum(float(w) for w in targets.values()))
         if nav > 0 and cash / nav - intended_cash > band:
             order_cfg = {**cfg, "core_band_pct": 0.0}
+        owned = set(universe) | set(targets)
         decisions, sizes = targets_to_orders(
             targets, nav=nav, positions=positions, prices=eff, cash=cash,
-            config=order_cfg, owned=set(universe) | set(targets))
+            config=order_cfg, owned=owned)
+        # Same-tick funding. targets_to_orders sizes buys from the cash passed
+        # in, but this payload's own sells are submitted only after run_once
+        # returns, so neither cash nor buying power holds them yet: a 25%
+        # SPY->UPRO swap would sell $24k and buy $766 (strategy_pairs saw the
+        # same on BT 543938). With both credit flags on, the engine lets the
+        # buy spend 95% of the sale, so size it that way. Sells do not depend
+        # on cash, so the second pass sells exactly what the first did.
+        if (_truthy(cfg.get("backtest_credit_pending_sell_proceeds", False))
+                and _truthy(cfg.get("backtest_credit_sell_proceeds_enabled", False))):
+            qty = {str(s).strip().upper(): float(q or 0.0) for s, q in positions.items()}
+            proceeds = sum(float((sizes.get(s) or {}).get("sell_fraction") or 0.0)
+                           * qty.get(s, 0.0) * float(eff.get(s) or 0.0)
+                           for s, d in decisions.items() if d == -1)
+            if proceeds > 0:
+                decisions, sizes = targets_to_orders(
+                    targets, nav=nav, positions=positions, prices=eff,
+                    cash=cash + _PENDING_SELL_CREDIT * proceeds,
+                    config=order_cfg, owned=owned)
+        cache[_CACHE_KEY] = row
 
         _log(f"StrategyLab[{lab_mode}] {slot.key} | " + " | ".join(decision.notes)
              + " | targets=" + (", ".join(f"{s} {w:.1%}" for s, w in sorted(targets.items())) or "cash")

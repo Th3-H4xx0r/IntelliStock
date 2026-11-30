@@ -59,11 +59,26 @@ closing-auction print. Sells are submitted first and fill on the same quote.
 
 **(c) Settled cash.** Each equity sale credits 95% of its proceeds at once and
 withholds 5% for 24 hours (portfolio_emulator.py:124-127, 508-522). Buys are
-capped at spendable cash; a cash-starved order stays pending. There is a
-same-tick option: backtest_credit_pending_sell_proceeds. It is honoured for
-any run-once lane with weight > 0 (broker.py:3647), adds 0.95 x the
-submitted-but-unfilled sells to buying power, and is applied when the order is
-submitted. The lane sets it and sizes buys off get_buying_power, as HT does.
+capped at spendable cash; a cash-starved order stays pending.
+
+A same-tick sell can fund a buy, but only with two flags, both set in the
+document, as the swing lab does (scripts/swing_lab_setup.py):
+- backtest_credit_pending_sell_proceeds (broker.py:3647, any run-once lane
+  with weight > 0) lets the emulator count a submitted-but-unfilled sell at
+  0.95 in get_buying_power.
+- backtest_credit_sell_proceeds_enabled (broker.py:19341-19367, _scp_bt) lets
+  the broker's backtest buy gate lift its ceiling by 95% of the same-cycle
+  submitted sells. Without it the gate clamps a buy to raw get_cash().
+
+Neither credit exists while the lane is sizing, because its own sells are
+submitted only after run_once returns. So the lane sizes each buy off cash +
+0.95 x the proceeds of the sells in the same payload, as strategy_pairs does.
+Without that, a 25% SPY-to-UPRO swap sold $24k and bought $766 against the
+real PortfolioEmulator (a test now pins it).
+
+strategy_ht sets only the first flag and sizes off buying power before its
+sells exist, so its flips likely spend a bar in cash. That was not changed
+here.
 
 **(d) No margin, no shorting.** Confirmed. A buy above buying power is clamped
 or refused (portfolio_emulator.py:1207, 728). A sell is limited to the shares
@@ -95,11 +110,29 @@ Other things that can still bite:
   broker_max_single_position_pct 1.0 plus honour_single_position_cap, which
   must be in the DOCUMENT config. The setup script writes the full defaults.
 
+## Backtest-only guard
+
+The wrapper refuses a tick when any of these hold: a scheduler mode is passed,
+the broker's _nexus_is_live_mode marker is set, or sys.modules["broker"].mode
+is not "backtest".
+
+In today's broker only the last check can fire. No caller passes a scheduler
+mode to run_run_once_strategies, and the marker is computed from that same
+parameter (broker.py:7695), so it is always False. The other two checks stay
+as cheap redundancy.
+
+A live tick would also get data=None (broker.py:17927), so the lane would
+have no bars to trade on.
+
 ## Decision clock
 
 decision_slot() maps a step to at most one slot per mode, with key
 mode|date|HH:MM. A slot is due from its minute until one bar later. The
-wrapper acts once per key, so between slots it returns {}.
+wrapper acts once per key, so between slots it returns {}. The key is stored
+only after the orders have been built, so an exception does not mark the
+slot as done. Within a slot's one bar there is no second step to retry on,
+though, so a failed 15:45 flatten would hold the intraday leg overnight until
+the next 10:00 slot.
 
 A NY date counts as a session only when the bars have a regular-hours bar for
 it. Weekends and holidays are refused. The bars cannot say whether tomorrow

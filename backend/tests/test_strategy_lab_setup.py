@@ -36,6 +36,7 @@ def test_the_lane_is_a_run_once_lane_carrying_enabled_defaults():
     assert lane["config"]["broker_max_single_position_pct"] == 1.0
     assert lane["config"]["honour_single_position_cap"] is True
     assert lane["config"]["backtest_credit_pending_sell_proceeds"] is True
+    assert lane["config"]["backtest_credit_sell_proceeds_enabled"] is True
 
 
 def test_the_stocks_are_the_mode_universe_plus_spy():
