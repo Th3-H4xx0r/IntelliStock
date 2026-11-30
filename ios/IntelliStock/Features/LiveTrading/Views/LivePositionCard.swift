@@ -16,10 +16,12 @@ struct LivePositionRow: View {
     /// The range `historicals` were fetched for (it lags `range` while a
     /// switch loads); with the style, it names the sparkline's series.
     var historicalsRange: String?
+    /// The prior session's close (1D only): what the day's move is measured from.
+    var previousClose: Double?
 
     var body: some View {
         let p = position
-        let up = LivePositionMath.isUp(historicals, unrealizedPnl: p.unrealizedPnl)
+        let up = LivePositionMath.isUp(historicals, unrealizedPnl: p.unrealizedPnl, previousClose: previousClose)
         let sparkColor = up ? DS.Palette.up : DS.Palette.down
         let hasEntry = p.avgEntryPrice != nil
         VStack(alignment: .leading, spacing: 12) {
@@ -55,7 +57,7 @@ struct LivePositionRow: View {
                     }
                     .font(DS.Font.caption)
                     if historicals.count >= 2 {
-                        Text(LivePositionMath.rangeText(historicals, range: range, unrealizedPnl: p.unrealizedPnl))
+                        Text(LivePositionMath.rangeText(historicals, range: range, unrealizedPnl: p.unrealizedPnl, previousClose: previousClose))
                             .font(DS.Font.caption)
                             .foregroundStyle(sparkColor)
                     }

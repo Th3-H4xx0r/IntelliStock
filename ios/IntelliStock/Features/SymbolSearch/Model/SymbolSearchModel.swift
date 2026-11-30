@@ -30,14 +30,14 @@ final class SymbolSearchModel {
     private(set) var quotesLoading = false
 
     @ObservationIgnored private let search: (String) async throws -> [SearchInstrument]
-    @ObservationIgnored private let historicals: ([String], String) async throws -> [String: [HistPoint]]
+    @ObservationIgnored private let historicals: ([String], String) async throws -> SymbolHistory
     @ObservationIgnored private let sleep: PollingSleep
     @ObservationIgnored private var pending: Task<Void, Never>?
     @ObservationIgnored private var quotesTask: Task<Void, Never>?
 
     init(
         search: @escaping (String) async throws -> [SearchInstrument],
-        historicals: @escaping ([String], String) async throws -> [String: [HistPoint]],
+        historicals: @escaping ([String], String) async throws -> SymbolHistory,
         sleep: @escaping PollingSleep = realPollingSleep
     ) {
         self.search = search
@@ -110,12 +110,13 @@ final class SymbolSearchModel {
         quotesLoading = true
         let historicals = historicals
         quotesTask = Task { [weak self] in
-            let values = try? await historicals(symbols, "1D")
+            let history = try? await historicals(symbols, "1D")
             guard let self, !Task.isCancelled else { return }
-            if let values {
+            if let history {
                 var out: [String: SearchQuote] = [:]
-                for (symbol, points) in values {
-                    if let quote = searchQuoteFromHistory(points.map(\.value)) { out[symbol] = quote }
+                for (symbol, points) in history.points {
+                    let quote = searchQuoteFromHistory(points.map(\.value), previousClose: history.previousClose[symbol])
+                    if let quote { out[symbol] = quote }
                 }
                 quotes = out
             }

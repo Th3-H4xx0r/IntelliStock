@@ -5,6 +5,7 @@ import {
   riskMetrics,
   aggregateBySector,
   pctChangeOf,
+  anchorAtPreviousClose,
   holdingPnl,
   rangeForHoldingAge,
   sliceSinceMidnight,
@@ -74,6 +75,16 @@ test('pctChangeOf: first to last, null when not computable', () => {
   assert.ok(Math.abs(pctChangeOf([100, 110]) - 10) < 1e-9)
   assert.equal(pctChangeOf([0, 5]), null)
   assert.equal(pctChangeOf([5]), null)
+})
+
+test('anchorAtPreviousClose: a day is measured from the previous close, not the open', () => {
+  // SPY opened at 731.60 and trades at 729.45: down on the open, up 0.16% on the day.
+  const day = anchorAtPreviousClose([731.60, 729.45], 728.28)
+  assert.deepEqual(day, [728.28, 731.60, 729.45])
+  assert.equal(pctChangeOf(day).toFixed(2), '0.16')
+  assert.deepEqual(anchorAtPreviousClose([1, 2], undefined), [1, 2])
+  assert.deepEqual(anchorAtPreviousClose([1, 2], 0), [1, 2])
+  assert.equal(anchorAtPreviousClose(null, 5), null)
 })
 
 test('holdingPnl: daily from the 1D spark, total from unrealized P&L', () => {
