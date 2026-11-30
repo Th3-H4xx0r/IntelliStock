@@ -1,0 +1,279 @@
+"""Wrapper tests for Strategy Lab: the broker contract, the backtest-only
+guard, slot dedupe, and order sizing."""
+import json
+import os
+import re
+import sys
+import types
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+# ONLY backend/ goes on the path (see test_strategy_xs_run_once.py for why).
+_backend = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _backend not in sys.path:
+    sys.path.insert(0, _backend)
+
+import strategies.strategy_lab as lane  # noqa: E402
+from strategies.strategy_lab import StrategyLab  # noqa: E402
+from strategy_lab import DEFAULTS  # noqa: E402
+
+NY = ZoneInfo("America/New_York")
+PRICES = {"QQQ": 100.0, "TQQQ": 50.0, "SQQQ": 20.0, "SPY": 500.0, "UPRO": 80.0,
+          "SSO": 100.0, "TMF": 50.0, "BIL": 91.0}
+
+
+@pytest.fixture(autouse=True)
+def _in_a_backtest(monkeypatch):
+    """Other suites may import broker.py, whose module-level mode is "live"
+    until argv says otherwise; every test here states the run mode itself."""
+    monkeypatch.setattr(lane, "_engine_run_mode", lambda: "backtest")
+
+
+def iso(d, minute):
+    local = datetime(d.year, d.month, d.day, minute // 60, minute % 60, tzinfo=NY)
+    return local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def at(d, hhmm):
+    h, m = (int(x) for x in hhmm.split(":"))
+    return datetime(d.year, d.month, d.day, h, m, tzinfo=NY).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def day_bars(d, closes=None, open_px=100.0):
+    closes = [open_px] * 26 if closes is None else list(closes)
+    out, prev = [], open_px
+    for m in range(240, 570, 15):
+        out.append({"t": iso(d, m), "o": open_px, "h": open_px, "l": open_px, "c": open_px, "v": 5.0})
+    for i, c in enumerate(closes):
+        o = open_px if i == 0 else prev
+        out.append({"t": iso(d, 570 + 15 * i), "o": o, "h": max(o, c), "l": min(o, c), "c": c, "v": 1000.0})
+        prev = c
+    for m in range(960, 1200, 15):
+        out.append({"t": iso(d, m), "o": prev, "h": prev, "l": prev, "c": prev, "v": 5.0})
+    return out
+
+
+def sessions_from(start, n):
+    out, d = [], start
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+PRIOR = sessions_from(date(2026, 9, 8), 16)
+TODAY = sessions_from(PRIOR[-1] + timedelta(days=1), 1)[0]
+
+
+def noise_data():
+    bars = []
+    for k, d in enumerate(PRIOR):
+        s = 1.0 if k % 2 == 0 else -1.0
+        bars.extend(day_bars(d, closes=[100.0 * (1 + s * 0.005)] * 26))
+    closes = [99.0] * 26
+    closes[0], closes[1] = 100.2, 100.8
+    closes[2:5] = [100.9] * 3
+    closes[5] = 100.3
+    closes[6:9] = [100.0] * 3
+    closes[9] = 98.8
+    bars.extend(day_bars(TODAY, closes=closes))
+    tq = [b for d in PRIOR + [TODAY] for b in day_bars(d, open_px=50.0)]
+    return {"QQQ": bars, "TQQQ": tq}
+
+
+class FakeEmulator:
+    def __init__(self, cash=10000.0, positions=None, prices=None, pending_credit=0.0):
+        self._cash = cash
+        self._positions = dict(positions or {})
+        self._prices = dict(prices or PRICES)
+        self._pending_credit = pending_credit
+
+    def get_cash(self):
+        return self._cash
+
+    def get_buying_power(self, reserved=0.0, *, prices=None):
+        return self._cash + self._pending_credit
+
+    def get_positions(self):
+        return dict(self._positions)
+
+    def get_portfolio_value(self, prices=None):
+        px = prices or self._prices
+        return self._cash + self._pending_credit + sum(q * float(px.get(s, 0.0)) for s, q in self._positions.items())
+
+
+def cfg(**overrides):
+    value = dict(DEFAULTS)
+    value["strategy_lab_enabled"] = True
+    value.update(overrides)
+    return value
+
+
+def run(config, when, data, emu=None, cache=None, prices=PRICES, mode=None):
+    return StrategyLab().run_once(["QQQ"], prices, when, config, {}, data=data,
+                                  portfolio_emulator=emu if emu is not None else FakeEmulator(),
+                                  strategy_cache=cache if cache is not None else {}, mode=mode)
+
+
+# ── the contract ──────────────────────────────────────────────────────────
+
+def test_the_class_name_matches_the_brokers_camel_case_resolution():
+    assert "".join(w.capitalize() for w in "strategy_lab".split("_")) == StrategyLab.__name__
+
+
+def _header():
+    source = open(os.path.join(_backend, "strategies", "strategy_lab.py")).read()
+    match = re.search(r"# INTELLISTOCK_SCHEMA: (.*)", source)
+    assert match, "the wrapper lost its INTELLISTOCK_SCHEMA header"
+    assert "# INTELLISTOCK_DESCRIPTION:" in source
+    return json.loads(match.group(1))
+
+
+def test_the_header_is_a_run_once_lane_and_its_config_is_exactly_the_module_defaults():
+    schema = _header()
+    assert schema["strategy"] == "strategy_lab" and schema["execution_scope"] == "run_once"
+    assert schema["config"] == DEFAULTS
+    assert schema["config"]["strategy_lab_enabled"] is False
+
+
+def test_the_lane_is_listed_by_strategies_available():
+    import strategies_meta
+    entry = next((e for e in strategies_meta.get_available_strategies()
+                  if "strategy_lab" in json.dumps(e)), None)
+    assert entry is not None, "GET /strategies/available would not list the lane"
+
+
+def test_disabled_by_default_emits_nothing():
+    assert run(dict(DEFAULTS), at(TODAY, "10:00"), noise_data()) == {}
+
+
+def test_no_emulator_emits_nothing():
+    out = StrategyLab().run_once(["QQQ"], PRICES, at(TODAY, "10:00"), cfg(), {}, data=noise_data())
+    assert out == {}
+
+
+# ── backtest only ─────────────────────────────────────────────────────────
+
+def test_a_scheduler_mode_means_a_live_tick_and_is_refused(capsys):
+    cache = {}
+    assert run(cfg(), at(TODAY, "10:00"), noise_data(), cache=cache, mode="FULL") == {}
+    assert "REFUSING" in capsys.readouterr().out
+    assert cache == {}
+
+
+def test_the_broker_live_marker_is_refused():
+    assert run(cfg(_nexus_is_live_mode=True), at(TODAY, "10:00"), noise_data()) == {}
+
+
+def test_a_live_broker_process_is_refused(monkeypatch):
+    monkeypatch.setattr(lane, "_engine_run_mode", lambda: "live")
+    assert run(cfg(), at(TODAY, "10:00"), noise_data()) == {}
+
+
+def test_the_run_mode_is_read_from_the_broker_module(monkeypatch):
+    monkeypatch.undo()   # the real reader, not the autouse stub
+    monkeypatch.setitem(sys.modules, "broker", types.SimpleNamespace(mode="live"))
+    assert lane._engine_run_mode() == "live"
+    monkeypatch.setitem(sys.modules, "broker", types.SimpleNamespace(mode="backtest"))
+    assert lane._engine_run_mode() == "backtest"
+    monkeypatch.delitem(sys.modules, "broker")
+    assert lane._engine_run_mode() is None
+
+
+# ── noise_momentum orders ─────────────────────────────────────────────────
+
+def test_noise_long_buys_tqqq_sized_off_nav():
+    cache = {}
+    out = run(cfg(), at(TODAY, "10:00"), noise_data(), cache=cache)
+    assert out.get("TQQQ") == 1
+    assert 6000.0 < out["_nexus_position_sizes"]["TQQQ"]["buy_cash"] < 7000.0
+    assert out["_nexus_position_sizes"]["_cash_reserve_floor_pct"] == 0.0
+    assert out["_nexus_discovered"] == ["QQQ", "SQQQ", "TQQQ"]
+    assert out["_nexus_executable_buys"] == ["TQQQ"]
+    last = cache["_strategy_lab_last"]
+    assert last["slot"].endswith("|10:00") and set(last["targets"]) == {"TQQQ"}
+
+
+def test_a_slot_is_acted_on_once():
+    cache = {}
+    assert run(cfg(), at(TODAY, "10:00"), noise_data(), cache=cache).get("TQQQ") == 1
+    assert run(cfg(), at(TODAY, "10:00"), noise_data(), cache=cache) == {}
+    assert run(cfg(), at(TODAY, "10:07"), noise_data(), cache=cache) == {}
+
+
+def test_steps_between_slots_do_nothing():
+    cache = {}
+    assert run(cfg(), at(TODAY, "10:15"), noise_data(), cache=cache) == {}
+    assert cache == {}
+
+
+def test_flatten_at_15_45_sells_the_whole_leg_with_the_etf_intent():
+    emu = FakeEmulator(cash=0.0, positions={"TQQQ": 130.0})
+    out = run(cfg(), at(TODAY, "15:45"), noise_data(), emu=emu)
+    assert out.get("TQQQ") == -1
+    assert out["_nexus_position_sizes"]["TQQQ"]["sell_fraction"] == 1.0
+    assert out["_nexus_action_intents"] == {"TQQQ": "etf_sell"}
+    assert out["_nexus_sell_enforcement"] == ["TQQQ"]
+
+
+def test_a_reversal_funds_the_inverse_leg_from_the_pending_sell():
+    # long TQQQ, no cash; the 12:00 signal is short: sell TQQQ, buy SQQQ off the credit
+    emu = FakeEmulator(cash=0.0, positions={"TQQQ": 130.0}, pending_credit=0.0)
+    emu.get_buying_power = lambda reserved=0.0, *, prices=None: 0.95 * 130.0 * 50.0
+    out = run(cfg(), at(TODAY, "12:00"), noise_data(), emu=emu)
+    assert out.get("TQQQ") == -1 and out.get("SQQQ") == 1
+    assert out["_nexus_position_sizes"]["SQQQ"]["buy_cash"] > 3000.0
+
+
+def test_holiday_slot_is_refused_and_remembered(capsys):
+    cache = {}
+    holiday = date(2026, 11, 26)
+    data = noise_data()
+    data["QQQ"] = data["QQQ"] + day_bars(date(2026, 11, 25))
+    assert run(cfg(), at(holiday, "10:00"), data, cache=cache) == {}
+    assert "no regular-session bars" in cache["_strategy_lab_last"]["refused"]
+    assert "no trade" in capsys.readouterr().out
+
+
+def test_missing_broker_prices_fall_back_to_the_last_bar():
+    out = run(cfg(), at(TODAY, "10:00"), noise_data(), prices={"QQQ": 100.0},
+              emu=FakeEmulator(prices={"QQQ": 100.0}))
+    assert out.get("TQQQ") == 1
+
+
+# ── ibs_overlay and calendar_overlay orders ───────────────────────────────
+
+def ibs_day(d, signal_close):
+    closes = [500.0] * 26
+    closes[10], closes[18], closes[24] = 505.0, 495.0, signal_close
+    return day_bars(d, closes=closes, open_px=500.0)
+
+
+def test_ibs_swap_sells_a_quarter_of_spy_and_buys_upro_off_the_credit():
+    d1 = sessions_from(date(2026, 9, 8), 1)[0]
+    emu = FakeEmulator(cash=0.0, positions={"SPY": 20.0})
+    emu.get_buying_power = lambda reserved=0.0, *, prices=None: 0.95 * 2500.0
+    out = run(cfg(mode="ibs_overlay"), at(d1, "15:45"), {"SPY": ibs_day(d1, 496.0)}, emu=emu)
+    assert out.get("SPY") == -1
+    assert out["_nexus_position_sizes"]["SPY"]["sell_fraction"] == pytest.approx(0.25)
+    assert out.get("UPRO") == 1
+    assert 2000.0 < out["_nexus_position_sizes"]["UPRO"]["buy_cash"] <= 2375.0
+
+
+def test_ibs_no_signal_with_the_core_held_is_no_churn():
+    d1 = sessions_from(date(2026, 9, 8), 1)[0]
+    emu = FakeEmulator(cash=20.0, positions={"SPY": 20.0})
+    assert run(cfg(mode="ibs_overlay"), at(d1, "15:45"), {"SPY": ibs_day(d1, 504.0)}, emu=emu) == {}
+
+
+def test_calendar_month_end_rotates_into_the_overlay_book():
+    d = date(2026, 10, 27)
+    emu = FakeEmulator(cash=0.0, positions={"SPY": 20.0})
+    emu.get_buying_power = lambda reserved=0.0, *, prices=None: 0.95 * 10000.0
+    out = run(cfg(mode="calendar_overlay"), at(d, "15:45"), {"SPY": day_bars(d, open_px=500.0)}, emu=emu)
+    assert out.get("SPY") == -1 and out["_nexus_position_sizes"]["SPY"]["sell_fraction"] == 1.0
+    assert out.get("SSO") == 1 and out.get("TMF") == 1
+    assert out["_nexus_discovered"] == ["BIL", "SPY", "SSO", "TMF"]
