@@ -12,9 +12,10 @@ to the instance (it never removes any). Docs 200 (the live champion) and 201
 Nothing here starts the instance or posts a backtest. The lane itself refuses
 any live tick (strategies/strategy_lab.py). Backtests on it must be posted one
 at a time with granularity "900" (15-minute bars: the lane needs them), and
-the cheapest cost the API accepts is equity_cost_tiers="etf-liquid" (4.4 bps
-one-way, only SPY QQQ TQQQ QLD SQQQ BIL GLD IWM; every other symbol pays the
-flat 23.2 bps). See docs/superpowers/specs/2026-11-30-strategy-lab-lane.md.
+the cheapest cost the API accepts is equity_cost_tiers="etf-measured" (measured
+for orders <= $5k: 0.6 bps one-way on SPY QQQ IWM, 2.0 bps on TQQQ SQQQ UPRO
+SSO QLD TMF TLT GLD BIL IBIT; every other symbol pays the flat 23.2 bps). See
+docs/superpowers/specs/2026-11-30-strategy-lab-lane.md, fact (e).
 """
 from __future__ import annotations
 

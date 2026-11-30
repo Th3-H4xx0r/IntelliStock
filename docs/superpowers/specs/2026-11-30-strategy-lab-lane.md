@@ -15,10 +15,12 @@ backtest.
 | scripts/strategy_lab_setup.py | Creates doc "Strategy Lab" and instance strategy-lab (granularity 900, stopped) |
 | backend/tests/test_strategy_lab*.py | Pure, wrapper and setup tests |
 
-No existing file was edited. broker.py needs no registration for a
-backtest-only lane: the backtest engine reads the lane's single-position cap
-and pending-sell credit from the document config, and the instance's stocks
-supply the bars.
+The lane itself edited no existing file. The "etf-measured" cost preset (fact
+e) was added afterwards to simulated_execution.py and
+backtest_evidence_options.py; broker.py is unchanged. broker.py needs no
+registration for a backtest-only lane: the backtest engine reads the lane's
+single-position cap and pending-sell credit from the document config, and the
+instance's stocks supply the bars.
 
 ## Engine facts (read from the code on main 747ecd3a)
 
@@ -88,13 +90,28 @@ Inverse ETFs stand in for shorts.
 **(e) Cost.** The default is 23.2 bps one-way (45.6/2 spread + 0.1 slippage +
 0.3 fee; simulated_execution.py:107-121). POST /backtests accepts
 equity_total_cost_bps only as **25 or 50** (backtest_evidence_options.py:52,
-189-197): it is a stress knob, not a discount. equity_cost_tiers accepts only
-"etf-liquid", with evidence_mode off. That tier charges 4.4 bps one-way, and
-only on SPY, QQQ, TQQQ, QLD, SQQQ, BIL, GLD and IWM (simulated_execution.py:131-143).
-**There is no way to request about 1 bp.** The lowest available cost is 4.4
-bps, on those eight symbols. UPRO, SSO, TMF, PSQ, IBIT and ETHA always pay
-23.2 bps. Getting about 1 bp needs a code change to the tier preset or the
-validator, which this branch does not make.
+192-200): it is a stress knob, not a discount. equity_cost_tiers accepts two
+presets (backtest_evidence_options.py:60), both only with evidence_mode off:
+- "etf-liquid": 4.4 bps one-way on SPY, QQQ, TQQQ, QLD, SQQQ, BIL, GLD and IWM
+  (simulated_execution.py:136-149). Its 8 bps spread is an assumption. It is
+  kept unchanged because its version and hash are in existing receipts.
+- "etf-measured" (added on this branch, simulated_execution.py:152-204):
+  **0.6 bps** one-way on SPY, QQQ and IWM (0.6/2 spread + 0.1 slippage + 0.2
+  fee) and **2.0 bps** on TQQQ, SQQQ, UPRO, SSO, QLD, TMF, TLT, GLD, BIL and
+  IBIT (3.4/2 + 0.1 + 0.2). Everything else, PSQ and ETHA included, pays 23.2.
+
+The etf-measured numbers are **measured, and only for market orders of $5k or
+less**. The sources are Alpaca's SEC Rule 605 execution-quality files for
+Aug-Oct 2026 (market orders <= $5k, every Alpaca customer: effective
+half-spread 0.04-0.12 bps on SPY/QQQ/IWM, 0.22-0.58 on the leveraged ETFs) and
+17 real ETF fills on alpaca-main priced against the SIP NBBO (median 0.27 bps
+paid vs mid), plus the 0.19 bps of fees those fills paid
+(hunt3 report b1_realcost, 2026-11-30; files at
+https://alpaca.markets/disclosures/605-reports). The preset uses the report's
+PESSIMISTIC column: the full quoted half-spread with no price improvement, at
+the 09:30 open, 2022 included. The central numbers (about 0.2 bps SPY/QQQ,
+0.5 TQQQ) cannot be requested. SQQQ, TMF and IBIT have no Rule 605 row, so
+their 2.0 is a judgement.
 
 **(f) Time of day.** current_time is a naive datetime meaning UTC, the instant
 the latest bar closed (broker.py:14330). The lane converts it with zoneinfo
@@ -218,12 +235,14 @@ with the 5% drift band and the $50 minimum order.
 
 ## What the lane cannot express faithfully
 
-- **Cost.** About 1 bp cannot be requested (fact e). Noise momentum breaks
-  even at about 2.3-2.4 bps per fill (a1, b2), so at 4.4 bps the engine will
-  show it losing. The IBS swap pays 23.2 bps on every UPRO fill, which a7
-  measured at -6.4pp/yr for +0.5x. The month-end book pays 23.2 bps on SSO and
-  TMF. On this branch, engine runs can check execution fidelity and gross
-  behaviour, not the ~1 bp verdict.
+- **Cost.** Use "etf-measured" (fact e). Noise momentum breaks even at about
+  2.3-2.4 bps per fill (a1, b2). Under etf-measured its TQQQ and SQQQ fills pay
+  2.0 bps, just under that break-even, so a pass there is a pass at the
+  pessimistic cost. Under "etf-liquid" (4.4 bps) the engine will show it
+  losing. Under etf-measured the IBS swap's UPRO and the month-end book's SSO
+  and TMF pay 2.0 bps instead of 23.2, the trend sleeve's IBIT pays 2.0, and
+  ETHA still pays 23.2. The central cost (about 0.5 bps on TQQQ) cannot be
+  requested.
 - **No margin.**
   - Noise exposure tops out at 3x via TQQQ; the paper allows 4x.
   - "100% SPY core + overlay" (a1 A6, the stacked A3 illustration) is
@@ -268,6 +287,7 @@ with the 5% drift band and the $50 minimum order.
    This creates or updates the doc and adds the mode's symbols to the stopped
    instance strategy-lab at granularity 900. Docs 200 and 201 are refused.
 2. POST one backtest at a time with granularity "900" and equity_cost_tiers
-   "etf-liquid". Keep the window inside the 15-minute bar history; a7 found the
-   engine's 15-minute bar cache starts in 2021-08.
+   "etf-measured" ("etf-liquid" only to compare with older runs). Keep the
+   window inside the 15-minute bar history; a7 found the engine's 15-minute
+   bar cache starts in 2021-08.
 3. To switch modes, re-run the setup script with --mode. Never edit doc 200.
