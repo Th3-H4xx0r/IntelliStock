@@ -4962,6 +4962,7 @@ def normalize_alpaca_positions(raw_positions) -> list[dict]:
         if not symbol:
             continue
         fraction = number(raw.get("unrealized_plpc"))
+        day_fraction = number(raw.get("unrealized_intraday_plpc"))
         positions.append({
             "symbol": symbol,
             "qty": number(raw.get("qty")) or 0.0,
@@ -4970,6 +4971,8 @@ def normalize_alpaca_positions(raw_positions) -> list[dict]:
             "marketValue": number(raw.get("market_value")) or 0.0,
             "unrealizedPnl": number(raw.get("unrealized_pl")) or 0.0,
             "unrealizedPnlPct": round(fraction * 100, 4) if fraction is not None else 0.0,
+            "dayPnl": number(raw.get("unrealized_intraday_pl")),
+            "dayPnlPct": round(day_fraction * 100, 4) if day_fraction is not None else None,
         })
     return sorted(positions, key=lambda position: position["marketValue"], reverse=True)
 
@@ -5061,6 +5064,9 @@ def api_brokerage_positions(
                 "marketValue": _f(p.get("market_value")) or 0.0,
                 "unrealizedPnl": _f(p.get("unrealized_pnl")) or 0.0,
                 "unrealizedPnlPct": _f(p.get("unrealized_pnl_pct")) or 0.0,
+                # Today's P&L from the broker; null when it does not report one.
+                "dayPnl": _f(p.get("day_pnl")),
+                "dayPnlPct": _f(p.get("day_pnl_pct")),
             })
     # A brokerage account may be linked but have no running strategy instance.
     # Fall back to Alpaca directly so the dashboard remains an account view.

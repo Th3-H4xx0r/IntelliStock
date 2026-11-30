@@ -94,6 +94,11 @@ test('holdingPnl: daily from the 1D spark, total from unrealized P&L', () => {
   assert.ok(Math.abs(daily.abs - 10) < 1e-9)
   assert.ok(Math.abs(daily.pct - 10) < 1e-9)
   assert.equal(holdingPnl(p, null, 'daily').hasPnl, false)
+  // The broker's day figure wins over the chart: half the shares were bought today.
+  const broker = { ...p, dayPnl: 3.25, dayPnlPct: 0.4 }
+  assert.deepEqual(holdingPnl(broker, [100, 110], 'daily'), { hasPnl: true, abs: 3.25, pct: 0.4 })
+  assert.deepEqual(holdingPnl(broker, null, 'daily'), { hasPnl: true, abs: 3.25, pct: 0.4 })
+  assert.deepEqual(holdingPnl({ ...p, dayPnl: null }, [100, 110], 'daily').hasPnl, true)
   assert.deepEqual(holdingPnl(p, null, 'total'), { hasPnl: true, abs: -4, pct: -3.5 })
 })
 

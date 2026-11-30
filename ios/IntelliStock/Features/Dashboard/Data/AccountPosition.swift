@@ -11,6 +11,10 @@ nonisolated struct AccountPosition: Hashable, Sendable {
     let unrealizedPnlPct: Double
     let lastPrice: Double?
     let avgEntryPrice: Double?
+    /// Today's P&L as the broker counts it (from the previous close, or from
+    /// cost for shares bought today); nil when it reports none.
+    let dayPnl: Double?
+    let dayPnlPct: Double?
 
     init(
         symbol: String,
@@ -19,7 +23,9 @@ nonisolated struct AccountPosition: Hashable, Sendable {
         unrealizedPnl: Double,
         unrealizedPnlPct: Double,
         lastPrice: Double? = nil,
-        avgEntryPrice: Double? = nil
+        avgEntryPrice: Double? = nil,
+        dayPnl: Double? = nil,
+        dayPnlPct: Double? = nil
     ) {
         self.symbol = symbol
         self.qty = qty
@@ -28,6 +34,8 @@ nonisolated struct AccountPosition: Hashable, Sendable {
         self.unrealizedPnlPct = unrealizedPnlPct
         self.lastPrice = lastPrice
         self.avgEntryPrice = avgEntryPrice
+        self.dayPnl = dayPnl
+        self.dayPnlPct = dayPnlPct
     }
 
     init(json: JSON) {
@@ -38,7 +46,9 @@ nonisolated struct AccountPosition: Hashable, Sendable {
             unrealizedPnl: json["unrealizedPnl"].doubleOr(0),
             unrealizedPnlPct: json["unrealizedPnlPct"].doubleOr(0),
             lastPrice: json["lastPrice"].double,
-            avgEntryPrice: json["avgEntryPrice"].double
+            avgEntryPrice: json["avgEntryPrice"].double,
+            dayPnl: json["dayPnl"].double,
+            dayPnlPct: json["dayPnlPct"].double
         )
     }
 }
