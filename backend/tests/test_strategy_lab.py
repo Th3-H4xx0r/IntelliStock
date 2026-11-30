@@ -247,6 +247,17 @@ def test_noise_direction_with_the_vwap_stop():
     assert noise_direction(100.0, 101.0, 99.0, 100.0) == 0
 
 
+def test_the_noise_defaults_are_the_red_team_frozen_rule():
+    # b2_redteam.md section 8, FROZEN-LS
+    assert DEFAULTS["noise_signal_symbol"] == "QQQ"
+    assert DEFAULTS["noise_max_leverage"] == 3.0 and DEFAULTS["noise_vol_target"] == 0.02
+    assert DEFAULTS["noise_lookback_sessions"] == 14 and DEFAULTS["noise_vol_lookback_sessions"] == 14
+    assert (DEFAULTS["noise_first_decision"], DEFAULTS["noise_last_decision"],
+            DEFAULTS["noise_step_minutes"]) == ("10:00", "15:30", 30)
+    assert DEFAULTS["noise_band_mult"] == 1.0 and DEFAULTS["noise_gap_adjust"] and DEFAULTS["noise_vwap_stop"]
+    assert DEFAULTS["noise_vwap_price"] == "typical"
+
+
 def test_noise_exposure_is_vol_targeted_and_capped():
     calm = [100.0 * (1.0001 ** i) for i in range(20)]
     assert noise_exposure(calm, 14, 0.02, 4.0) == 4.0
@@ -600,7 +611,7 @@ def test_future_bars_never_change_a_decision(mode):
 
 # ── cross-check against an independent array version of the red-team loop ─
 
-def _reference_noise(days_closes, highs, lows, vols, opens, slot_index, L=14, vt=0.02, cap=4.0):
+def _reference_noise(days_closes, highs, lows, vols, opens, slot_index, L=14, vt=0.02, cap=3.0):
     """b2_redteam nb.run() on 15-minute bars, written separately: arrays
     [session][bar], decision on the bar ending at slot_index, PC = previous
     session's last bar close, VWAP from typical price x volume."""

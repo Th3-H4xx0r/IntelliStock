@@ -13,10 +13,12 @@ the frozen rules of the hunt-3 research reports (2026-11-30):
                    from open| at the same time of day over the last 14
                    sessions), long above max(upper band, VWAP), short below
                    min(lower band, VWAP), otherwise flat, flat by the close;
-                   exposure = min(4, 2% / 14-session daily vol). The engine
-                   has no margin and no shorting, so the exposure is held as a
-                   leveraged long ETF (TQQQ) and an inverse ETF (SQQQ), each
-                   capped at the overlay weight: 3x at most, not the paper's 4x.
+                   exposure = min(3, 2% / 14-session daily vol) -- b2's frozen
+                   cap (the paper's is 4). The engine has no margin and no
+                   shorting, so the exposure is held as a leveraged long ETF
+                   (TQQQ) and an inverse ETF (SQQQ) at exposure / 3, each
+                   capped at the overlay weight -- b2's "long TQQQ / buy SQQQ
+                   (lev/3 notional)" no-margin route.
   ibs_overlay      a7_meanrev engine rule: hold SPY; on the bar ending 15:45 ET,
                    IBS = (close - low) / (high - low) of the session so far; if
                    IBS < 0.2 swap 25% of NAV from SPY into UPRO, held overnight
@@ -105,7 +107,9 @@ DEFAULTS = {
     "noise_flatten_time": "15:45",
     "noise_vol_target": 0.02,
     "noise_vol_lookback_sessions": 14,
-    "noise_max_leverage": 4.0,
+    # b2_redteam FROZEN-LS: L = min(3, 0.02 / sd14). The paper's cap is 4; b2
+    # froze 3 for margin mechanics (1 bp result unchanged, maxDD -29.6 -> -25.8).
+    "noise_max_leverage": 3.0,
     "noise_long_symbol": "TQQQ",
     "noise_long_leverage": 3.0,
     "noise_short_symbol": "SQQQ",      # "" = long-only; "PSQ" with leverage 1 for a 1x short

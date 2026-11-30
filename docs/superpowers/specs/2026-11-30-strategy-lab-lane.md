@@ -148,9 +148,12 @@ Every key is in DEFAULTS, which is also the header schema; a test pins the two
 equal. Books are target weights. They pass through strategy_x.targets_to_orders
 with the 5% drift band and the $50 minimum order.
 
-### noise_momentum (a1 A3 on QQQ, b2 red-team frozen 15-minute form)
+### noise_momentum (a1 A3 on QQQ, b2_redteam.md section 8 FROZEN-LS)
 - Slots: noise_first_decision 10:00 to noise_last_decision 15:30, every 30
-  minutes; noise_flatten_time 15:45 (fills at the 16:00 close).
+  minutes; noise_flatten_time 15:45. The flatten fills at the 16:00 bar
+  close, which approximates b2's primary MOC exit. Setting 15:30 roughly
+  matches b2's "flat at the 15:45 bar open" variant (21.1% vs 22.1% gross in
+  b2), though it also drops the 15:30 decision, which b2 keeps.
 - Band at slot m: sigma = mean |close of the bar ending m / session open - 1|
   over the last 14 sessions. UB = max(open, previous close) x (1 + k sigma) and
   LB = min(open, previous close) x (1 - k sigma), with noise_gap_adjust and
@@ -160,11 +163,13 @@ with the 5% drift band and the $50 minimum order.
 - Rule: long if the price is above max(UB, VWAP); short if below min(LB,
   VWAP) and noise_short_symbol is set; otherwise flat. Because the VWAP sits in
   the threshold, this is the paper's trailing stop evaluated on the grid.
-- Exposure: min(noise_max_leverage 4, noise_vol_target 0.02 / stdev of the
-  last 14 session-close returns). It is held as exposure / 3 of
-  noise_long_symbol TQQQ, or of noise_short_symbol SQQQ, capped at the
-  overlay budget min(noise_overlay_weight, 1 - noise_core_weight). The maximum
-  is 3x, not 4x.
+- Exposure: min(noise_max_leverage 3, noise_vol_target 0.02 / stdev of the
+  last 14 session-close returns). The cap is b2's frozen 3; the paper's is 4.
+  It is held as exposure / 3 of noise_long_symbol TQQQ, or of
+  noise_short_symbol SQQQ, capped at the overlay budget
+  min(noise_overlay_weight, 1 - noise_core_weight). This is b2's no-margin
+  "long TQQQ / buy SQQQ (lev/3 notional)" route: 21.2% gross against 22.8%
+  for a QQQ short sale.
 - A static core (noise_core_symbol, noise_core_weight) is held through the
   night.
 - While the direction holds, the units bought at entry are kept (no intraday
@@ -229,9 +234,14 @@ with the 5% drift band and the $50 minimum order.
 - **No shorting.** SQQQ stands in for a QQQ short. It resets daily, so the
   intraday return is only about -3x QQQ.
 - **Fills.**
-  - Each decision fills at the close of the next 15-minute bar: a 15-minute
-    delay against the paper's 1 minute. a1 measured gross 19.9% vs 22.9% at
-    that delay.
+  - Each decision fills at the close of the next 15-minute bar. b2's frozen
+    engine rule assumes the next bar's OPEN, so this is about 15 minutes
+    later. a1 measured gross 19.9% vs 22.9% at a 15-minute delay, and b2
+    measured -6.5 points for a next-15-minute-VWAP fill. Expect the engine
+    to come in below b2's "faithful" estimate of 21-22% gross, 2.2-2.4 bp
+    break-even and about 215 round trips a year.
+  - b2 asks for equity_total_cost_bps at 0.5, 1 and 1.5. The API refuses
+    anything except 25 and 50 (fact e).
   - There is no MOC or LOC. The "close" is the last trade of the 15:45-16:00
     bar.
 - **Data.**
