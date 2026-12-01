@@ -32,6 +32,11 @@ the frozen rules of the hunt-3 research reports (2026-11-30):
                    of its last session (or at the window's exit_time).
   trend_sleeve     a6_crypto: a base book plus sleeves (IBIT, ETHA) each held
                    only while its close is above its N-session SMA.
+  blend            several of the four as fixed-weight sleeves of one account:
+                   each sleeve runs its own mode's slots and decisions
+                   unchanged, its book is scaled by its weight and summed per
+                   symbol, and only the legs a sleeve changed are traded, so
+                   sleeves drift between their own trades (blend_step).
 
 The engine facts this is built on (docs/superpowers/specs/2026-11-30-strategy-
 lab-lane.md): at granularity 900 the lane is called every 15 minutes from 08:00
@@ -56,7 +61,8 @@ from zoneinfo import ZoneInfo
 NY = ZoneInfo("America/New_York")
 Q = 10  # rounding places for byte-stable weights
 
-MODES = ("noise_momentum", "ibs_overlay", "calendar_overlay", "trend_sleeve")
+SLEEVE_MODES = ("noise_momentum", "ibs_overlay", "calendar_overlay", "trend_sleeve")
+MODES = SLEEVE_MODES + ("blend",)
 
 #: Scheduled FOMC statement days (the last day of each scheduled meeting), from
 #: federalreserve.gov/monetarypolicy/fomccalendars.htm (2021-2026) and
@@ -145,6 +151,19 @@ DEFAULTS = {
     ],
     "trend_off_symbol": "",            # "" = cash
     "trend_use_intraday_price": True,  # today's decision-bar price counts as today's close
+    # ── blend (several modes as fixed-weight sleeves of one account) ──
+    # Each sleeve runs on this config + its overrides + its mode, exactly as
+    # the standalone mode would. Weights sum to <= 1; the rest is cash.
+    "blend_sleeves": [
+        {"mode": "ibs_overlay", "weight": 0.5, "overrides": {}},
+        {"mode": "noise_momentum", "weight": 0.5, "overrides": {}},
+    ],
+    # Swaps the weights by whether the PRIOR session's close of symbol is
+    # above its SMA. At granularity 900 a backtest starts with ~62 sessions of
+    # history, so an SMA200 stays unarmed (static weights) for its first ~140
+    # sessions; 50 fits inside the warm-up.
+    "blend_regime": {"enabled": False, "symbol": "SPY", "sma_sessions": 50,
+                     "above": [0.5, 0.5], "below": [0.5, 0.5]},
     # ── order plumbing (read by strategy_x.targets_to_orders) ──
     "core_band_pct": 0.05,
     "min_order_usd": 50.0,
@@ -832,6 +851,12 @@ def strategy_lab_universe(cfg) -> list:
             (cfg or {}).get("trend_base_book", DEFAULTS["trend_base_book"])))
         for sym, _, _, signal in trend_sleeves(cfg):
             syms |= {sym, signal}
+    elif mode == "blend":
+        blend = blend_config(cfg)
+        for sleeve in blend.sleeves:
+            syms |= set(strategy_lab_universe(sleeve.cfg))
+        if blend.regime is not None:
+            syms.add(blend.regime.symbol)
     return sorted(s for s in syms if s)
 
 
@@ -905,6 +930,8 @@ def decision_slot(config, data, as_of) -> Slot:
     mode = mode_of(cfg)
     if mode is None:
         return Slot(None, reason="unknown mode %r" % (cfg.get("mode"),))
+    if mode == "blend":
+        return Slot(None, reason="a blend runs each sleeve's own clock (blend_step)")
     day, now_min = ny_clock(as_of)
     if day is None:
         return Slot(None, reason="unreadable clock %r" % (as_of,))
@@ -1057,4 +1084,296 @@ def decide(config, data, as_of, slot: Slot | None = None) -> LabDecision:
     slot = slot or decision_slot(cfg, data, as_of)
     if slot.key is None:
         return LabDecision(None, None, [], slot.reason)
-    return _DECIDERS[mode_of(cfg)](cfg, data, as_of, slot)
+    decider = _DECIDERS.get(mode_of(cfg))
+    if decider is None:
+        return LabDecision(slot.key, None, [], "mode %r has no single decision" % (cfg.get("mode"),))
+    return decider(cfg, data, as_of, slot)
+
+
+# ── blend: several modes as fixed-weight sleeves of one account ───────────
+
+_BLEND_KEYS = ("blend_sleeves", "blend_regime")
+_EPS = 1e-9
+
+
+@dataclass(frozen=True)
+class Sleeve:
+    key: str              # "<index>:<mode>": where the sleeve's state lives in the cache
+    mode: str
+    weight: float
+    cfg: dict             # the lane config + the sleeve's overrides + its mode
+
+
+@dataclass(frozen=True)
+class Regime:
+    symbol: str
+    sma_sessions: int
+    above: tuple
+    below: tuple
+
+
+@dataclass(frozen=True)
+class BlendConfig:
+    sleeves: list
+    regime: Regime | None = None
+    error: str = ""
+
+
+def _blend_weights_list(raw, n, what):
+    """n non-negative finite weights summing to <= 1, or (None, why)."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != n:
+        return None, "%s must list %d weights, one per sleeve" % (what, n)
+    out = []
+    for w in raw:
+        try:
+            x = float(w)
+        except (TypeError, ValueError):
+            return None, "%s: %r is not a weight" % (what, w)
+        if isinstance(w, bool) or not math.isfinite(x):
+            return None, "%s: %r is not a weight" % (what, w)
+        if x < 0:
+            return None, "%s: %r is negative" % (what, w)
+        out.append(x)
+    if sum(out) > 1.0 + _EPS:
+        return None, "%s sum to %.4f > 1: the engine has no margin" % (what, sum(out))
+    return out, ""
+
+
+def _blend_regime(cfg, n):
+    raw = (cfg or {}).get("blend_regime", DEFAULTS["blend_regime"])
+    if raw is None or raw == {}:
+        return None, ""
+    if not isinstance(raw, dict):
+        return None, "blend_regime must be an object"
+    if not _b({"x": raw.get("enabled", False)}, "x"):
+        return None, ""
+    symbol = str(raw.get("symbol") or "").strip().upper()
+    if not symbol:
+        return None, "blend_regime.symbol is empty"
+    sma = raw.get("sma_sessions")
+    try:
+        sma_n = int(sma) if not isinstance(sma, bool) and float(sma) == int(sma) else 0
+    except (TypeError, ValueError, OverflowError):
+        sma_n = 0
+    if sma_n < 1:
+        return None, "blend_regime.sma_sessions must be a whole number >= 1, not %r" % (sma,)
+    above, why = _blend_weights_list(raw.get("above"), n, "blend_regime.above")
+    if why:
+        return None, why
+    below, why = _blend_weights_list(raw.get("below"), n, "blend_regime.below")
+    if why:
+        return None, why
+    return Regime(symbol, sma_n, tuple(above), tuple(below)), ""
+
+
+def blend_config(cfg) -> BlendConfig:
+    """The validated blend: its sleeves in config order and the optional regime.
+
+    A sleeve's config is the lane config (DEFAULTS + the document's keys),
+    then the sleeve's overrides, then its mode, so the default pair runs each
+    mode on that mode's own DEFAULTS. Order-plumbing keys (drift band, minimum
+    order, haircut, credit flags) are read once, for the whole account, from
+    the lane config. Anything malformed refuses the whole blend: guessing
+    which sleeve was meant would trade a book nobody asked for.
+    """
+    cfg = cfg or {}
+    raw = cfg.get("blend_sleeves", DEFAULTS["blend_sleeves"])
+    if not isinstance(raw, list) or not raw:
+        return BlendConfig([], None, "blend_sleeves must be a non-empty list of sleeves")
+    base = {k: v for k, v in cfg.items() if k not in _BLEND_KEYS}
+    specs = []
+    for i, s in enumerate(raw):
+        if not isinstance(s, dict):
+            return BlendConfig([], None, "sleeve %d is not an object" % i)
+        mode = str(s.get("mode") or "").strip().lower()
+        if mode == "blend":
+            return BlendConfig([], None, "sleeve %d: a blend cannot nest a blend" % i)
+        if mode not in SLEEVE_MODES:
+            return BlendConfig([], None, "sleeve %d: mode %r is not one of %s"
+                               % (i, s.get("mode"), ", ".join(SLEEVE_MODES)))
+        overrides = s.get("overrides") if s.get("overrides") is not None else {}
+        if not isinstance(overrides, dict):
+            return BlendConfig([], None, "sleeve %d: overrides must be an object" % i)
+        reserved = sorted(set(overrides) & ({"mode"} | set(_BLEND_KEYS)))
+        if reserved:
+            return BlendConfig([], None, "sleeve %d: overrides may not set %s" % (i, ", ".join(reserved)))
+        specs.append((mode, overrides, s.get("weight")))
+    weights, why = _blend_weights_list([w for _, _, w in specs], len(specs), "blend_sleeves weights")
+    if why:
+        return BlendConfig([], None, why)
+    sleeves = [Sleeve("%d:%s" % (i, mode), mode, weights[i], {**base, **overrides, "mode": mode})
+               for i, (mode, overrides, _) in enumerate(specs)]
+    regime, why = _blend_regime(cfg, len(sleeves))
+    if why:
+        return BlendConfig([], None, why)
+    return BlendConfig(sleeves, regime)
+
+
+def blend_weights(cfg, data, as_of, sleeves, regime) -> tuple:
+    """(weights, note). The static sleeve weights, unless the regime is on and
+    armed: then its above or below list, by whether the PRIOR session's
+    regular-hours close of the symbol is above its SMA over the last
+    sma_sessions prior closes (that close included). Today's bars are never
+    read, so the weights are fixed for the whole session. Too little history
+    (the engine's 15-minute warm-up is ~62 sessions) -> the static weights."""
+    static = [s.weight for s in sleeves]
+    if regime is None:
+        return static, "static weights"
+    day, _ = ny_clock(as_of)
+    n = regime.sma_sessions
+    sessions = rth_sessions(bars_for(data, regime.symbol), as_of, cfg, max_sessions=n + 1)
+    closes = [s.close for s in sessions if day is None or s.day < day]
+    result = sma_signal(closes, n)
+    if result is None:
+        return static, ("blend_regime unarmed: %s has %d prior sessions, SMA%d needs %d; static weights"
+                        % (regime.symbol, len(closes), n, n))
+    above, sma = result
+    return list(regime.above if above else regime.below), (
+        "blend_regime: %s prior close %.4f %s SMA%d %.4f -> %s weights"
+        % (regime.symbol, closes[-1], "above" if above else "at/below", n, sma, "above" if above else "below"))
+
+
+@dataclass
+class BlendStep:
+    acted: list = field(default_factory=list)       # "<index>:<slot key>" of every sleeve whose slot ran
+    decided: list = field(default_factory=list)     # sleeve keys whose slot produced a book
+    targets: dict | None = None                     # account weights of the legs to trade; None = no trade
+    book: dict = field(default_factory=dict)        # sum over sleeves of weight x book
+    weights: list = field(default_factory=list)
+    state: dict = field(default_factory=dict)       # the cache entry to store once orders are built
+    notes: list = field(default_factory=list)
+    refused: str = ""
+
+
+def _scaled(book, weight):
+    return {s: weight * float(x) for s, x in (book or {}).items() if float(x) > 0}
+
+
+def _within_band(book, prev, band):
+    """The drift band, per sleeve leg and in the sleeve's own units: a re-size
+    of a leg the sleeve already holds by no more than band keeps the last
+    traded weight (no trade), as targets_to_orders' band keeps a standalone
+    position. Measured from the last TRADED weight, so small steps cannot
+    creep past it. Entries and exits are never banded."""
+    if not prev:
+        return book
+    out = dict(book)
+    for sym, w in book.items():
+        p = float(prev.get(sym, 0.0) or 0.0)
+        if p > 0 and float(w) > 0 and round(abs(float(w) - p), Q) <= band:
+            out[sym] = p
+    return out
+
+
+def blend_step(config, data, as_of, state=None, held=None) -> BlendStep:
+    """One engine step of a blend.
+
+    Every sleeve's slot is evaluated with decision_slot / decide on its own
+    config, exactly as the standalone mode would, and deduped against that
+    sleeve's own last slot key; a sleeve with no slot keeps its last book.
+    When at least one sleeve produced a book, the account book is the sum over
+    sleeves of weight x book, and the legs to trade are:
+
+      * every symbol whose weighted contribution from some sleeve changed (a
+        new entry, exit, flip or swap, or a new regime weight);
+      * a book leg the account does not hold at all (a buy that never filled);
+      * a lane symbol the account holds that no sleeve wants.
+
+    Everything else is left alone, so sleeves drift between their own trades:
+    no daily rebalance. The drift band (core_band_pct, per sleeve) applies to
+    a sleeve's own leg re-sizes in the sleeve's units, never to entries,
+    exits or the weight-scaled account order. On a traded symbol, the sleeves that changed it get
+    weight x their new book; the sleeves that did not keep their share of what
+    the account actually holds, split by their previous contributions. So
+    two sleeves on one symbol net into one target, and a held noise leg keeps
+    its units while another sleeve trades the same symbol.
+
+    held: {symbol: weight of NAV held}, or a zero-argument callable returning
+    it (read only when a sleeve decided). Pure otherwise.
+    """
+    cfg = config or {}
+    state = state if isinstance(state, dict) else {}
+    blend = blend_config(cfg)
+    if blend.error:
+        return BlendStep(state=state, refused=blend.error)
+    old = state.get("sleeves") if isinstance(state.get("sleeves"), dict) else {}
+    recs, prev_books, new_books = {}, {}, {}
+    acted, decided, notes = [], [], []
+    for i, sleeve in enumerate(blend.sleeves):
+        rec = dict(old[sleeve.key]) if isinstance(old.get(sleeve.key), dict) else {}
+        prev = dict(rec["targets"]) if isinstance(rec.get("targets"), dict) else None
+        book = prev
+        slot = decision_slot(sleeve.cfg, data, as_of)
+        if slot.key is not None and slot.key != rec.get("slot"):
+            rec["slot"] = slot.key
+            acted.append("%d:%s" % (i, slot.key))
+            out = decide(sleeve.cfg, data, as_of, slot)
+            if out.targets is None:
+                notes.append("%s: no trade - %s" % (sleeve.key, out.refused))
+            else:
+                book = dict(out.targets)
+                if sleeve.mode == "noise_momentum" and prev:
+                    # Keep the entry units while the direction holds: this
+                    # sleeve's legs only, judged against this sleeve's own book.
+                    book = hold_overlay_units(book, prev, sleeve.cfg)
+                book = _within_band(book, prev, max(0.0, _f(sleeve.cfg, "core_band_pct")))
+                decided.append(sleeve.key)
+                notes.append("%s: %s" % (sleeve.key, " | ".join(out.notes)))
+        if book is not None:
+            rec["targets"] = book
+        recs[sleeve.key] = rec
+        prev_books[sleeve.key] = prev or {}
+        new_books[sleeve.key] = book or {}
+    new_state = {**state, "sleeves": recs}
+    if not decided:
+        return BlendStep(acted, decided, None, {}, [], new_state, notes)
+
+    day, _ = ny_clock(as_of)
+    stamp = day.isoformat() if day else None
+    static = [s.weight for s in blend.sleeves]
+    cached = state.get("weights") if isinstance(state.get("weights"), dict) else {}
+    if (cached.get("day") == stamp and cached.get("static") == static
+            and isinstance(cached.get("weights"), list) and len(cached["weights"]) == len(static)):
+        weights, weight_note = [float(w) for w in cached["weights"]], str(cached.get("note") or "")
+    else:
+        weights, weight_note = blend_weights(cfg, data, as_of, blend.sleeves, blend.regime)
+    new_state["weights"] = {"day": stamp, "static": static, "weights": weights, "note": weight_note}
+    notes.append(weight_note)
+
+    held_raw = held() if callable(held) else held
+    held_w = {str(s).strip().upper(): float(w or 0.0) for s, w in (held_raw or {}).items()}
+    keys = [s.key for s in blend.sleeves]
+    prev_c, new_c = {}, {}
+    for sleeve, weight in zip(blend.sleeves, weights):
+        try:
+            applied = float(recs[sleeve.key].get("weight"))
+        except (TypeError, ValueError):
+            applied = weight
+        prev_c[sleeve.key] = _scaled(prev_books[sleeve.key], applied)
+        new_c[sleeve.key] = _scaled(new_books[sleeve.key], weight)
+        recs[sleeve.key]["weight"] = weight
+    book: dict = {}
+    for k in keys:
+        for sym, x in new_c[k].items():
+            book[sym] = book.get(sym, 0.0) + x
+    book = {s: round(x, Q) for s, x in book.items() if x > _EPS}
+    movers: dict = {}
+    for k in keys:
+        for sym in set(prev_c[k]) | set(new_c[k]):
+            if abs(new_c[k].get(sym, 0.0) - prev_c[k].get(sym, 0.0)) > _EPS:
+                movers.setdefault(sym, set()).add(k)
+    universe = set(strategy_lab_universe(cfg))
+    trade = set(movers)
+    trade |= {s for s in book if held_w.get(s, 0.0) <= 0}
+    trade |= {s for s, w in held_w.items() if w > 0 and s in universe and s not in book}
+    targets = {}
+    for sym in sorted(trade):
+        moved = movers.get(sym, set())
+        changed_part = sum(new_c[k].get(sym, 0.0) for k in moved)
+        kept_before = sum(prev_c[k].get(sym, 0.0) for k in keys if k not in moved)
+        all_before = sum(prev_c[k].get(sym, 0.0) for k in keys)
+        kept = kept_before
+        if kept_before > 0 and all_before > 0 and held_w.get(sym, 0.0) > 0:
+            kept = held_w[sym] * kept_before / all_before
+        targets[sym] = round(changed_part + kept, Q)
+    return BlendStep(acted, decided, targets, book, weights, new_state, notes)

@@ -324,3 +324,154 @@ def test_calendar_month_end_rotates_into_the_overlay_book():
     sizes = out["_nexus_position_sizes"]
     assert sizes["SSO"]["buy_cash"] == pytest.approx(5000.0) and sizes["TMF"]["buy_cash"] == pytest.approx(3300.0)
     assert out["_nexus_discovered"] == ["BIL", "SPY", "SSO", "TMF"]
+
+
+
+# ── blend: several modes as fixed-weight sleeves of one account ───────────
+
+NEXT = sessions_from(TODAY + timedelta(days=1), 1)[0]
+
+
+def blend_data():
+    """noise_data() plus a second session (NEXT: long from 10:00) and SPY.
+    SPY is flat, so its IBS is 0.5 and the IBS sleeve holds the plain core."""
+    data = noise_data()
+    nxt = [103.0] * 26
+    nxt[0] = 101.0
+    data["QQQ"] = data["QQQ"] + day_bars(NEXT, closes=nxt)
+    data["TQQQ"] = data["TQQQ"] + day_bars(NEXT, open_px=50.0)
+    data["SPY"] = [b for d in PRIOR + [TODAY, NEXT] for b in day_bars(d, open_px=500.0)]
+    return data
+
+
+def fill(emu, out, prices):
+    """Apply a payload to a FakeEmulator at the given prices: sells first."""
+    sizes = out.get("_nexus_position_sizes", {})
+    for sym, d in out.items():
+        if not sym.startswith("_") and d == -1:
+            qty = emu._positions.get(sym, 0.0) * sizes[sym]["sell_fraction"]
+            emu._positions[sym] = emu._positions.get(sym, 0.0) - qty
+            emu._cash += qty * prices[sym]
+            if emu._positions[sym] <= 1e-9:
+                del emu._positions[sym]
+    for sym, d in out.items():
+        if not sym.startswith("_") and d == 1:
+            spend = min(sizes[sym]["buy_cash"], emu._cash)
+            emu._positions[sym] = emu._positions.get(sym, 0.0) + spend / prices[sym]
+            emu._cash -= spend
+
+
+def blend_steps(d):
+    return [at(d, "%02d:%02d" % divmod(m, 60)) for m in range(8 * 60, 20 * 60, 15)]
+
+
+def test_blend_disabled_by_default_emits_nothing():
+    cache = {}
+    assert run(dict(DEFAULTS, mode="blend"), at(TODAY, "15:45"), blend_data(), cache=cache) == {}
+    assert cache == {}
+
+
+def test_blend_refuses_a_live_tick_like_every_mode(capsys, monkeypatch):
+    cache = {}
+    assert run(cfg(mode="blend"), at(TODAY, "10:00"), blend_data(), cache=cache, mode="FULL") == {}
+    assert "REFUSING" in capsys.readouterr().out and cache == {}
+    assert run(cfg(mode="blend", _nexus_is_live_mode=True), at(TODAY, "10:00"), blend_data()) == {}
+    monkeypatch.setattr(lane, "_engine_run_mode", lambda: "live")
+    assert run(cfg(mode="blend"), at(TODAY, "10:00"), blend_data(), cache=cache) == {}
+    assert cache == {}
+
+
+def test_blend_weights_above_one_are_refused_and_logged_once(capsys):
+    bad = cfg(mode="blend", blend_sleeves=[{"mode": "ibs_overlay", "weight": 0.7},
+                                           {"mode": "noise_momentum", "weight": 0.7}])
+    cache = {}
+    assert run(bad, at(TODAY, "10:00"), blend_data(), cache=cache) == {}
+    assert run(bad, at(TODAY, "10:30"), blend_data(), cache=cache) == {}
+    out = capsys.readouterr().out
+    assert out.count("REFUSING") == 1 and "> 1" in out
+    assert "_strategy_lab_blend" not in cache
+
+
+def test_a_50_50_blend_buys_the_spy_core_and_the_intraday_tqqq_entry():
+    """Two sessions on a $6,000 account. The noise sleeve trades its 30-minute
+    grid at half size; the IBS sleeve's first decision (15:45) buys the SPY
+    core at half the account; the next session's TQQQ entry leaves SPY alone
+    (no daily rebalance)."""
+    data = blend_data()
+    emu = FakeEmulator(cash=6000.0, positions={})
+    cache, orders = {}, []
+    for d in (TODAY, NEXT):
+        for t in blend_steps(d):
+            out = run(cfg(mode="blend"), t, data, emu=emu, cache=cache)
+            if out:
+                nav = emu.get_portfolio_value(PRICES)
+                for sym, side in sorted((s, v) for s, v in out.items() if not s.startswith("_")):
+                    size = out["_nexus_position_sizes"][sym]
+                    orders.append((d, "%02d:%02d" % (t.hour, t.minute), sym, side,
+                                   size.get("buy_cash", 0.0) / nav if side == 1 else size["sell_fraction"]))
+                assert out["_nexus_discovered"] == ["QQQ", "SPY", "SQQQ", "TQQQ", "UPRO"]
+                fill(emu, out, PRICES)
+    by = {(d, sym, side): x for d, _, sym, side, x in orders}
+    when = [(d, sym, side) for d, _, sym, side, _ in orders]
+    assert when == [(TODAY, "TQQQ", 1), (TODAY, "TQQQ", -1), (TODAY, "SQQQ", 1),
+                    (TODAY, "SPY", 1), (TODAY, "SQQQ", -1),
+                    (NEXT, "TQQQ", 1), (NEXT, "TQQQ", -1)]
+    # half of the standalone ~64% TQQQ entry, and the SPY core at half the account
+    assert 0.30 < by[(TODAY, "TQQQ", 1)] < 0.34
+    assert 0.30 < by[(TODAY, "SQQQ", 1)] < 0.34
+    assert by[(TODAY, "SPY", 1)] == pytest.approx(0.5)
+    assert 0.31 < by[(NEXT, "TQQQ", 1)] < 0.36
+    assert by[(TODAY, "SQQQ", -1)] == 1.0 and by[(NEXT, "TQQQ", -1)] == 1.0
+    # after two sessions the account holds the SPY core and nothing intraday
+    assert set(emu._positions) == {"SPY"}
+    assert emu._positions["SPY"] * PRICES["SPY"] == pytest.approx(3000.0, rel=0.01)
+    state = cache["_strategy_lab_blend"]["sleeves"]
+    assert state["0:ibs_overlay"]["slot"] == "ibs_overlay|%s|15:45" % NEXT.isoformat()
+    assert state["1:noise_momentum"]["slot"] == "noise_momentum|%s|15:45" % NEXT.isoformat()
+
+
+def test_one_sleeves_sale_funds_another_sleeves_buy_on_the_same_tick():
+    """15:45: the noise sleeve flattens $5,000 of SQQQ while the IBS sleeve
+    unswaps (sell $1,250 UPRO, buy $1,250 SPY). With no cash, the SPY buy is
+    paid by both sales; the UPRO sale alone would cover only 0.95 x $1,250."""
+    d1 = TODAY
+    data = noise_data()
+    closes = [500.0] * 26
+    closes[10], closes[18], closes[24] = 505.0, 495.0, 504.0     # IBS 0.9: unswap
+    data["SPY"] = day_bars(d1, closes=closes, open_px=500.0)
+    emu = FakeEmulator(cash=0.0, positions={"SPY": 7.5, "UPRO": 15.625, "SQQQ": 250.0})
+    prior = (d1 - timedelta(days=1)).isoformat()
+    cache = {"_strategy_lab_blend": {"sleeves": {
+        "0:ibs_overlay": {"slot": "ibs_overlay|%s|15:45" % prior, "targets": {"SPY": 0.75, "UPRO": 0.25},
+                          "weight": 0.5},
+        "1:noise_momentum": {"slot": "noise_momentum|%s|15:30" % d1.isoformat(), "targets": {"SQQQ": 1.0},
+                             "weight": 0.5}}}}
+    out = run(cfg(mode="blend"), at(d1, "15:45"), data, emu=emu, cache=cache)
+    assert out.get("SQQQ") == -1 and out.get("UPRO") == -1 and out.get("SPY") == 1
+    sizes = out["_nexus_position_sizes"]
+    assert sizes["SQQQ"]["sell_fraction"] == 1.0 and sizes["UPRO"]["sell_fraction"] == 1.0
+    assert sizes["SPY"]["buy_cash"] == pytest.approx(1250.0)
+    assert sizes["SPY"]["buy_cash"] > 0.95 * 1250.0 * 0.994
+    assert sizes["_cash_reserve_floor_pct"] == 0.0
+
+
+def test_two_sleeves_on_spy_send_one_net_spy_order():
+    """Oct 30 2026: the calendar sleeve leaves the month-end window (buys back
+    its SPY) while the IBS sleeve swaps a quarter of its SPY into UPRO: one
+    SPY buy of 37.5% of NAV, not a sale and a buy."""
+    d = date(2026, 10, 30)
+    closes = [500.0] * 26
+    closes[10], closes[18], closes[24] = 505.0, 495.0, 496.0     # IBS 0.1: swap
+    data = {"SPY": day_bars(d, closes=closes, open_px=500.0)}
+    emu = FakeEmulator(cash=0.0, positions={"SPY": 10.0, "SSO": 25.0, "TMF": 33.0, "BIL": 850.0 / 91.0})
+    c = cfg(mode="blend", blend_sleeves=[{"mode": "ibs_overlay", "weight": 0.5},
+                                         {"mode": "calendar_overlay", "weight": 0.5}])
+    cache = {"_strategy_lab_blend": {"sleeves": {
+        "0:ibs_overlay": {"slot": "ibs_overlay|2026-10-29|15:45", "targets": {"SPY": 1.0}, "weight": 0.5},
+        "1:calendar_overlay": {"slot": "calendar_overlay|2026-10-29|15:45",
+                               "targets": {"SSO": 0.5, "TMF": 0.33, "BIL": 0.17}, "weight": 0.5}}}}
+    out = run(c, at(d, "15:45"), data, emu=emu, cache=cache)
+    assert out.get("SPY") == 1 and out.get("UPRO") == 1
+    assert out.get("SSO") == -1 and out.get("TMF") == -1 and out.get("BIL") == -1
+    assert out["_nexus_position_sizes"]["SPY"]["buy_cash"] == pytest.approx(3750.0)
+    assert out["_nexus_sell_enforcement"] == ["BIL", "SSO", "TMF"]

@@ -97,3 +97,23 @@ def test_an_existing_doc_is_updated_in_place_and_a_protected_one_is_refused():
     assert not any((m, p) == ("POST", "/strategies") for m, p, _ in seen)
     with pytest.raises(SystemExit):
         setup.main(call=_fake(setup, [], {"id": 200, "name": setup.DOC_NAME}, instance), argv=[])
+
+
+
+def test_blend_setup_adds_every_sleeves_symbols_to_the_instance():
+    setup = _module()
+    cfg = setup.config_for("blend")
+    assert cfg["mode"] == "blend" and cfg["blend_sleeves"] == DEFAULTS["blend_sleeves"]
+    assert setup.stocks_for(cfg) == ["QQQ", "SPY", "SQQQ", "TQQQ", "UPRO"]
+    seen = []
+    instance = {"id": setup.INSTANCE_ID, "strategy_id": 555, "granularity_time_increment": 900}
+    assert setup.main(call=_fake(setup, seen, {"id": 555, "name": setup.DOC_NAME}, instance),
+                      argv=["--mode", "blend"]) == 0
+    added = [b["symbol"] for m, p, b in seen if m == "POST" and p == f"/instances/{setup.INSTANCE_ID}/stocks"]
+    assert added == ["QQQ", "SPY", "SQQQ", "TQQQ", "UPRO"]
+    doc = next(b for m, p, b in seen if (m, p) == ("PUT", "/strategies/555"))
+    assert doc["strategies"][0]["config"]["mode"] == "blend"
+    fresh = []
+    assert setup.main(call=_fake(setup, fresh), argv=["--mode", "blend"]) == 0
+    inst = next(b for m, p, b in fresh if (m, p) == ("POST", "/instances"))
+    assert inst["stocks"] == ["QQQ", "SPY", "SQQQ", "TQQQ", "UPRO"]

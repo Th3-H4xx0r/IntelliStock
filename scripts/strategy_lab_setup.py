@@ -4,9 +4,12 @@
     python3 scripts/strategy_lab_setup.py [--mode MODE]
 
 MODE is one of noise_momentum (default), ibs_overlay, calendar_overlay,
-trend_sleeve. Idempotent: re-running finds the existing rows, PUTs the lane
-back to enabled DEFAULTS with the chosen mode, and adds that mode's symbols
-to the instance (it never removes any). Docs 200 (the live champion) and 201
+trend_sleeve, blend. Idempotent: re-running finds the existing rows, PUTs the
+lane back to enabled DEFAULTS with the chosen mode, and adds that mode's
+symbols to the instance (it never removes any). --mode blend writes the
+default sleeves (50% ibs_overlay + 50% noise_momentum) and adds every
+sleeve's symbols; a custom blend_sleeves edited into the doc afterwards is
+overwritten by a re-run, and its extra symbols must be added to the instance. Docs 200 (the live champion) and 201
 (the EB lab) are REFUSED outright. Pattern copied from scripts/ht_lab_setup.py.
 
 Nothing here starts the instance or posts a backtest. The lane itself refuses
