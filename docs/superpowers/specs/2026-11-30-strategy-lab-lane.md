@@ -1,7 +1,8 @@
 # Strategy Lab lane (backtest only)
 
 Date: 2026-11-30. Branch: feat/strategy-lab-lane. Status: built and unit-tested;
-never run on the engine.
+never run on the engine. 2026-12-01: mode blend added on feat/strategy-lab-blend
+(section "blend" below), also never run on the engine.
 
 One run-once lane, strategy_lab (class StrategyLab), expresses by document
 config the rule-based strategies hunt 3 wants the engine to judge. It is inert
@@ -10,10 +11,10 @@ backtest.
 
 | File | Role |
 |---|---|
-| backend/strategy_lab.py | Pure rules: session clock, NYSE rules, the four modes, the point-in-time boundary |
+| backend/strategy_lab.py | Pure rules: session clock, NYSE rules, the four modes, the blend, the point-in-time boundary |
 | backend/strategies/strategy_lab.py | Wrapper: live refusal, slot dedupe, order emission (copied from strategy_ht) |
 | scripts/strategy_lab_setup.py | Creates doc "Strategy Lab" and instance strategy-lab (granularity 900, stopped) |
-| backend/tests/test_strategy_lab*.py | Pure, wrapper and setup tests |
+| backend/tests/test_strategy_lab*.py | Pure, blend, wrapper and setup tests |
 
 The lane itself edited no existing file. The "etf-measured" cost preset (fact
 e) was added afterwards to simulated_execution.py and
@@ -233,6 +234,136 @@ with the 5% drift band and the $50 minimum order.
   (trend_use_intraday_price).
 - With too little history the sleeve stays off, and the lane logs it.
 
+### blend (several modes as sleeves of one account)
+
+Added 2026-12-01 on feat/strategy-lab-blend. Code: blend_config, blend_weights
+and blend_step in backend/strategy_lab.py; StrategyLab._run_blend in the
+wrapper; tests in backend/tests/test_strategy_lab_blend.py and the blend
+section of test_strategy_lab_run_once.py.
+
+Config:
+- blend_sleeves: a list of {"mode", "weight", "overrides"}. The default is
+  ibs_overlay 0.5 + noise_momentum 0.5 with empty overrides, so each runs on
+  its own mode's DEFAULTS. A sleeve's config is the lane config (DEFAULTS +
+  the document's keys), then its overrides, then its mode.
+- Weights must be finite, >= 0 and sum to <= 1; the rest is cash. A weight
+  sum above 1, a blend inside a blend, an unknown mode, or overrides that set
+  mode or a blend_* key refuse the whole blend: the lane logs REFUSING once
+  and sends no orders.
+- Order keys (min_order_usd, cost_haircut_pct, the two credit flags, the
+  single-position cap) are read once, for the whole account, from the lane
+  config. core_band_pct is per sleeve (see the band below).
+- blend_regime: {"enabled": false, "symbol": "SPY", "sma_sessions": 50,
+  "above": [0.5, 0.5], "below": [0.5, 0.5]}. Disabled by default, and above
+  and below equal the static weights, so enabling it changes nothing until
+  they are set.
+
+Each engine step (blend_step):
+1. Every sleeve's decision_slot and decide run on the sleeve's config, exactly
+   as the standalone mode. No rule logic is duplicated.
+2. Slots are deduped per sleeve. The cache entry _strategy_lab_blend holds,
+   per sleeve (key "index:mode"), its last slot key, its last book and the
+   weight that book was traded at. Two sleeves due on one step both act; one
+   sleeve acting never consumes another's slot, including two sleeves of the
+   same mode. A sleeve with no slot keeps its last book.
+3. The noise sleeve's "keep the entry units while the direction holds"
+   (hold_overlay_units) runs on that sleeve alone, against its own last book.
+   It never freezes another sleeve's leg, even on the same symbol.
+4. When at least one sleeve produced a book, the account book is the sum over
+   sleeves of weight x book. The legs traded are: every symbol whose weighted
+   contribution from some sleeve changed (entry, exit, flip, swap, or a new
+   regime weight); a book leg the account holds none of (a buy that never
+   filled); and a lane symbol the account holds that no sleeve wants.
+   Nothing else is traded.
+5. On a traded symbol, the sleeves that changed it get weight x their new
+   book. The sleeves that did not change it keep their share of what the
+   account actually holds, split by their previous contributions. So two
+   sleeves on one symbol net into one target and one order: on 2026-10-30 the
+   calendar sleeve buying back its SPY (+50%) and the IBS sleeve swapping a
+   quarter of its SPY into UPRO (-12.5%) send one SPY buy of 37.5% of NAV.
+6. The traded legs go through strategy_x.targets_to_orders with owned = those
+   legs and core_band_pct 0, then the same two-pass same-tick funding as every
+   mode. One sleeve's buy can spend 95% of another sleeve's same-tick sale (a
+   test pins an IBS unswap funded by the noise sleeve's 15:45 flatten).
+7. The universe is the union of the sleeves' universes (plus the regime
+   symbol). scripts/strategy_lab_setup.py --mode blend adds QQQ, SPY, SQQQ,
+   TQQQ and UPRO for the default pair.
+
+No daily rebalance. Sleeves drift between their own trades. A sleeve is
+re-weighted to weight x the account NAV only on the legs it changes, when it
+changes them. This is not a daily-rebalanced 50/50:
+- The IBS sleeve trades a few times a month, and its SPY drifts with SPY in
+  between. The noise sleeve re-enters almost every session, so it is sized
+  off 50% of the current NAV every day. It behaves like a rebalanced sleeve;
+  the IBS sleeve does not. In a rally the SPY share climbs above 50%.
+- Cash is pooled. If drifting sleeves sit above their weights, an entry of
+  another sleeve is clipped to the cash on hand (targets_to_orders spends at
+  most cash x (1 - 0.6%)). With SPY drifted to 80% of NAV, a 33% TQQQ entry
+  gets about 20%.
+- A daily-rebalanced mix would sell the winner back to its weight every day.
+  It is not offered: that is churn the rules do not make.
+
+The drift band and the $50 minimum:
+- The band applies per sleeve leg, in the sleeve's own units: a re-size of a
+  leg the sleeve already holds by no more than its core_band_pct (5%) keeps
+  the last traded weight and is not traded. It is measured from the last
+  traded weight, so small steps cannot creep past it. Entries and exits are
+  never banded, and the weight-scaled account order is never banded. So a
+  sleeve weight below 1 cannot push an entry under the band. The standalone
+  modes' idle-cash top-up is not used.
+- Only min_order_usd ($50) can skip a changed leg, on the net order per
+  symbol. At sleeve weight 0.5, a leg is skipped below these account sizes:
+
+| Leg | Order at weight 0.5 | Skipped below |
+|---|---|---|
+| Noise entry at exposure L = min(3, 2% / 14-session daily vol) | NAV x 0.5 x L/3 | $300 / L: $100 at 3x, $150 at 2x, $300 at 1x, $600 at 0.5x, $900 at 0.33x (a 6% daily vol, near the March 2020 peak) |
+| IBS swap (25% of the sleeve) | NAV x 0.125 | $400 |
+| Calendar month-end BIL leg (17%) | NAV x 0.085 | $590 |
+| Trend sleeve leg (5%) | NAV x 0.025 | $2,000 |
+
+  At $6,000 a noise entry is about $1,000 at 1x and $2,000 at 2x. It would be
+  skipped only at an exposure under 0.05x, i.e. a 14-session daily vol above
+  40%, which has not happened. The cash on hand can clip an entry (above);
+  the band cannot.
+
+Regime weights (blend_weights):
+- **SMA200 cannot be computed from the warm-up.** At granularity 900 the
+  engine hands history from 90 calendar days (about 62 sessions) before the
+  backtest start, growing as the backtest runs (fact a). A 200-session SMA
+  therefore arms only about 138 sessions (6.5 months) into a window, and
+  never in a shorter window. Daily bars would carry 700 days, but the lane
+  needs 15-minute bars. The default is SMA50, which fits in the warm-up.
+- The regime compares the PRIOR session's regular-hours close of the symbol
+  with its SMA over the last sma_sessions prior closes (that close
+  included). Today's bars are never read, so the weights are fixed for the
+  whole session; they are computed once per session and cached.
+- With too little history the lane uses the static weights, and each
+  decision's log line says so ("blend_regime unarmed: SPY has 62 prior
+  sessions, SMA200 needs 200; static weights").
+- A switch changes every sleeve's contribution, so every sleeve is re-weighted
+  at the first sleeve decision of the session after the switch. With the
+  default pair that is the noise sleeve's 10:00 slot, which also trades the
+  IBS sleeve's SPY outside its own 15:45 slot.
+
+Limits (what blend cannot express faithfully):
+- **No sub-accounts.** Sleeve P&L is not ledgered. A sleeve's trade re-sizes
+  its changed legs to weight x the whole account's NAV, so a losing sleeve is
+  topped up and a winning one trimmed on its own trades, not on a schedule.
+  Neither two separate accounts nor a rebalanced mix is reproduced.
+- **Shared symbols are split by estimate.** What the account holds of a
+  symbol two sleeves hold is split by their contributions when each last
+  traded it. That equals their real units only if both traded it at the same
+  NAV.
+- **Partial fills are not repaired.** A fully missing leg or a fully stray
+  holding is traded at the next sleeve decision. A leg that filled only in
+  part stays that way until its sleeve changes it. A standalone mode
+  re-targets every slot and would repair a shortfall above its band.
+- **Regime timing.** A switch trades at the first sleeve slot (10:00), not at
+  the open, and SMA200 is unarmed for the first 6.5 months of every window.
+- **Setup.** --mode blend writes the default pair. A custom blend_sleeves
+  edited into the doc is overwritten by re-running the setup script, and its
+  extra symbols must be added to the instance by hand.
+
 ## What the lane cannot express faithfully
 
 - **Cost.** Use "etf-measured" (fact e). Noise momentum breaks even at about
@@ -280,10 +411,14 @@ with the 5% drift band and the $50 minimum order.
   next morning's buy near 95% of NAV for a lane that round-trips daily.
 - **Calendar.** Holidays are projected by rule. A surprise closure inside a
   month-end or FOMC window shifts that window by a day.
+- **Blend.** Sleeves share one account with no sub-ledger, drift between
+  their own trades, and the regime cannot use SMA200 for the first 6.5 months
+  of a window. See "Limits" in the blend section.
 
 ## Running it (the operator's lead, not this branch)
 
-1. python3 scripts/strategy_lab_setup.py --mode ibs_overlay (or another mode).
+1. python3 scripts/strategy_lab_setup.py --mode ibs_overlay (or another mode,
+   or blend for the default 50/50 IBS + noise pair).
    This creates or updates the doc and adds the mode's symbols to the stopped
    instance strategy-lab at granularity 900. Docs 200 and 201 are refused.
 2. POST one backtest at a time with granularity "900" and equity_cost_tiers
