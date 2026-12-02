@@ -117,8 +117,18 @@ def paper_account_refusal(instance, brokerage, *, instance_id, adapter_paper, br
 def verify_paper_account(cfg, portfolio_emulator, *, lookup, broker_module) -> str:
     """paper_account_refusal on fresh reads: the Instances row and its linked
     BrokerageAccounts row (lookup(table, id)), the live adapter's own paper
-    flag, and the broker process's live_broker_paper. Any error refuses."""
-    iid = str((cfg or {}).get("instance_id") or "").strip()
+    flag, and the broker process's live_broker_paper. Any error refuses.
+
+    The instance is the BROKER PROCESS's own instance_id, never the one the
+    tick's config carries: a document can store an instance_id, and the
+    dispatcher does not overwrite it. The live adapter, when it says which
+    instance it trades for, must agree."""
+    iid = str(getattr(broker_module, "instance_id", "") or "").strip() if broker_module is not None else ""
+    if not iid:
+        return "the broker process has no instance_id"
+    adapter_iid = getattr(portfolio_emulator, "_instance_id", None)
+    if adapter_iid is not None and str(adapter_iid).strip() != iid:
+        return "the live adapter trades for instance %r, not %r" % (adapter_iid, iid)
     try:
         instance = lookup("Instances", iid) if iid else None
         bid = instance.get("brokerage_id") if isinstance(instance, dict) else None
@@ -155,40 +165,35 @@ def order_ceiling(cfg) -> int:
     return value if value >= 2 and value == raw else 0
 
 
-def same_day_order_gate(cfg, symbol, side, *, counts, local, day):
+def same_day_order_gate(cfg, symbol, side, *, counts):
     """None unless symbol is one of the lane's intraday legs. Otherwise
     (allowed, entry_sequence, why) for one more order of side today.
 
     The broker's restart guard sends one order per side per symbol per day;
-    for these legs a ceiling of orders per symbol per day replaces it. The
-    count is the larger of the broker's (counts.orders_today_count, today's
-    non-rejected Alpaca orders as of the last refresh) and this process's
-    own (local, every order this gate let through), so a stale broker count
-    cannot let a loop run away. A buy needs room for its exit: it is allowed
-    only while two more orders fit. entry_sequence is the sells the broker
-    has today: a re-entry after an exit gets a fresh order identity, a
+    for these legs this replaces it. A SELL is always allowed: refusing an
+    exit would hold TQQQ/SQQQ overnight, and a sell can never exceed what is
+    held. A BUY is allowed while counts.orders_today_count(symbol) (today's
+    orders Alpaca ACCEPTED: the adapter counts each accepted submit and
+    resets to Alpaca truth on refresh) plus two (the buy and its exit) fits
+    in live_max_orders_per_symbol_day. Its entry_sequence is the sells
+    accepted today: a re-entry after an exit gets a fresh order identity, a
     replay of the same entry does not."""
     sym = str(symbol or "").strip().upper()
     if sym not in noise_legs(cfg):
         return None
     side = str(side or "").strip().lower()
+    if side != "buy":
+        return True, 0, "sell %s: exits are never capped" % sym
     ceiling = order_ceiling(cfg)
     try:
-        broker_total = int(counts.orders_today_count(sym))
-        broker_sells = int(counts.orders_today_count(sym, "sell"))
+        used = int(counts.orders_today_count(sym))
+        sells = int(counts.orders_today_count(sym, "sell"))
     except Exception:  # noqa: BLE001 - an unreadable count is the old guard's to judge
         return None
-    key = "%s|%s" % (day, sym)
-    mine = local.setdefault(key, {"buy": 0, "sell": 0})
-    used = max(broker_total, mine["buy"] + mine["sell"])
-    need = 2 if side == "buy" else 1
-    if ceiling <= 0 or used + need > ceiling:
-        return False, 0, ("%s %s refused: %d of %d orders already sent today (the last "
-                          "%s is kept for an exit)" % (side, sym, used, ceiling,
-                                                       "slot" if side == "buy" else "one"))
-    mine[side] = mine.get(side, 0) + 1
-    seq = max(0, broker_sells) if side == "buy" else 0
-    return True, seq, "%s %s: order %d of %d today" % (side, sym, used + 1, ceiling)
+    if ceiling <= 0 or used + 2 > ceiling:
+        return False, 0, ("buy %s refused: %d of %d orders accepted today; the last is kept "
+                          "for the exit" % (sym, used, ceiling))
+    return True, max(0, sells), "buy %s: order %d of %d today (entry %d)" % (sym, used + 1, ceiling, sells)
 
 
 def paper_live_config(specs):
@@ -348,11 +353,19 @@ def flatten_minute(cfg, day):
     return min(mins) if mins else None
 
 
-def stray_noise_legs(cfg, held_weights, day, minute, known=None):
-    """([intraday legs to sell now], why). known: the legs some noise sleeve's
-    state says it holds, or None when the mode keeps no such state."""
+def stray_noise_legs(cfg, held_quantities, day, minute, known=None):
+    """([intraday legs to sell now], why). held_quantities: {symbol: shares},
+    by quantity so an unpriced leg, or one held at NAV <= 0, still counts.
+    known: the legs some noise sleeve's state says it holds, or None when the
+    mode keeps no such state."""
     legs = noise_legs(cfg)
-    held = sorted(s for s in legs if float((held_weights or {}).get(s, 0.0) or 0.0) > 0)
+    qty = {}
+    for s, q in (held_quantities or {}).items():
+        try:
+            qty[str(s).strip().upper()] = float(q or 0.0)
+        except (TypeError, ValueError):
+            continue
+    held = sorted(s for s in legs if qty.get(s, 0.0) > 0)
     if not held:
         return [], ""
     flat = flatten_minute(cfg, day)

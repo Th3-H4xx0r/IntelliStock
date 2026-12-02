@@ -157,9 +157,8 @@ class Counts:
         return sum(row.values()) if side is None else row.get(side, 0)
 
 
-def gate(symbol, side, counts, local=None, cfg=LAB):
-    return live.same_day_order_gate(cfg, symbol, side, counts=counts,
-                                    local=local if local is not None else {}, day="2026-12-02")
+def gate(symbol, side, counts, cfg=LAB):
+    return live.same_day_order_gate(cfg, symbol, side, counts=counts)
 
 
 def test_only_the_intraday_legs_are_exempt():
@@ -174,23 +173,14 @@ def test_a_re_entry_buy_carries_the_sells_already_sent_today():
     assert allowed and seq == 0
 
 
-def test_the_ceiling_always_leaves_room_for_the_exit():
+def test_the_ceiling_always_leaves_room_for_the_exit_and_never_caps_a_sell():
     ceiling = LAB["live_max_orders_per_symbol_day"]
     near = Counts(TQQQ={"buy": ceiling // 2 - 1, "sell": ceiling // 2 - 1})    # ceiling - 2 orders
     assert gate("TQQQ", "buy", near)[0] is True
     full = Counts(TQQQ={"buy": ceiling // 2, "sell": ceiling // 2 - 1})          # ceiling - 1
     assert gate("TQQQ", "buy", full)[0] is False
     assert gate("TQQQ", "sell", full)[0] is True
-    assert gate("TQQQ", "sell", Counts(TQQQ={"buy": ceiling // 2, "sell": ceiling // 2}))[0] is False
-
-
-def test_the_ceiling_counts_this_process_too_so_a_stale_broker_count_cannot_run_away():
-    local = {}
-    allowed = 0
-    for _ in range(100):
-        ok, _, _ = gate("SQQQ", "buy", Counts(), local=local)
-        allowed += bool(ok)
-    assert allowed == LAB["live_max_orders_per_symbol_day"] - 1
+    assert gate("TQQQ", "sell", Counts(TQQQ={"buy": ceiling, "sell": ceiling}))[0] is True
 
 
 def test_the_default_ceiling_fits_the_noise_grid():
@@ -215,8 +205,7 @@ def test_the_pdt_floor_now_defaults_to_the_reg_t_minimum():
 
 def _broker_fns(**globals_):
     ns = {"mode": "live", "MODE_LIVE": "live", "live_broker_type": "alpaca",
-          "live_broker_paper": True, "_log": lambda *a, **k: None,
-          "_strategy_lab_orders_seen": {}}
+          "live_broker_paper": True, "_log": lambda *a, **k: None}
     ns.update(globals_)
     return extract(("_strategy_lab_paper_live_cfg", "_strategy_lab_same_day_gate",
                     "_strategy_lab_paper_exemptions"), namespace=ns)
@@ -248,16 +237,6 @@ def test_the_broker_marks_the_adapter_pdt_exempt_for_a_paper_lab_document_only()
     assert adapter._pdt_preflight_exempt is True
     _broker_fns(live_adapter=adapter, live_broker_paper=False)["_strategy_lab_paper_exemptions"]([LAB_SPEC])
     assert adapter._pdt_preflight_exempt is False
-
-
-def test_the_restart_guard_site_consults_the_lab_gate_and_resets_the_sequence_per_symbol():
-    src = source()
-    guard = src.index("portfolio_emulator.ordered_today(symbol, _side_word)")
-    block = src[guard - 600:guard + 2500]
-    assert "_lab_entry_seq = 0" in block[:900]
-    assert "_strategy_lab_same_day_gate(" in block
-    site = src.index("_build_strategy_stock_intent(\n", guard)
-    assert "entry_sequence=_lab_entry_seq if decision == 1 else 0" in src[site:site + 3000]
 
 
 def test_the_intent_builder_forwards_the_entry_sequence():

@@ -66,6 +66,16 @@ from broker_adapters.errors import (
     OptionsNotPermitted,
 )
 from broker_adapters._client_order_id import make_client_order_id
+
+
+def _ny_session_day() -> str:
+    """Today's date in New York (the session the order counts belong to)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    except Exception:
+        return datetime.now(timezone.utc).date().isoformat()
+
 from broker_adapters._wal import LiveOrderWAL
 
 
@@ -302,6 +312,10 @@ class AlpacaAdapter(BrokerAdapter):
         # ({symbol: {side: n}}). Read only by the Strategy Lab paper
         # same-day gate (broker._strategy_lab_same_day_gate).
         self._orders_today_counts: dict[str, dict[str, int]] = {}
+        # The NY session date those counts belong to. refresh_orders_today
+        # resets them to Alpaca truth; every accepted submit adds one
+        # (_note_order_accepted), so they are current mid-session too.
+        self._orders_today_counts_day: Optional[str] = None
         # 2026-12-02: set per tick by broker._strategy_lab_paper_exemptions,
         # True only for a Strategy Lab paper forward-test document on a paper
         # account. Skips the PDT branch of _preflight_buy (FINRA retired the
@@ -674,6 +688,7 @@ class AlpacaAdapter(BrokerAdapter):
             with self._lock:
                 self._orders_today = dict(out)
                 self._orders_today_counts = {}
+                self._orders_today_counts_day = _ny_session_day()
             return out
         for o in orders:
             try:
@@ -701,6 +716,7 @@ class AlpacaAdapter(BrokerAdapter):
         with self._lock:
             self._orders_today = dict(out)
             self._orders_today_counts = counts
+            self._orders_today_counts_day = _ny_session_day()
             # 2026-04-23 F3: stamp the NY session date so maybe_rollover()
             # can detect a midnight rollover without a second REST call.
             try:
@@ -783,6 +799,8 @@ class AlpacaAdapter(BrokerAdapter):
         any refresh. Read by the Strategy Lab paper same-day gate."""
         try:
             with self._lock:
+                if getattr(self, "_orders_today_counts_day", None) != _ny_session_day():
+                    return 0
                 bucket = dict((getattr(self, "_orders_today_counts", {}) or {})
                               .get(str(symbol).upper()) or {})
             if side is None:
@@ -790,6 +808,23 @@ class AlpacaAdapter(BrokerAdapter):
             return int(bucket.get(str(side).lower(), 0))
         except Exception:
             return 0
+
+    def _note_order_accepted(self, symbol: str, side: str) -> None:
+        """Count one order Alpaca accepted, for orders_today_count. Only the
+        counts move: _orders_today (the restart guard's cache) is untouched."""
+        try:
+            sym, side = str(symbol or "").upper(), str(side or "").lower()
+            if not sym or side not in ("buy", "sell"):
+                return
+            day = _ny_session_day()
+            with self._lock:
+                if getattr(self, "_orders_today_counts_day", None) != day:
+                    self._orders_today_counts = {}
+                    self._orders_today_counts_day = day
+                bucket = self._orders_today_counts.setdefault(sym, {})
+                bucket[side] = bucket.get(side, 0) + 1
+        except Exception:
+            pass
 
     # --- Order submission ---
 
@@ -1151,6 +1186,7 @@ class AlpacaAdapter(BrokerAdapter):
                         f"actually recorded it)",
                         "green",
                     )
+                    self._note_order_accepted(symbol, side)
                     return existing
             except BrokerError:
                 # Query itself is transient - leave WAL in `intent` for next
@@ -1334,6 +1370,7 @@ class AlpacaAdapter(BrokerAdapter):
                 raise parsed
 
         self._wal.mark_submitted(client_order_id, str(order.id))
+        self._note_order_accepted(symbol, side)
         # 2026-04-22 Fix 4.2: ACCEPTED log (order accepted, awaiting fill).
         _alog(
             "BROKER",

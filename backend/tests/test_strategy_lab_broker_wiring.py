@@ -35,12 +35,17 @@ EB_DOC_200_ENVELOPE = RiskLimits(max_order_fraction="0.70", max_symbol_fraction=
 
 
 def _limits():
+    """The envelope functions as a LIVE broker on a PAPER account runs them
+    (the lab entry counts only there; see test_strategy_lab_review_fixes)."""
     return extract(("_strategy_eb_risk_limits", "_strategy_eb_single_position_pct",
-                    "_truthy", "_merged_strategy_settings"),
+                    "_truthy", "_merged_strategy_settings", "_strategy_lab_paper_live_cfg",
+                    "_strategy_lab_paper_live_verified"),
                    assigns=("_LANE_ENABLE_FLAGS",),
                    namespace={"_log": lambda *a, **k: None,
                               "_live_risk_limits_last_reason": "",
-                              "_core_sleeve_cfg_raw": lambda specs: {}})
+                              "_core_sleeve_cfg_raw": lambda specs: {},
+                              "mode": "live", "MODE_LIVE": "live",
+                              "live_broker_type": "alpaca", "live_broker_paper": True})
 
 
 def test_the_lab_is_registered_under_its_paper_live_flag_only():

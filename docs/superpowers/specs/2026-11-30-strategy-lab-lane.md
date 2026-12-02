@@ -148,7 +148,8 @@ the marker is computed from that parameter, so it is always False.
 A live tick is refused (logged REFUSING, nothing cached, {} returned) unless
 strategy_lab_paper_live_enabled is true AND every paper check passes
 (strategy_lab_live.paper_account_refusal, on fresh reads each tick): the
-Instances row matches the tick's instance_id and links a brokerage; that
+Instances row of the broker process's own instance_id (never one a document
+stores in its config; the live adapter must agree) links a brokerage; that
 BrokerageAccounts row is brokerage_type "alpaca", alpaca_paper is exactly true,
 alpaca_base_url is https://paper-api.alpaca.markets, and the account number,
 when stored, starts with PA; the live adapter's own `_paper` is true; the
@@ -255,21 +256,26 @@ Read from the code on main c6df8df2 (line numbers are this branch's).
   (2 minutes before the close; the flatten time for TQQQ/SQQQ). The 15:45 IBS
   swap therefore sells SPY at 15:46 and buys UPRO at 15:51 when the cash on
   hand does not cover it.
-- **Same-day re-entries (TQQQ/SQQQ only, this lane on paper only).** The
-  restart guard is replaced, for these two symbols, by a ceiling of
-  live_max_orders_per_symbol_day (16) orders per symbol per NY day, both
-  sides (broker.py `_strategy_lab_same_day_gate`,
-  strategy_lab_live.same_day_order_gate). The count is the larger of
-  Alpaca's (today's non-rejected orders, refreshed each tick) and the
-  process's own, and a buy is allowed only while two more orders fit, so an
-  entry always leaves room for its exit. A re-entry buy carries
-  entry_sequence = the sells Alpaca shows today in the symbol
+- **Same-day re-entries (TQQQ/SQQQ only, this lane on paper only).** For
+  these two symbols the restart guard is replaced
+  (broker.py `_same_day_order_guard` -> `_strategy_lab_same_day_gate` ->
+  strategy_lab_live.same_day_order_gate). A SELL is never refused: an exit
+  that could not be retried would hold the leg overnight, and a sell cannot
+  exceed what is held. A BUY is allowed while the orders Alpaca ACCEPTED
+  today in the symbol, plus two (the buy and its exit), fit in
+  live_max_orders_per_symbol_day (16). The adapter counts each accepted
+  submit as it happens (AlpacaAdapter._note_order_accepted) and resets the
+  counts to Alpaca truth whenever refresh_orders_today runs (boot, the NY
+  date change); refused or skipped orders never count. A re-entry buy
+  carries entry_sequence = the sells accepted today in the symbol
   (OrderIntent.entry_sequence, which joins the identity and the stored row
-  only when non-zero): a replay with no exit in between keeps the morning's
-  identity and dedupes, a re-entry after an exit gets its own. SPY and UPRO
-  keep the one-order-per-side guard: the IBS sleeve trades each at most once
-  per side per session. The lane mirrors the ceiling (it does not emit a buy
-  the broker would refuse).
+  only when non-zero): a replay with no exit in between keeps the earlier
+  identity and dedupes, a re-entry after an exit gets its own. An end-to-end
+  test drives buy, sell, buy (and a second round trip) through the real
+  adapter and LiveOrderService. SPY and UPRO keep the one-order-per-side
+  guard: the IBS sleeve trades each at most once per side per session. The
+  lane mirrors the buy ceiling (it does not emit a buy the broker would
+  refuse).
 - **PDT.** The adapter's PDT block is skipped for this lane on paper only
   (`_pdt_preflight_exempt`, set each tick by
   `_strategy_lab_paper_exemptions`); its cash check stays. The lane refuses
@@ -282,10 +288,22 @@ Read from the code on main c6df8df2 (line numbers are this branch's).
   "held but wanted by no sleeve" until a sleeve has booked it once; the live
   state remembers every booked symbol.
 - **Envelope.** The lane is registered in `_LANE_ENABLE_FLAGS` under
-  strategy_lab_paper_live_enabled (not strategy_lab_enabled, so backtest
-  documents stay unregistered), with a defaults_by_lane row: 100% per order,
+  strategy_lab_paper_live_enabled, with a defaults_by_lane row: 100% per order,
   per symbol and leveraged, drawdown rungs 25/35/45% (each stops new buys; kill
-  also cancels open buys), and its 1.0 single-position cap honoured live.
+  also cancels open buys), and its 1.0 single-position cap honoured live. The
+  entry counts only when `_strategy_lab_paper_live_verified` (live, Alpaca,
+  the broker on a PAPER account, the lane enabled with its flag): a
+  real-money document carrying the flag, a disabled lane, or a backtest keeps
+  its limits exactly.
+- **Live refused with a leg open.** If the flag is switched off or the paper
+  check fails while TQQQ/SQQQ is open (and this lane has traded live on the
+  instance), the lane does NOT trade, not even a sell: on a refused tick it
+  cannot prove the account is paper. It logs red on every tick and sends one
+  notification per NY session (live_alerts, tag strategy-lab-open-leg). The
+  operator closes the leg, or restores the check or the flag, after which the
+  next allowed tick flattens it (past 15:45, before the first decision, or
+  unknown to the sleeve's state). A lane that never ran live on the instance
+  raises nothing.
 
 ### Gaps against the backtest
 

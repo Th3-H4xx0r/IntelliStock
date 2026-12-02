@@ -142,7 +142,8 @@ def world(monkeypatch):
                                  "timeframe": timeframe, "db_conn": db_conn, "feed": feed})
         return {s: list(state["data"].get(s, [])) for s in symbols}
 
-    broker = types.SimpleNamespace(mode="live", live_broker_paper=True, fetch_alpaca_historical_bars=fetch)
+    broker = types.SimpleNamespace(mode="live", live_broker_paper=True, instance_id=IID,
+                                   fetch_alpaca_historical_bars=fetch)
     monkeypatch.setitem(sys.modules, "broker", broker)
     monkeypatch.setattr(lane, "_engine_run_mode", lambda: "live")
     monkeypatch.setattr(lane, "_store_lookup", lambda table, rid: state["rows"].get((table, rid)))
@@ -203,7 +204,8 @@ def test_a_missing_brokerage_or_instance_row_is_refused(world, capsys):
     assert tick(cfg(), at(TODAY, "10:01")) == {}
     del world["rows"][("Instances", IID)]
     assert tick(cfg(), at(TODAY, "10:01")) == {}
-    assert tick(cfg(instance_id=""), at(TODAY, "10:01")) == {}
+    world["broker"].instance_id = ""
+    assert tick(cfg(), at(TODAY, "10:01")) == {}
     assert capsys.readouterr().out.count("REFUSING") == 3
 
 

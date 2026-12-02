@@ -138,6 +138,71 @@ def _bar_fetcher(cfg):
     return fetch
 
 
+_OPEN_LEG_ALERTS = set()
+"""(NY date, legs) already notified by _open_leg_alarm in this process."""
+
+
+def _notify(instance_id, message):
+    """One operator notification (Discord via live_alerts). Never raises.
+
+    live_alerts is taken from sys.modules, not imported: this lane is on the
+    backtest no-rewind allow-list, whose import closure must not reach an LLM
+    module, and live_alerts' does. A live broker has it loaded (the Alpaca
+    adapter imports it at construction); without it the red log stands alone."""
+    alerts = sys.modules.get("live_alerts")
+    send = getattr(alerts, "alert_strategy_error", None)
+    if not callable(send):
+        _log("StrategyLab: live_alerts is not loaded; the open-leg alarm is in the log only.",
+             "yellow")
+        return
+    try:
+        send(instance_id=str(instance_id or ""), tag="strategy-lab-open-leg", message=message)
+    except Exception:  # noqa: BLE001 - an alert must never break the tick
+        pass
+
+
+def _open_leg_alarm(cfg, adapter, strategy_cache, current_time, why):
+    """A refused live tick (the paper flag is off, or the paper check failed)
+    while TQQQ/SQQQ is open and this lane has traded live on this instance
+    (its live state is in the cache). The lane does NOT trade: on a refused
+    tick it cannot prove the account is paper, so it may not even sell. It
+    logs red on every tick and notifies once per NY session; the operator
+    closes the leg (or fixes the check / turns the flag back on, which
+    flattens it at the next tick). A lane that never ran live raises nothing,
+    so a document that only carries the lane (EB's TQQQ on alpaca-main) is
+    never paged about."""
+    cache = strategy_cache if isinstance(strategy_cache, dict) else {}
+    if adapter is None or not isinstance(cache.get(_LIVE_KEY), dict):
+        return
+    try:
+        positions = adapter.get_positions() or {}
+    except Exception:  # noqa: BLE001
+        return
+    legs = live.noise_legs(cfg)
+    held = []
+    for sym, qty in positions.items():
+        try:
+            if str(sym).strip().upper() in legs and float(qty or 0.0) > 0:
+                held.append(str(sym).strip().upper())
+        except (TypeError, ValueError):
+            continue
+    if not held:
+        return
+    held = sorted(held)
+    message = ("StrategyLab: %s is open while live trading is refused (%s). It will NOT be sold "
+               "by the lane: close it by hand, or restore the paper check / the flag (the next "
+               "allowed tick flattens it if it is past 15:45 or not in the lane's book)."
+               % (", ".join(held), why))
+    _log(message, "red")
+    day, _ = ny_clock(current_time)
+    key = (day.isoformat() if day else "", tuple(held))
+    if key in _OPEN_LEG_ALERTS:
+        return
+    _OPEN_LEG_ALERTS.add(key)
+    iid = getattr(sys.modules.get("broker"), "instance_id", None) or (cfg or {}).get("instance_id")
+    _notify(iid, message)
+
+
 class _CashOnlyView:
     """The live adapter as the sizing code sees it: cash, positions, value and
     nothing else. A paper margin account's buying power would size buys that
@@ -247,6 +312,7 @@ class StrategyLab:
             why = self._paper_live_refusal(cfg, portfolio_emulator)
             if why:
                 _log(f"StrategyLab: REFUSING to run — {refusal}, and {why}.", "red")
+                _open_leg_alarm(cfg, portfolio_emulator, strategy_cache, current_time, why)
                 return {}
             return self._run_live(cfg, prices, current_time, portfolio_emulator, strategy_cache, mode)
         if portfolio_emulator is None:
@@ -444,7 +510,7 @@ class StrategyLab:
         held_w = _held_weights(positions, eff, nav)
         blend_state = cache.get(_BLEND_KEY) if isinstance(cache.get(_BLEND_KEY), dict) else {}
         stray, stray_why = live.stray_noise_legs(
-            cfg, held_w, day, minute, live.blend_known_noise_legs(cfg, blend_state))
+            cfg, positions, day, minute, live.blend_known_noise_legs(cfg, blend_state))
         floor = live.min_equity_refusal(cfg, nav)
         if floor:
             retry_blocks.append(floor)

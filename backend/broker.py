@@ -4458,6 +4458,20 @@ _LANE_ENABLE_FLAGS = {
     "strategylab": "strategy_lab_paper_live_enabled",
 }
 
+def _strategy_lab_paper_live_verified(cached_strategies) -> bool:
+    """True only when _strategy_lab_paper_live_cfg finds a Strategy Lab paper
+    forward test (live, Alpaca, the broker on a PAPER account, the lane
+    enabled with its paper flag). The strategy_lab entries of
+    _LANE_ENABLE_FLAGS count only then: on any other account or document they
+    widen nothing. Looked up through globals(), here and by its two callers,
+    so a function lifted out of this file without it (the envelope tests)
+    reads False, the safe direction."""
+    check = globals().get("_strategy_lab_paper_live_cfg")
+    try:
+        return callable(check) and check(cached_strategies) is not None
+    except Exception:
+        return False
+
 
 def _strategy_eb_single_position_pct(cached_strategies):
     """Per-document single-position cap for LIVE ticks, mirroring
@@ -4483,6 +4497,11 @@ def _strategy_eb_single_position_pct(cached_strategies):
             flag = _LANE_ENABLE_FLAGS.get(name)
             if flag is None:
                 continue
+            if name in ("strategy_lab", "strategylab"):
+                # Counts only for a verified Strategy Lab paper forward test.
+                _lab_ok = globals().get("_strategy_lab_paper_live_verified")
+                if not (callable(_lab_ok) and _lab_ok(cached_strategies)):
+                    continue
             cfg = _merged_strategy_settings(spec)
             if not _truthy(cfg.get(flag, False)):
                 continue
@@ -4605,6 +4624,13 @@ def _strategy_eb_risk_limits(cached_strategies):
             if flag is None:
                 reasons.append(f"{name or '(unnamed)'} declares no live envelope")
                 continue
+            if name in ("strategy_lab", "strategylab"):
+                # Counts only for a verified Strategy Lab paper forward test.
+                _lab_ok = globals().get("_strategy_lab_paper_live_verified")
+                if not (callable(_lab_ok) and _lab_ok(cached_strategies)):
+                    reasons.append(f"{name}: not a Strategy Lab paper forward test "
+                                   "on a paper account")
+                    continue
             # D3 (2026-09-11): `conditions` UNION `config`, the merge the
             # dispatcher performs before it hands settings to the strategy.
             # Reading `config` alone meant a document that enabled the lane in
@@ -7555,12 +7581,6 @@ def _strategy_lab_live_schedule(cached_strategies):
         return None
 
 
-_strategy_lab_orders_seen = {}
-"""Orders this process let through _strategy_lab_same_day_gate, keyed
-"<NY date>|<symbol>" -> {"buy": n, "sell": n}. The ceiling counts these as
-well as the broker's own count, so a stale refresh cannot let a loop run."""
-
-
 def _strategy_lab_paper_live_cfg(cached_strategies):
     """The merged config of a Strategy Lab paper forward-test lane, or None.
 
@@ -7584,26 +7604,44 @@ def _strategy_lab_paper_live_cfg(cached_strategies):
 def _strategy_lab_same_day_gate(symbol, side, adapter, cached_strategies, now):
     """None (the restart guard as is) for every order but a Strategy Lab paper
     lane's intraday leg (TQQQ/SQQQ). For those: (allowed, entry_sequence, why)
-    from strategy_lab_live.same_day_order_gate, a daily order ceiling per
-    symbol that replaces the one-order-per-side-per-day guard. The noise
-    sleeve exits and re-enters several times a session; the guard dropped
-    every one of those trades on paper."""
-    import datetime as _dt
-    from zoneinfo import ZoneInfo as _ZI
-
+    from strategy_lab_live.same_day_order_gate: a sell is always allowed, and
+    a buy is allowed while the adapter's count of today's ACCEPTED orders in
+    the symbol leaves room for it and its exit. The noise sleeve exits and
+    re-enters several times a session; the guard dropped every one of those
+    trades on paper. `now` is unused (the adapter keys its counts on the NY
+    session date) and kept for the call site's shape."""
     cfg = _strategy_lab_paper_live_cfg(cached_strategies)
     if cfg is None or adapter is None or not callable(getattr(adapter, "orders_today_count", None)):
         return None
     from strategy_lab_live import same_day_order_gate
 
-    ts = now if isinstance(now, _dt.datetime) else _dt.datetime.now(_dt.timezone.utc)
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=_dt.timezone.utc)
-    day = ts.astimezone(_ZI("America/New_York")).date().isoformat()
-    for stale in [k for k in _strategy_lab_orders_seen if not k.startswith(day + "|")]:
-        _strategy_lab_orders_seen.pop(stale, None)
-    return same_day_order_gate(cfg, symbol, side, counts=adapter,
-                               local=_strategy_lab_orders_seen, day=day)
+    return same_day_order_gate(cfg, symbol, side, counts=adapter)
+
+
+def _same_day_order_guard(symbol, side_word, adapter, cached_strategies, now):
+    """(skip, entry_sequence, note) for one live order at the restart guard.
+
+    skip is the guard exactly as it always was (a non-rejected order of this
+    side in this symbol today, live only), except for a Strategy Lab paper
+    lane's TQQQ/SQQQ, where _strategy_lab_same_day_gate decides and a re-entry
+    buy gets the entry_sequence its order identity needs (OrderIntent.
+    entry_sequence). entry_sequence is 0 and note "" for everything else."""
+    live_mode = globals().get("mode") == MODE_LIVE
+    try:
+        already = bool(live_mode and hasattr(adapter, "ordered_today")
+                       and adapter.ordered_today(symbol, side_word))
+    except Exception:
+        already = False
+    if not live_mode:
+        return already, 0, ""
+    try:
+        gate = _strategy_lab_same_day_gate(symbol, side_word, adapter, cached_strategies, now)
+    except Exception:
+        gate = None
+    if gate is None:
+        return already, 0, ""
+    allowed, sequence, note = gate
+    return (not allowed), int(sequence or 0), str(note or "")
 
 
 def _strategy_lab_paper_exemptions(cached_strategies):
@@ -21226,34 +21264,16 @@ while not shutdown_requested:
                                         "yellow",
                                     )
 
-                            _lab_entry_seq = 0
-                            try:
-                                _already = (
-                                    mode == MODE_LIVE
-                                    and hasattr(portfolio_emulator, "ordered_today")
-                                    and portfolio_emulator.ordered_today(symbol, _side_word)
-                                )
-                            except Exception:
-                                _already = False
-                            # 2026-12-02: a Strategy Lab paper forward test's
-                            # intraday legs (TQQQ/SQQQ) trade several times a
-                            # session; for them a daily order ceiling replaces
-                            # the guard below, and a re-entry buy carries an
-                            # entry sequence so its order identity is not the
-                            # morning's. None, the guard exactly as it was, for
-                            # every other symbol, document and account.
-                            if mode == MODE_LIVE:
-                                try:
-                                    _lab_gate = _strategy_lab_same_day_gate(
-                                        symbol, _side_word, portfolio_emulator,
-                                        _cached_strategies, current_time)
-                                except Exception:
-                                    _lab_gate = None
-                                if _lab_gate is not None:
-                                    _already = not _lab_gate[0]
-                                    _lab_entry_seq = int(_lab_gate[1] or 0)
-                                    _log(f"[strategy-lab] {_lab_gate[2]}",
-                                         "cyan" if _lab_gate[0] else "red")
+                            # 2026-12-02: the restart guard, now in
+                            # _same_day_order_guard: unchanged for everything
+                            # but a Strategy Lab paper lane's TQQQ/SQQQ, whose
+                            # re-entries it allows under a daily ceiling.
+                            _already, _lab_entry_seq, _lab_note = _same_day_order_guard(
+                                symbol, _side_word, portfolio_emulator,
+                                _cached_strategies, current_time)
+                            if _lab_note:
+                                _log(f"[strategy-lab] {_lab_note}",
+                                     "red" if _already else "cyan")
                             if _already:
                                 _log(
                                     f"SKIP {_side_word.upper()} {symbol} — already ordered "

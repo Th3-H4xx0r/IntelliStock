@@ -198,11 +198,12 @@ DEFAULTS = {
     # Alpaca moved to intraday margin that day; what is left is the Reg T
     # $2,000 minimum for a margin account. Raise it to stop a shrinking account.
     "live_min_equity_usd": 2000.0,
-    # Orders per intraday leg (TQQQ, SQQQ) per NY day, both sides. The broker
-    # sends one order per side per symbol per day for every other lane; this
-    # lane's legs are allowed up to this many. The noise grid makes at most 13
-    # decisions a session (10:00-15:30 every 30 minutes, then 15:45), so 16
-    # leaves room for held-buy retries and stops a runaway loop.
+    # Orders Alpaca accepted per intraday leg (TQQQ, SQQQ) per NY day, both
+    # sides. The broker sends one order per side per symbol per day for every
+    # other lane; this lane's legs may buy while the buy and its exit still
+    # fit under this many. Sells are never capped. The noise grid makes at
+    # most 13 decisions a session (10:00-15:30 every 30 minutes, then 15:45),
+    # so 16 leaves room for held-buy retries and stops a runaway buy loop.
     "live_max_orders_per_symbol_day": 16,
     # A buy whose funding sell is in the same tick is sent only if the cash on
     # hand covers this share of it; otherwise it is held and retried.
