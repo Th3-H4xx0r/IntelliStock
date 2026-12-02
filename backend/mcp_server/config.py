@@ -51,6 +51,7 @@ _HOSTNAME = re.compile(_LABEL + r"(?:\." + _LABEL + r")*")
 _HOST_PORT = re.compile(r"(?P<host>" + _HOSTNAME.pattern + r"|\[[0-9a-f:.]+\])(?::(?P<port>[1-9][0-9]{0,4}))?")
 _CLIENT_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _VISIBLE_ASCII = re.compile(r"[\x21-\x7e]+")
+_DEFAULT_PORTS = {"https": 443, "http": 80}
 
 
 @dataclass(frozen=True)
@@ -128,10 +129,16 @@ def _valid_host_port(value: str) -> bool:
 
 def _public_base(value: str) -> Optional[str]:
     """The hostname of a valid public base URL, or None."""
-    parts = urlsplit(value)
-    if not _valid_host_port(parts.netloc) or value != f"{parts.scheme}://{parts.netloc}":
-        return None  # catches path, query, fragment, userinfo, uppercase scheme or host, empty port
-    host = parts.hostname or ""
+    try:
+        parts = urlsplit(value)
+        if not _valid_host_port(parts.netloc) or value != f"{parts.scheme}://{parts.netloc}":
+            return None  # catches path, query, fragment, userinfo, uppercase scheme or host, empty port
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:  # urlsplit and .hostname raise it for a malformed [bracketed] host
+        return None
+    if port == _DEFAULT_PORTS.get(parts.scheme):
+        return None  # a browser leaves the default port out of Origin, which must equal this value's origin
     if parts.scheme == "https" or (parts.scheme == "http" and _is_loopback_ip(host)):
         return host
     return None
@@ -139,8 +146,11 @@ def _public_base(value: str) -> Optional[str]:
 
 def _api_base(value: str) -> Optional[str]:
     """The normalised API base (no trailing slash), or None."""
-    parts = urlsplit(value)
-    if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+    try:
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+            return None
+    except ValueError:  # urlsplit and .hostname raise it for a malformed [bracketed] host
         return None
     if parts.path not in ("", "/") or parts.query or parts.fragment or value.endswith(("?", "#")):
         return None
@@ -195,7 +205,8 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         host = _public_base(public_base)
         if host is None:
             errors.append("MCP_PUBLIC_BASE must be https://host[:port] in lowercase, with no path, "
-                          "trailing slash, query, fragment or credentials (http only for a loopback IP)")
+                          "trailing slash, query, fragment, credentials or default port (http only for a "
+                          "loopback IP)")
 
     rp_id = require("MCP_RP_ID")
     if rp_id is not None:

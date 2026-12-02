@@ -141,6 +141,12 @@ def test_collects_errors_across_variables(env):
     ("ftp://h.ts.net", "h.ts.net"),
     ("h.ts.net", "h.ts.net"),
     ("https://", "h"),
+    # urlsplit itself raises ValueError for these; that must still be a SettingsError.
+    ("https://[hunter2]:8443", "h"),
+    ("https://[abc:8443", "h"),
+    # A browser never puts the default port in Origin, so every sign-in POST would be refused.
+    ("https://h.ts.net:443", "h.ts.net"),
+    ("http://127.0.0.1:80", "127.0.0.1"),
 ])
 def test_public_base_rejected(env, value, rp_id):
     env["MCP_PUBLIC_BASE"] = value
@@ -309,10 +315,13 @@ def test_extra_allowed_hosts_errors_give_positions_not_values(env):
 
 
 @pytest.mark.parametrize("value", ["ftp://api:8012", "http://api:8012/x", "http://u:p@api:8012",
-                                   "http://api:8012?x=1", "api:8012", "http://"])
+                                   "http://api:8012?x=1", "api:8012", "http://",
+                                   "http://[hunter2]:8012", "http://[abc:8012"])
 def test_api_base_rejected(env, value):
     env["MCP_API_BASE"] = value
-    assert _names(_errors(env), "MCP_API_BASE")
+    errors = _errors(env)
+    assert _names(errors, "MCP_API_BASE")
+    assert "hunter2" not in " ".join(errors)
 
 
 def test_api_base_trailing_slash_dropped(env):
@@ -356,4 +365,4 @@ def test_repr_hides_secrets(env):
     text = repr(s)
     assert env["MCP_SERVICE_TOKEN"] not in text
     assert repr(s.master_key) not in text
-    assert "s7.tail.ts.net" in text
+    assert repr(s.public_base) in text  # positive control: the repr does show the fields that are not secret
