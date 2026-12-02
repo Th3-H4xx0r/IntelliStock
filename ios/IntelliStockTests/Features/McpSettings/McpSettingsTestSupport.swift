@@ -20,7 +20,8 @@ nonisolated enum McpFixtures {
       "extra_allowed_hosts": ["server7:8443"],
       "chatbot_approval_ttl_min": 30,
       "sources": {"enabled": "app", "public_base": "app", "jarvis_client_id": "default",
-                  "jarvis_callback_port": "env", "extra_allowed_hosts": "app", "chatbot_approval_ttl_min": "default"},
+                  "jarvis_callback_port": "env", "extra_allowed_hosts": "app", "chatbot_approval_ttl_min": "default",
+                  "dcr_enabled": "default"},
       "secrets": {"service_token": "env", "totp_enc_key": "generated"},
       "status": {
         "listener_running": true,
@@ -30,7 +31,7 @@ nonisolated enum McpFixtures {
         "kill_switch": false,
         "enrolled_users": 1,
         "active_sessions": 1,
-        "sessions": [{"id": "a1b2c3d4e5f6", "username": "pranav", "client_id": "jarvis",
+        "sessions": [{"id": "a1b2c3d4e5f6", "username": "pranav", "client_id": "jarvis", "client_name": "Jarvis",
                       "created_at": "2026-12-02T16:00:00.000000Z", "last_used_at": "2026-12-02T16:55:00.000000Z",
                       "expires_at": "2026-12-03T16:00:00.000000Z"}],
         "lockouts": [{"scope": "user", "username": "pranav", "until": "2026-12-02T17:15:00.000000Z"},
@@ -43,7 +44,28 @@ nonisolated enum McpFixtures {
          "created_at": "2026-12-02T16:58:00.000000Z", "done_at": "2026-12-02T16:58:04.000000Z", "result": "Revoked 1 session"}
       ],
       "updated_at": "2026-12-02T16:30:00.000000Z",
-      "updated_by": "pranav"
+      "updated_by": "pranav",
+      "dcr_enabled": false,
+      "mcp_url": "https://server7.tail1234.ts.net:8443/mcp",
+      "clients": [
+        {"client_id": "jarvis", "name": "Jarvis", "redirect_uris": ["http://127.0.0.1:8765/callback"], "enabled": true,
+         "status": "approved", "origin": "builtin", "builtin": true, "loopback_any_port": false,
+         "created_at": null, "created_by": null, "approved_at": null, "approved_by": null,
+         "last_used_at": "2026-12-02T16:55:00.000000Z", "active_sessions": 1, "add_command": null},
+        {"client_id": "claude-code", "name": "Claude Code", "redirect_uris": ["http://localhost/callback"], "enabled": true,
+         "status": "approved", "origin": "operator", "builtin": false, "loopback_any_port": true,
+         "created_at": "2026-12-01T10:00:00.000000Z", "created_by": "pranav",
+         "approved_at": "2026-12-01T10:00:00.000000Z", "approved_by": "pranav",
+         "last_used_at": null, "active_sessions": 0,
+         "add_command": "claude mcp add --transport http --client-id claude-code intellistock https://server7.tail1234.ts.net:8443/mcp"},
+        {"client_id": "dcr_7f3a9c", "name": "Cursor", "redirect_uris": ["http://127.0.0.1:61234/callback"], "enabled": false,
+         "status": "pending", "origin": "dcr", "builtin": false, "loopback_any_port": true,
+         "created_at": "2026-12-02T16:50:00.000000Z", "created_by": null, "approved_at": null, "approved_by": null,
+         "last_used_at": null, "active_sessions": 0, "add_command": null}
+      ],
+      "client_presets": [
+        {"key": "claude-code", "name": "Claude Code", "client_id": "claude-code", "redirect_uris": ["http://localhost/callback"]}
+      ]
     }
     """#
 
@@ -81,6 +103,16 @@ nonisolated enum McpFixtures {
     }
 
     static func encode(_ v: JSON) -> String { (try? v.dartEncoded()) ?? "" }
+
+    /// One of the full body's clients: `jarvis`, `claude-code` or the pending `dcr_7f3a9c`.
+    static func client(_ id: String) -> McpClient {
+        settings().clients.first { $0.clientId == id }!
+    }
+
+    /// The full body with only Jarvis registered.
+    static var jarvisOnly: McpSettings {
+        settings(["clients": .array([full["clients"][0]])])
+    }
 }
 
 /// Scripted `/mcp/settings` routes that record every call.
@@ -96,6 +128,8 @@ nonisolated final class FakeMcpSource: McpSettingsSource, @unchecked Sendable {
     private var _linkError: (any Error)?
     private var _command: McpCommand?
     private var _commandError: (any Error)?
+    private var _clientResult: McpSettings?
+    private var _clientError: (any Error)?
 
     private var _readCount = 0
     private var _updates: [(change: McpSettingsChange, password: String?)] = []
@@ -103,6 +137,9 @@ nonisolated final class FakeMcpSource: McpSettingsSource, @unchecked Sendable {
     private var _revokes: [String] = []
     private var _revokeAlls: [String?] = []
     private var _clears: [(username: String?, password: String)] = []
+    private var _clientAdds: [(client: McpNewClient, password: String)] = []
+    private var _clientUpdates: [(clientId: String, change: McpClientChange, password: String?)] = []
+    private var _clientRemoves: [String] = []
 
     /// Each `settings()` takes the next; the last one repeats.
     init(reads: [McpSettings] = [McpFixtures.settings()]) {
@@ -117,6 +154,9 @@ nonisolated final class FakeMcpSource: McpSettingsSource, @unchecked Sendable {
     var linkError: (any Error)? { get { locked { _linkError } } set { locked { _linkError = newValue } } }
     var command: McpCommand? { get { locked { _command } } set { locked { _command = newValue } } }
     var commandError: (any Error)? { get { locked { _commandError } } set { locked { _commandError = newValue } } }
+    /// What the client routes answer with; nil repeats the current read.
+    var clientResult: McpSettings? { get { locked { _clientResult } } set { locked { _clientResult = newValue } } }
+    var clientError: (any Error)? { get { locked { _clientError } } set { locked { _clientError = newValue } } }
 
     var readCount: Int { locked { _readCount } }
     var updates: [(change: McpSettingsChange, password: String?)] { locked { _updates } }
@@ -124,6 +164,9 @@ nonisolated final class FakeMcpSource: McpSettingsSource, @unchecked Sendable {
     var revokes: [String] { locked { _revokes } }
     var revokeAlls: [String?] { locked { _revokeAlls } }
     var clears: [(username: String?, password: String)] { locked { _clears } }
+    var clientAdds: [(client: McpNewClient, password: String)] { locked { _clientAdds } }
+    var clientUpdates: [(clientId: String, change: McpClientChange, password: String?)] { locked { _clientUpdates } }
+    var clientRemoves: [String] { locked { _clientRemoves } }
 
     func settings() async throws -> McpSettings {
         try locked {
@@ -173,6 +216,33 @@ nonisolated final class FakeMcpSource: McpSettingsSource, @unchecked Sendable {
             if let _commandError { throw _commandError }
             return _command
         }
+    }
+
+    func addClient(_ client: McpNewClient, password: String) async throws -> McpSettings {
+        try locked {
+            _clientAdds.append((client: client, password: password))
+            return try clientAnswer()
+        }
+    }
+
+    func updateClient(_ clientId: String, _ change: McpClientChange, password: String?) async throws -> McpSettings {
+        try locked {
+            _clientUpdates.append((clientId: clientId, change: change, password: password))
+            return try clientAnswer()
+        }
+    }
+
+    func removeClient(_ clientId: String) async throws -> McpSettings {
+        try locked {
+            _clientRemoves.append(clientId)
+            return try clientAnswer()
+        }
+    }
+
+    /// Called with the lock held.
+    private func clientAnswer() throws -> McpSettings {
+        if let _clientError { throw _clientError }
+        return _clientResult ?? _reads.first ?? McpFixtures.settings()
     }
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T {

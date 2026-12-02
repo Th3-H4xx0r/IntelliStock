@@ -23,11 +23,13 @@ nonisolated enum McpSecretSource: String, Hashable, Sendable {
     }
 }
 
-/// One Jarvis session the MCP server holds.
+/// One session the MCP server holds, for Jarvis or another client.
 nonisolated struct McpSession: Hashable, Sendable, Identifiable {
     let id: String
     let username: String?
     let clientId: String
+    /// The client's name from the registry; nil when the registry doesn't know it.
+    let clientName: String?
     let createdAt: Date?
     let lastUsedAt: Date?
     let expiresAt: Date?
@@ -36,10 +38,88 @@ nonisolated struct McpSession: Hashable, Sendable, Identifiable {
         id = mcpText(j["id"]) ?? ""
         username = mcpText(j["username"])
         clientId = mcpText(j["client_id"]) ?? ""
+        clientName = mcpText(j["client_name"])
         createdAt = DartDateTime.tryParse(j["created_at"].string)
         lastUsedAt = DartDateTime.tryParse(j["last_used_at"].string)
         expiresAt = DartDateTime.tryParse(j["expires_at"].string)
     }
+
+    /// The client's name, else its id; nil when the session names neither.
+    var clientLabel: String? { clientName ?? (clientId.isEmpty ? nil : clientId) }
+}
+
+/// Where an MCP client came from.
+nonisolated enum McpClientOrigin: String, Hashable, Sendable {
+    /// Jarvis, set through the sign-in settings.
+    case builtin
+    /// Added in the app.
+    case `operator`
+    /// Registered itself (dynamic client registration).
+    case dcr
+}
+
+/// One app that can sign in to the MCP server. Jarvis is always first.
+nonisolated struct McpClient: Hashable, Sendable, Identifiable {
+    let clientId: String
+    let name: String
+    let redirectUris: [String]
+    let enabled: Bool
+    /// approved | pending.
+    let status: String
+    let origin: McpClientOrigin?
+    /// Jarvis: changed through the sign-in settings, never edited, turned off or removed here.
+    let builtin: Bool
+    /// A loopback redirect matches any port at sign-in.
+    let loopbackAnyPort: Bool
+    let createdAt: Date?
+    let createdBy: String?
+    let approvedAt: Date?
+    let approvedBy: String?
+    let lastUsedAt: Date?
+    let activeSessions: Int
+    /// The `claude mcp add` command, once there is a public address.
+    let addCommand: String?
+
+    init(json j: JSON) {
+        clientId = mcpText(j["client_id"]) ?? ""
+        name = mcpText(j["name"]) ?? clientId
+        redirectUris = j["redirect_uris"].arrayValue.compactMap(mcpText)
+        enabled = j["enabled"].bool
+        status = mcpText(j["status"]) ?? ""
+        origin = j["origin"].string.flatMap(McpClientOrigin.init(rawValue:))
+        builtin = j["builtin"].bool || origin == .builtin
+        loopbackAnyPort = j["loopback_any_port"].bool
+        createdAt = DartDateTime.tryParse(j["created_at"].string)
+        createdBy = mcpText(j["created_by"])
+        approvedAt = DartDateTime.tryParse(j["approved_at"].string)
+        approvedBy = mcpText(j["approved_by"])
+        lastUsedAt = DartDateTime.tryParse(j["last_used_at"].string)
+        activeSessions = j["active_sessions"].int ?? 0
+        addCommand = mcpText(j["add_command"])
+    }
+
+    var id: String { clientId }
+
+    /// Registered itself and not approved yet: it can't sign in.
+    var isPending: Bool { status == "pending" }
+}
+
+/// A form prefill for adding a client ("Claude Code"). Only the form uses it;
+/// the request carries the fields, never the preset.
+nonisolated struct McpClientPreset: Hashable, Sendable, Identifiable {
+    let key: String
+    let name: String
+    let clientId: String
+    let redirectUris: [String]
+
+    init(json j: JSON) {
+        key = mcpText(j["key"]) ?? ""
+        name = mcpText(j["name"]) ?? ""
+        clientId = mcpText(j["client_id"]) ?? ""
+        redirectUris = j["redirect_uris"].arrayValue.compactMap(mcpText)
+    }
+
+    var id: String { key.isEmpty ? clientId : key }
 }
 
 /// A sign-in lockout: one user's, or the global one.
@@ -153,6 +233,14 @@ nonisolated struct McpSettings: Hashable, Sendable {
     var commands: [McpCommand]
     let updatedAt: Date?
     let updatedBy: String?
+    /// Apps may register themselves (dynamic client registration); they stay off until approved.
+    let dcrEnabled: Bool
+    /// The address an MCP client connects to; nil while there is no public address.
+    let mcpUrl: String?
+    /// Every app that can sign in, Jarvis first. Empty on a server without the client registry.
+    let clients: [McpClient]
+    /// Prefills for adding a client.
+    let clientPresets: [McpClientPreset]
 
     init(json j: JSON) {
         enabled = j["enabled"].bool
@@ -175,9 +263,16 @@ nonisolated struct McpSettings: Hashable, Sendable {
         commands = j["commands"].objectElements.map(McpCommand.init(json:)).filter { !$0.id.isEmpty }
         updatedAt = DartDateTime.tryParse(j["updated_at"].string)
         updatedBy = mcpText(j["updated_by"])
+        dcrEnabled = j["dcr_enabled"].bool
+        mcpUrl = mcpText(j["mcp_url"])
+        clients = j["clients"].objectElements.map(McpClient.init(json:)).filter { !$0.clientId.isEmpty }
+        clientPresets = j["client_presets"].objectElements.map(McpClientPreset.init(json:)).filter { !$0.clientId.isEmpty }
     }
 
     func source(_ key: String) -> McpValueSource? { sources[key] }
+
+    /// The server has the client registry (it always lists Jarvis).
+    var supportsClients: Bool { !clients.isEmpty }
 
     /// The app set this field (`sources[field] == "app"`), so the server's
     /// own value can be put back with `McpSignInField.useServerValue`.
@@ -257,6 +352,8 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
     var jarvisCallbackPort: Int??
     var extraAllowedHosts: [String]??
     var chatbotApprovalTtlMin: Int??
+    /// Letting apps register themselves.
+    var dcrEnabled: Bool?
 
     init(
         enabled: Bool? = nil,
@@ -264,7 +361,8 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
         jarvisClientId: String?? = nil,
         jarvisCallbackPort: Int?? = nil,
         extraAllowedHosts: [String]?? = nil,
-        chatbotApprovalTtlMin: Int?? = nil
+        chatbotApprovalTtlMin: Int?? = nil,
+        dcrEnabled: Bool? = nil
     ) {
         self.enabled = enabled
         self.publicBase = publicBase
@@ -272,11 +370,12 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
         self.jarvisCallbackPort = jarvisCallbackPort
         self.extraAllowedHosts = extraAllowedHosts
         self.chatbotApprovalTtlMin = chatbotApprovalTtlMin
+        self.dcrEnabled = dcrEnabled
     }
 
     var isEmpty: Bool {
         enabled == nil && publicBase == nil && jarvisClientId == nil && jarvisCallbackPort == nil
-            && extraAllowedHosts == nil && chatbotApprovalTtlMin == nil
+            && extraAllowedHosts == nil && chatbotApprovalTtlMin == nil && dcrEnabled == nil
     }
 
     /// Touches the address, port, client id or hosts: the MCP server restarts to apply it.
@@ -284,11 +383,12 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
         publicBase != nil || jarvisClientId != nil || jarvisCallbackPort != nil || extraAllowedHosts != nil
     }
 
-    /// The server wants the operator's password when the change turns MCP on
-    /// or touches the address, port, client id or hosts. Turning it off and
-    /// the approval expiry need none.
+    /// The server wants the operator's password when the change turns MCP or
+    /// app registration on, or touches the address, port, client id or hosts.
+    /// Turning either off and the approval expiry need none.
     func requiresPassword(current: McpSettings?) -> Bool {
         if enabled == true, current?.enabled != true { return true }
+        if dcrEnabled == true, current?.dcrEnabled != true { return true }
         return restartsServer
     }
 
@@ -304,6 +404,7 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
             pairs.append(("extra_allowed_hosts", extraAllowedHosts.map { .array($0.map(JSON.string)) } ?? .null))
         }
         if let chatbotApprovalTtlMin { pairs.append(("chatbot_approval_ttl_min", JSON(chatbotApprovalTtlMin))) }
+        if let dcrEnabled { pairs.append(("dcr_enabled", .bool(dcrEnabled))) }
         if let password, !password.isEmpty { pairs.append(("password", .string(password))) }
         return .object(JSONObject(pairs))
     }
@@ -420,6 +521,174 @@ nonisolated struct McpSettingsDraft: Hashable, Sendable {
     private static func trimmed(_ text: String) -> String? {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? nil : t
+    }
+}
+
+/// A `PUT /mcp/settings/clients/{client_id}` change: only the fields that
+/// change. `enabled: true` on a pending client approves it.
+nonisolated struct McpClientChange: Hashable, Sendable {
+    var name: String?
+    var redirectUris: [String]?
+    var enabled: Bool?
+
+    init(name: String? = nil, redirectUris: [String]? = nil, enabled: Bool? = nil) {
+        self.name = name
+        self.redirectUris = redirectUris
+        self.enabled = enabled
+    }
+
+    var isEmpty: Bool { name == nil && redirectUris == nil && enabled == nil }
+
+    /// Every change needs the password except turning a client off on its own.
+    var requiresPassword: Bool {
+        !(enabled == false && name == nil && redirectUris == nil)
+    }
+
+    /// The request body: the changed fields in the contract's order, then the
+    /// password when there is one. Never log it.
+    func body(password: String?) -> JSON {
+        var pairs: [(String, JSON)] = []
+        if let name { pairs.append(("name", .string(name))) }
+        if let redirectUris { pairs.append(("redirect_uris", .array(redirectUris.map(JSON.string)))) }
+        if let enabled { pairs.append(("enabled", .bool(enabled))) }
+        if let password, !password.isEmpty { pairs.append(("password", .string(password))) }
+        return .object(JSONObject(pairs))
+    }
+}
+
+/// A `POST /mcp/settings/clients` body: approved and on at once.
+nonisolated struct McpNewClient: Hashable, Sendable {
+    let name: String
+    let clientId: String
+    let redirectUris: [String]
+
+    /// Never log it: it carries the password.
+    func body(password: String) -> JSON {
+        .object(JSONObject([
+            ("name", .string(name)),
+            ("client_id", .string(clientId)),
+            ("redirect_uris", .array(redirectUris.map(JSON.string))),
+            ("password", .string(password)),
+        ]))
+    }
+}
+
+/// The add or edit client form as typed. Redirect URIs are one per line.
+/// The checks mirror the server's rules so problems show before the
+/// request; the server still decides.
+nonisolated struct McpClientDraft: Hashable, Sendable {
+    var name = ""
+    var clientId = ""
+    var redirectUris = ""
+
+    static let maxNameLength = 80
+    static let maxClientIdLength = 64
+    static let maxRedirectUris = 5
+    static let maxRedirectUriLength = 512
+
+    init() {}
+
+    init(preset: McpClientPreset) {
+        name = preset.name
+        clientId = preset.clientId
+        redirectUris = preset.redirectUris.joined(separator: "\n")
+    }
+
+    init(client: McpClient) {
+        name = client.name
+        clientId = client.clientId
+        redirectUris = client.redirectUris.joined(separator: "\n")
+    }
+
+    /// The URIs in `text`: split on new lines, commas and spaces, empties dropped.
+    static func uris(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init)
+    }
+
+    /// Every problem with the form, in field order. `editing` is the client
+    /// being edited: its id can't change, so it isn't checked.
+    func problems(in current: McpSettings?, editing: McpClient? = nil) -> [String] {
+        var out: [String] = []
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty {
+            out.append("Enter a name.")
+        } else if name.unicodeScalars.count > Self.maxNameLength {
+            out.append("Name must be at most \(Self.maxNameLength) characters.")
+        }
+        if editing == nil, let problem = Self.clientIdProblem(clientId.trimmingCharacters(in: .whitespacesAndNewlines), in: current) {
+            out.append(problem)
+        }
+        let uris = Self.uris(redirectUris)
+        if uris.isEmpty {
+            out.append("Enter at least one redirect URI.")
+        } else if uris.count > Self.maxRedirectUris {
+            out.append("Use at most \(Self.maxRedirectUris) redirect URIs.")
+        }
+        for uri in uris {
+            if uri.unicodeScalars.count > Self.maxRedirectUriLength {
+                out.append("A redirect URI is longer than \(Self.maxRedirectUriLength) characters.")
+            } else if !Self.isValidRedirectUri(uri) {
+                out.append("\(uri) is not a valid redirect URI. Use http://localhost/callback or https://host/path.")
+            }
+        }
+        return out
+    }
+
+    /// The new client this form adds, or its problems.
+    func newClient(in current: McpSettings?) -> Result<McpNewClient, McpFailure> {
+        let problems = problems(in: current)
+        if let first = problems.first { return .failure(McpFailure(message: first, problems: problems)) }
+        return .success(McpNewClient(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            clientId: clientId.trimmingCharacters(in: .whitespacesAndNewlines),
+            redirectUris: Self.uris(redirectUris)
+        ))
+    }
+
+    /// What saving this form changes on `client`: only the fields that differ.
+    func change(from client: McpClient, in current: McpSettings?) -> Result<McpClientChange, McpFailure> {
+        let problems = problems(in: current, editing: client)
+        if let first = problems.first { return .failure(McpFailure(message: first, problems: problems)) }
+        var change = McpClientChange()
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name != client.name { change.name = name }
+        let uris = Self.uris(redirectUris)
+        if uris != client.redirectUris { change.redirectUris = uris }
+        return .success(change)
+    }
+
+    /// 1–64 of A-Z a-z 0-9 . _ -, starting with a letter or digit, and not
+    /// taken (Jarvis's id included).
+    static func clientIdProblem(_ id: String, in current: McpSettings?) -> String? {
+        if id.isEmpty { return "Enter a client id." }
+        if id.count > maxClientIdLength { return "Client id must be at most \(maxClientIdLength) characters." }
+        if id.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9._\-]*/#) == nil {
+            return "Client id can use letters, digits, dots, dashes and underscores, and must start with a letter or digit."
+        }
+        guard let current else { return nil }
+        if id == current.jarvisClientId || current.clients.contains(where: { $0.builtin && $0.clientId == id }) {
+            return "Jarvis already uses that client id."
+        }
+        if current.clients.contains(where: { $0.clientId == id }) { return "Another client already uses that client id." }
+        return nil
+    }
+
+    /// `http://127.0.0.1`, `http://[::1]` or `http://localhost`, or
+    /// `https://host`, an optional port, then a path of A-Z a-z 0-9 . _ ~ / -
+    /// with no "." or ".." segment. No query, fragment or user:pass@. The
+    /// scheme and host are checked lowercased, as the server does.
+    static func isValidRedirectUri(_ uri: String) -> Bool {
+        guard uri.unicodeScalars.count <= maxRedirectUriLength, let separator = uri.range(of: "://") else { return false }
+        let rest = uri[separator.upperBound...]
+        let slash = rest.firstIndex(of: "/") ?? rest.endIndex
+        let text = uri[..<separator.lowerBound].lowercased() + "://" + rest[..<slash].lowercased() + rest[slash...]
+        let pattern = #/(?<scheme>https?):\/\/(?<host>\[::1\]|[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)*)(?::(?<port>[1-9][0-9]{0,4}))?(?<path>\/[A-Za-z0-9._~\/\-]*)/#
+        guard let match = text.wholeMatch(of: pattern) else { return false }
+        let segments = match.output.path.split(separator: "/", omittingEmptySubsequences: false)
+        if segments.contains(where: { $0 == "." || $0 == ".." }) { return false }
+        if let port = match.output.port, (Int(port) ?? .max) > 65535 { return false }
+        if match.output.scheme == "http", !["127.0.0.1", "[::1]", "localhost"].contains(String(match.output.host)) { return false }
+        return true
     }
 }
 

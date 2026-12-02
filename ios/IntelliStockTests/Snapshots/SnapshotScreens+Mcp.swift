@@ -9,7 +9,8 @@ import UIKit
 @Suite(.serialized, .enabled(if: SnapshotConfig.isEnabled))
 @MainActor
 struct SnapshotScreensMcp {
-    /// MCP on with a session, two lockouts, a schema mismatch and a mix of commands.
+    /// MCP on with a session, two lockouts, a schema mismatch, a mix of commands, and
+/// three clients (Jarvis, Claude Code, a self-registered one waiting for approval).
     static var busySettings: JSON {
         var status = McpFixtures.full["status"].orderedObjectValue
         status["mcp_schema_hash"] = .string(McpFixtures.mcpHash)
@@ -38,6 +39,8 @@ struct SnapshotScreensMcp {
             case ("POST", "/mcp/settings/enrollment-link"):
                 (201, #"{"link": "https://server7.tail1234.ts.net:8443/enroll?t=mcpen_7Qm2kV9xLr4", "username": "pranav", "expires_at": "\#(Date().addingTimeInterval(600).formatted(.iso8601))"}"#)
             case ("POST", "/mcp/settings/lockouts/clear"):
+                (403, #"{"detail": "Incorrect password", "code": "password_incorrect"}"#)
+            case ("PUT", let path) where path.hasPrefix("/mcp/settings/clients/"):
                 (403, #"{"detail": "Incorrect password", "code": "password_incorrect"}"#)
             default: SnapshotFixtures.respond(request)
             }
@@ -76,13 +79,13 @@ struct SnapshotScreensMcp {
         }
     }
 
-    /// The row opened: status, settings, enrollment, sessions, lockouts, devices, commands.
+    /// The row opened: status, settings, clients, enrollment, sessions, lockouts, devices, commands.
     @Test func mcpExpanded() async throws {
         let env = Self.services()
         let model = Self.model(env.services)
         await model.load()
         model.expanded = true
-        try await Snapshot.capture("mcp-expanded", environment: env, pages: 7) { _ in
+        try await Snapshot.capture("mcp-expanded", environment: env, pages: 9) { _ in
             NavigationStack {
                 List {
                     DSSection("Security") {
@@ -176,6 +179,47 @@ struct SnapshotScreensMcp {
         try await Snapshot.capture("mcp-save-rejected", environment: env, prepare: Self.submitPassword) { _ in
             SnapshotHost.sheet {
                 McpPasswordSheet(prompt: .save(change), model: model, username: "pranav") { _ in }
+            }
+        }
+    }
+
+    /// Add client from the Claude Code preset: the form comes prefilled.
+    @Test func mcpAddClientSheet() async throws {
+        let env = Self.services()
+        let model = Self.model(env.services)
+        await model.load()
+        let preset = try #require(model.settings.value?.clientPresets.first)
+        try await Snapshot.capture("mcp-add-client", environment: env) { _ in
+            SnapshotHost.sheet {
+                McpPasswordSheet(prompt: .addClient(preset), model: model, username: "pranav") { _ in }
+            }
+        }
+    }
+
+    /// The same form when Claude Code is already registered: the problem shows
+    /// before the request, and the password stays typed.
+    @Test func mcpAddClientProblems() async throws {
+        let env = Self.services()
+        let model = Self.model(env.services)
+        await model.load()
+        let preset = try #require(model.settings.value?.clientPresets.first)
+        try await Snapshot.capture("mcp-add-client-problems", environment: env, prepare: Self.submitPassword) { _ in
+            SnapshotHost.sheet {
+                McpPasswordSheet(prompt: .addClient(preset), model: model, username: "pranav") { _ in }
+            }
+        }
+    }
+
+    /// Approving a self-registered client: a wrong password.
+    @Test func mcpApproveClient() async throws {
+        let env = Self.services()
+        let model = Self.model(env.services)
+        await model.load()
+        let clients = model.settings.value?.clients ?? []
+        let pending = try #require(clients.first { $0.isPending })
+        try await Snapshot.capture("mcp-approve-client", environment: env, prepare: Self.submitPassword) { _ in
+            SnapshotHost.sheet {
+                McpPasswordSheet(prompt: .enableClient(pending), model: model, username: "pranav") { _ in }
             }
         }
     }
