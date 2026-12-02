@@ -340,7 +340,24 @@ def resolve_model(doc: dict) -> dict:
             from secret_store import decrypt_required
 
             stored = decrypt_required(stored, field="Models.api_key")
-        api_key = stored or resolve_api_key_for_provider(provider)
+        api_key = stored
+        if not api_key:
+            api_key = resolve_api_key_for_provider(provider)
+            # The server's key goes only where llm_url_policy allows, never
+            # to whatever host the row names.
+            from llm_url_policy import BaseUrlNotAllowed, guard_key_for_base_url
+            row_url = config.get({"azure": "azure_endpoint", "ollama": "ollama_base_url",
+                                  "openrouter": "openrouter_base_url"}.get(provider, "base_url"))
+            try:
+                api_key = guard_key_for_base_url(
+                    provider, key=api_key, source="env", saved_row=None,
+                    caller_base_url=str(row_url or ""))
+            except BaseUrlNotAllowed as e:
+                raise ExplainError(str(e)) from None
+            if provider == "ollama" and not api_key:
+                # Withheld (or unset): the ollama SDK must not attach
+                # OLLAMA_API_KEY from the environment on its own.
+                config["ollama_allow_ambient_key"] = False
         if not api_key and provider != "ollama":
             raise ExplainError("the chosen model has no API key")
     effort = str(doc.get("reasoning_effort") or "").strip()
