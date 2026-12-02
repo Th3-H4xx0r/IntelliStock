@@ -645,3 +645,69 @@ def test_a_trim_that_loses_every_swap_does_not_fail_the_append(conv, store, monk
     doc = conv.get_conversation(None, "u1", cid)
     assert len(doc["messages"]) == doc["message_count"] == conv.MAX_MESSAGES_PER_CONVERSATION + 1
     assert doc["messages"][-1]["content"] == "late reply"
+
+
+# ── after the tool ran, nothing may drop its result ────────────────────────
+
+
+def _confirm_real_resume(conv, store, monkeypatch, executor):
+    """A fake_write approval on /confirm-tool with the REAL
+    _resume_after_tool_results. Returns (orchestration, conv_id, message_id,
+    persisted messages)."""
+    from chatbot import orchestration
+
+    cid, mid = _seed(conv, store, source="orchestration")
+    tool = SimpleNamespace(name="fake_write", safety="write", description="",
+                           render_only=False, executor=executor)
+    monkeypatch.setattr(orchestration, "get_tool", lambda n: tool if n == "fake_write" else None)
+    persisted = []
+    monkeypatch.setattr(conv, "append_messages", lambda c, u, cid_, msgs: persisted.extend(msgs))
+    return orchestration, cid, mid, persisted
+
+
+def test_confirm_tool_keeps_the_result_when_the_turn_cannot_resume(conv, store, monkeypatch):
+    # The model was deleted (or lost its key) while the approval waited. The
+    # order is placed; a 400 "model not found" with no record of it invites a
+    # second order.
+    ran = []
+    orchestration, cid, mid, persisted = _confirm_real_resume(
+        conv, store, monkeypatch, lambda ctx, args: ran.append(args) or {"placed": True})
+
+    def gone(conn, model_id):
+        raise ValueError("Model m1 not found. Open the chatbot settings to pick another.")
+
+    monkeypatch.setattr(orchestration, "_resolve_model", gone)
+    out = orchestration.confirm_pending_tool(None, {"id": "u1"}, cid, mid, True)
+    assert ran == [{"qty": 1}]
+    tool_msgs = [m for m in out if m["role"] == "tool"]
+    assert len(tool_msgs) == 1 and json.loads(tool_msgs[0]["content"]) == {"placed": True}
+    assert [m["id"] for m in persisted] == [m["id"] for m in out]
+    assert "not found" in out[-1]["content"] and out[-1]["role"] == "assistant"
+    assert conv.find_message(conv.get_conversation(None, "u1", cid), mid)["status"] == "complete"
+
+
+@pytest.mark.parametrize("payload", [{"type": "block"}, {"type": "block", "block": "x"}])
+def test_confirm_tool_survives_a_malformed_block_result(conv, store, monkeypatch, payload):
+    ran = []
+    orchestration, cid, mid, _ = _confirm_real_resume(
+        conv, store, monkeypatch, lambda ctx, args: ran.append(args) or payload)
+    monkeypatch.setattr(orchestration, "_resume_after_tool_results",
+                        lambda conn, user, conv_id, appended: appended)
+    out = orchestration.confirm_pending_tool(None, {"id": "u1"}, cid, mid, True)
+    assert len(ran) == 1 and out[0]["role"] == "tool" and "blocks" not in out[0]
+
+
+@pytest.mark.parametrize("payload", [{"type": "block"}, {"type": "block", "block": "x"}])
+def test_mcp_confirm_survives_a_malformed_block_result(conv, store, monkeypatch, payload):
+    from chatbot import mcp_bridge
+
+    cid, mid = _seed(conv, store)
+    ran = []
+    tool = SimpleNamespace(name="fake_write", safety="write", description="",
+                           executor=lambda ctx, args: ran.append(args) or payload)
+    monkeypatch.setattr(mcp_bridge, "get_tool", lambda n: tool if n == "fake_write" else None)
+    persisted = []
+    monkeypatch.setattr(conv, "append_messages", lambda c, u, cid_, msgs: persisted.extend(msgs))
+    out = mcp_bridge.resolve_mcp_pending(conn=None, user={"id": "u1"}, conversation_id=cid,
+                                         message_id=mid, approved=True)
+    assert len(ran) == 1 and out[0]["role"] == "tool" and persisted == out

@@ -536,7 +536,7 @@ def _build_tool_result_message(tc: Dict[str, Any], ok: bool, value: Any) -> Tupl
     extracted from render-only tools."""
     blocks: List[Dict[str, Any]] = []
     payload: Any = value
-    if isinstance(value, dict) and value.get("type") == "block":
+    if isinstance(value, dict) and value.get("type") == "block" and isinstance(value.get("block"), dict):
         blocks.append(value["block"])
         payload = {"ok": True, "rendered": value["block"].get("type")}
     if isinstance(value, dict) and value.get("type") == "navigate":
@@ -661,9 +661,22 @@ def _resume_after_tool_results(
     convo = conv_store.get_conversation(conn, user_id, conv_id)
     if not convo:
         return appended_so_far
-    model_cfg = _resolve_model(conn, convo.get("model_id"))
-    counts = _gather_counts(conn)
-    system = build_system_message(user=user, counts=counts, extra_settings=convo.get("settings") or {})
+    try:
+        model_cfg = _resolve_model(conn, convo.get("model_id"))
+        counts = _gather_counts(conn)
+        system = build_system_message(user=user, counts=counts, extra_settings=convo.get("settings") or {})
+    except Exception as e:
+        # The model went away (deleted, key removed, bad extra_args) while the
+        # approval waited. The tool has already run, so its result is saved
+        # and returned; raising here reported a placed order as a failed
+        # request and kept no record of it.
+        _log.warning("cannot resume after tool results: %s", e, exc_info=False)
+        saved = list(appended_so_far) + [conv_store.new_message(
+            "assistant",
+            content=f"⚠️ The tool result above is final, but I couldn't continue: {_sanitise_provider_error(e)}",
+        )]
+        conv_store.append_messages(conn, user_id, conv_id, saved)
+        return saved
     history = list(convo.get("messages") or []) + appended_so_far
     auto_confirm_safe = bool(((convo.get("settings") or {}).get("auto_confirm_safe_tools", True)))
 

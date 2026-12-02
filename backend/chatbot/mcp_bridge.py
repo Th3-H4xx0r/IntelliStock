@@ -340,7 +340,7 @@ def _build_tool_result_message(
     payload: Any = exec_result.get("result") if exec_result.get("ok") else {"error": exec_result.get("error")}
 
     if isinstance(payload, dict):
-        if payload.get("type") == "block":
+        if payload.get("type") == "block" and isinstance(payload.get("block"), dict):
             blocks.append(payload["block"])
             payload = {"ok": True, "rendered": payload["block"].get("type")}
         elif payload.get("type") == "navigate":
