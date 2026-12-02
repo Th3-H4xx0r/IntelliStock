@@ -43,22 +43,22 @@ nonisolated func approvalStatusTone(_ status: String) -> DSStatusTone {
     }
 }
 
-/// What the request puts at stake; an unknown value reads as sent.
+/// What the request puts at stake. A value this build doesn't know (or none)
+/// is never shown as harmless: it reads as unrecognised, in amber.
 nonisolated func moneyStateLabel(_ state: String) -> String {
     switch state {
     case "live": "Live money"
     case "unknown": "Unknown account · treated as live"
     case "protected": "Protected paper target"
     case "irreversible": "Can't be undone"
-    default: state
+    default: state.isEmpty ? "Unrecognised · treat as live" : "Unrecognised (\(approvalVisibleText(state))) · treat as live"
     }
 }
 
 nonisolated func moneyStateTone(_ state: String) -> DSStatusTone {
     switch state {
     case "live", "irreversible": .error
-    case "unknown", "protected": .warn
-    default: .off
+    default: .warn
     }
 }
 

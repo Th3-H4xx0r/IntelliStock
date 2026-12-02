@@ -29,7 +29,9 @@ struct ApprovalPresentationTests {
             ("unknown", "Unknown account · treated as live", .warn),
             ("protected", "Protected paper target", .warn),
             ("irreversible", "Can't be undone", .error),
-            ("weird", "weird", .off),
+            // Anything the app doesn't know is not shown as harmless.
+            ("weird", "Unrecognised (weird) · treat as live", .warn),
+            ("", "Unrecognised · treat as live", .warn),
         ]
         for (state, label, tone) in moneyStates {
             #expect(moneyStateLabel(state) == label, "money_state \(state)")
