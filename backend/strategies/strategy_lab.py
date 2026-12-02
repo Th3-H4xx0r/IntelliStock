@@ -53,10 +53,25 @@ from strategy_lab import (  # noqa: E402
 from strategy_x import targets_to_orders  # noqa: E402
 
 try:
-    from utils import log_message as _log
-except Exception:  # pragma: no cover - broker-only import
-    def _log(msg, color="white"):
-        print(msg)
+    from intellistock_logger import intellistock_logger as _lane_logger
+except Exception:  # pragma: no cover - the logger needs colorama and termcolor
+    _lane_logger = None
+
+
+def _log(msg, color="white"):
+    """One lane line, through the logger broker.py's _log writes to. A live
+    broker attaches the instance's live-trading log file to it
+    (broker._open_live_trading_log), so these lines reach GET
+    /instances/{id}/live-logs; a backtest broker attaches the backtest log.
+    print() when the logger cannot be imported or fails."""
+    if _lane_logger is not None:
+        try:
+            _lane_logger.log(msg, color)
+            return
+        except Exception:  # noqa: BLE001 - a log line must never break the tick
+            pass
+    print(msg)
+
 
 _SELL_INTENT = "etf_sell"
 """Every exit here is a rebalance of an ETF book: the broker's sell whitelist
@@ -464,7 +479,9 @@ class StrategyLab:
         whose funding sell is in the same tick is held. The intraday legs may
         trade again the same day up to live_max_orders_per_symbol_day orders
         (the broker enforces the same ceiling); every other symbol keeps the
-        broker's one order per side per day."""
+        broker's one order per side per day. The tick's notes, and a summary
+        of a slot that sent nothing, reach the instance's live log once per
+        decision slot (strategy_lab_live.log_signature)."""
         cache = strategy_cache if isinstance(strategy_cache, dict) else {}
         now = as_utc(current_time) or datetime.now(timezone.utc)
         day, minute = ny_clock(now)
@@ -520,17 +537,23 @@ class StrategyLab:
         seen = set(state.get("seen") or []) | live.booked_symbols(blend_state)
 
         decisions, sizes = {}, {}
+        slot_row, slot_syms = None, set()
         if not blocks:
             waiting = live.unready_slots(cfg, data, now, minute, self._done_fn(cfg, cache))
             if waiting:
                 notes.append("waiting for the bar of " + ", ".join(waiting))
             else:
                 held_filter = (live.cold_state_filter(cfg, seen) if mode_of(cfg) == "blend" else None)
+                before = cache.get(_CACHE_KEY)
                 payload = self._decide(cfg, data, prices, now, view, cache, held_filter) or {}
                 decisions = {s: d for s, d in payload.items() if not str(s).startswith("_")}
                 sizes = {s: dict(v) for s, v in (payload.get("_nexus_position_sizes") or {}).items()
                          if isinstance(v, dict)}
                 seen |= live.booked_symbols(cache.get(_BLEND_KEY))
+                after = cache.get(_CACHE_KEY)
+                if after is not before and isinstance(after, dict) and after.get("slot"):
+                    # A slot acted this tick (the decision row is new).
+                    slot_row, slot_syms = after, set(decisions)
 
         def drop_reentries():
             """Buys the broker would not send. The intraday legs (TQQQ/SQQQ)
@@ -592,13 +615,21 @@ class StrategyLab:
             notes.extend(rnotes)
             drop_reentries()
         pending.update(held)
+        if slot_row is not None and not slot_syms & set(decisions):
+            # A slot that sends nothing says so once, or the log is silent.
+            notes.insert(0, live.slot_summary(slot_row, had_orders=bool(slot_syms)))
 
         if blocks != state.get("blocks"):
             for why in blocks:
                 _log(f"StrategyLab[live] {fmt_hhmm(minute)}: no decision this tick — {why}.", "yellow")
+        last_row = cache.get(_CACHE_KEY) if isinstance(cache.get(_CACHE_KEY), dict) else {}
+        said = live.log_signature(day.isoformat(), last_row.get("slot"), notes, decisions)
         cache[_LIVE_KEY] = {"day": day.isoformat(), "at": fmt_hhmm(minute), "pending": pending,
-                            "blocks": blocks, "notes": notes, "seen": sorted(seen)}
-        if decisions or notes:
+                            "blocks": blocks, "notes": notes, "seen": sorted(seen), "said": said}
+        # The tick's notes and orders, once: a tick that repeats the last
+        # logged line (the same leg still to flatten, the same held buy still
+        # waiting) within the same decision slot stays quiet.
+        if said and said != state.get("said"):
             _log(f"StrategyLab[live] {fmt_hhmm(minute)} | " + (" | ".join(notes) or "decision")
                  + " | orders=" + (", ".join(f"{s} {'BUY' if d == 1 else 'SELL'}"
                                              for s, d in sorted(decisions.items())) or "none")

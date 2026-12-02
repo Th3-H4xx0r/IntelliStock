@@ -504,3 +504,127 @@ def test_below_the_floor_no_decision_is_made_but_the_flatten_still_runs(world, c
     assert out.get("TQQQ") == -1
     assert tick(cfg(live_min_equity_usd=25000), at(TODAY, "10:01"),
                 adapter=FakeAdapter(cash=9600.0)) == {}
+
+
+# ── the live log ──────────────────────────────────────────────────────────
+
+@pytest.fixture
+def live_log():
+    """Every line intellistock_logger fans out: the broker attaches the
+    instance's live-trading log file to it as a context sink, and a buffer
+    sink sees the same lines."""
+    from intellistock_logger import intellistock_logger
+    lines = []
+    intellistock_logger.set_context_log_buffer("test_strategy_lab_live_log", lines, max_lines=10000)
+    yield lines
+    intellistock_logger.clear_context_log_buffer("test_strategy_lab_live_log")
+
+
+def lab_lines(lines, text=""):
+    return [ln for ln in lines if "StrategyLab" in ln and text in ln]
+
+
+def test_lane_lines_reach_the_instance_live_log_file(world, tmp_path):
+    """The broker's live-trading log sink (_open_live_trading_log) is a file
+    attached to intellistock_logger's "live_trading" context."""
+    from intellistock_logger import intellistock_logger
+    assert lane._lane_logger is intellistock_logger
+    path = tmp_path / "live.log"
+    with open(path, "w", encoding="utf-8", buffering=1) as fh:
+        intellistock_logger.set_context_log_file("live_trading", fh)
+        try:
+            assert tick(cfg(), at(TODAY, "10:01")).get("TQQQ") == 1
+        finally:
+            intellistock_logger.set_context_log_file("live_trading", None)
+    text = path.read_text(encoding="utf-8")
+    assert "StrategyLab[blend]" in text
+    assert "StrategyLab[live] 10:01 |" in text and "orders=TQQQ BUY" in text
+
+
+def test_without_the_logger_a_lane_line_is_printed(monkeypatch, capsys):
+    monkeypatch.setattr(lane, "_lane_logger", None)
+    lane._log("StrategyLab[live] hello", "cyan")
+    assert capsys.readouterr().out == "StrategyLab[live] hello\n"
+
+
+def test_a_failing_logger_falls_back_to_print(monkeypatch, capsys):
+    class Broken:
+        def log(self, *args, **kwargs):
+            raise OSError("disk full")
+    monkeypatch.setattr(lane, "_lane_logger", Broken())
+    lane._log("StrategyLab[live] hello", "cyan")
+    assert capsys.readouterr().out == "StrategyLab[live] hello\n"
+
+
+def test_a_slot_that_trades_nothing_says_so_once(world, live_log):
+    world["data"] = market_data(qqq_today=[100.0] * 26)       # QQQ never leaves its band
+    c, cache = cfg(mode="noise_momentum"), {}
+    for hhmm in ("10:01", "10:06", "10:11", "10:16", "10:31"):
+        assert tick(c, at(TODAY, hhmm), cache=cache) == {}, hhmm
+    said = lab_lines(live_log, "StrategyLab[live]")
+    assert len(said) == 2, said
+    assert "StrategyLab[live] 10:01 | 10:00 slot: no trade (FLAT QQQ px 100.0000" in said[0]
+    assert "nothing to change) | orders=none" in said[0]
+    assert "StrategyLab[live] 10:31 | 10:30 slot: no trade (FLAT QQQ" in said[1]
+    assert cache["_strategy_lab_live"]["notes"][0].startswith("10:30 slot: no trade (FLAT QQQ")
+
+
+def test_a_slot_waiting_for_its_bar_is_logged_once(world, live_log):
+    data = world["data"]
+    late = iso(TODAY, 585)                          # the 09:45-10:00 bar, not yet published
+    world["data"] = {s: [b for b in bars if not (s == "QQQ" and b["t"] == late)] for s, bars in data.items()}
+    cache = {}
+    assert tick(cfg(), at(TODAY, "10:01"), cache=cache) == {}
+    assert tick(cfg(), at(TODAY, "10:06"), cache=cache) == {}
+    waiting = lab_lines(live_log, "waiting for the bar of noise_momentum|%s|10:00" % TODAY.isoformat())
+    assert len(waiting) == 1 and "StrategyLab[live] 10:01 |" in waiting[0]
+    world["data"] = data                            # published by 10:11: the slot trades
+    assert tick(cfg(), at(TODAY, "10:11"), cache=cache).get("TQQQ") == 1
+    assert len(lab_lines(live_log, "StrategyLab[live] 10:11 |")) == 1
+
+
+def test_a_leg_still_to_flatten_is_logged_once_not_every_tick(world, live_log):
+    adapter = FakeAdapter(cash=0.0, positions={"TQQQ": 400.0})     # the sell has not filled
+    c, cache = cfg(mode="noise_momentum"), {}
+    for hhmm in ("15:46", "15:51", "15:56"):
+        assert tick(c, at(TODAY, hhmm), adapter=adapter, cache=cache).get("TQQQ") == -1, hhmm
+    flat = lab_lines(live_log, "flat by the close")
+    assert len(flat) == 1 and "StrategyLab[live] 15:46 |" in flat[0] and "orders=TQQQ SELL" in flat[0]
+    assert cache["_strategy_lab_live"]["notes"] == ["flat by the close: TQQQ held at 15:56"]
+
+
+def test_a_slot_whose_orders_the_live_guards_drop_says_why(world, live_log):
+    adapter = FakeAdapter(cash=40000.0)
+    adapter._counts = {"TQQQ": {"buy": 8, "sell": 7}}          # 15 of 16: the last is the exit's
+    assert "TQQQ" not in tick(cfg(), at(TODAY, "10:01"), adapter=adapter)
+    line, = lab_lines(live_log, "StrategyLab[live] 10:01 |")
+    assert "10:00 slot: no trade (" in line and "its orders were not sent)" in line
+    assert "not buying TQQQ: 15 of 16 orders sent today" in line and "orders=none" in line
+
+
+def test_the_slot_summary_names_the_slot_and_why_it_sent_nothing():
+    row = {"slot": "noise_momentum|2026-09-30|12:30", "refused": "",
+           "notes": ["FLAT QQQ px 100.0000 band [99.0000, 101.0000]"]}
+    assert live.slot_summary(row) == (
+        "12:30 slot: no trade (FLAT QQQ px 100.0000 band [99.0000, 101.0000]; nothing to change)")
+    assert live.slot_summary(row, had_orders=True).endswith("; its orders were not sent)")
+    refused = {"slot": "ibs_overlay|2026-09-30|15:45", "notes": [],
+               "refused": "no regular-session bars for SPY on 2026-09-30"}
+    assert live.slot_summary(refused) == (
+        "15:45 slot: no trade (no regular-session bars for SPY on 2026-09-30)")
+    blend = {"slot": "blend|0:ibs_overlay|2026-09-30|15:45, 1:noise_momentum|2026-09-30|15:45",
+             "refused": "no sleeve decided", "notes": ["ibs: no trade - no bars"]}
+    assert live.slot_summary(blend) == "15:45 slot: no trade (no sleeve decided | ibs: no trade - no bars)"
+
+
+def test_the_log_signature_ignores_moving_numbers_but_not_the_slot_or_the_orders():
+    day, slot = TODAY.isoformat(), "noise_momentum|%s|15:45" % TODAY.isoformat()
+    sig = live.log_signature(day, slot, ["flat by the close: TQQQ held at 15:46"], {"TQQQ": -1})
+    assert sig == live.log_signature(day, slot, ["flat by the close: TQQQ held at 15:51"], {"TQQQ": -1})
+    assert sig == live.log_signature(day, slot, ["flat by the close: TQQQ held at 15:46"], {"TQQQ": -1})
+    for other in (live.log_signature(day, "noise_momentum|x|15:15", ["flat by the close: TQQQ held at 15:46"], {"TQQQ": -1}),
+                  live.log_signature(day, slot, ["flat by the close: SQQQ held at 15:46"], {"SQQQ": -1}),
+                  live.log_signature(day, slot, ["flat by the close: TQQQ held at 15:46"], {"TQQQ": -1, "UPRO": 1}),
+                  live.log_signature("2099-01-02", slot, ["flat by the close: TQQQ held at 15:46"], {"TQQQ": -1})):
+        assert other != sig
+    assert live.log_signature(day, slot, [], {}) == ""
