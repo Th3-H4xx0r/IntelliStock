@@ -11,6 +11,15 @@ nonisolated let stockRanges = ["1D", "1W", "1M", "3M", "YTD", "1Y", "ALL"]
 nonisolated struct StockSeries: Hashable, Sendable {
     let ts: [Date]
     let vals: [Double]
+    /// The prior session's close (1D only).
+    var previousClose: Double?
+
+    /// What the change is measured from: the previous close on 1D, as brokers
+    /// quote a day's move, else the range's first value.
+    var baseline: Double? {
+        if let previousClose, previousClose > 0 { return previousClose }
+        return vals.first
+    }
 }
 
 /// One contributing strategy behind a bot decision (who else agreed).
@@ -239,7 +248,10 @@ final class StockModel {
 
     /// `_fetch`: unparseable timestamps skipped; 1D trimmed to local midnight
     /// when that leaves ≥ 2 points, else the full series.
-    nonisolated static func series(from points: [HistPoint], range: String, now: Date, calendar: Calendar = DartDateTime.localCalendar) -> StockSeries {
+    nonisolated static func series(
+        from points: [HistPoint], range: String, now: Date,
+        calendar: Calendar = DartDateTime.localCalendar, previousClose: Double? = nil
+    ) -> StockSeries {
         let midnight: Date? = range == "1D" ? calendar.startOfDay(for: now) : nil
         var allTs: [Date] = []
         var allVals: [Double] = []
@@ -254,13 +266,16 @@ final class StockModel {
                 dayVals.append(p.value)
             }
         }
-        if midnight != nil, dayVals.count >= 2 { return StockSeries(ts: dayTs, vals: dayVals) }
-        return StockSeries(ts: allTs, vals: allVals)
+        if midnight != nil, dayVals.count >= 2 { return StockSeries(ts: dayTs, vals: dayVals, previousClose: previousClose) }
+        return StockSeries(ts: allTs, vals: allVals, previousClose: previousClose)
     }
 
     private func fetch(_ range: String) async throws -> StockSeries {
-        let map = try await LiveRepository(client: client()).symbolHistoricals([symbol], range)
-        return Self.series(from: map[symbol] ?? [], range: range, now: now())
+        let history = try await LiveRepository(client: client()).symbolHistory([symbol], range)
+        return Self.series(
+            from: history.points[symbol] ?? [], range: range, now: now(),
+            previousClose: range == "1D" ? history.previousClose[symbol] : nil
+        )
     }
 
     func loadHistory() async {

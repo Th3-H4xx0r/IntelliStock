@@ -441,6 +441,8 @@ async function fetchEquityHistory() {
 // changes shape OR the global range changes. Backend caches at 60s so rapid
 // re-polls are cheap.
 const positionHistoricals = ref({})
+// Symbol → previous close; the server sends it for the 1D range only.
+const positionPreviousClose = ref({})
 const positionHistError = ref(null)
 const positionHistLoading = ref(false)
 let positionHistAbort = null
@@ -468,6 +470,7 @@ async function fetchPositionHistoricals() {
     const data = await res.json()
     if (data?.error) positionHistError.value = String(data.error)
     positionHistoricals.value = data?.results || {}
+    positionPreviousClose.value = data?.previous_close || {}
   } catch (e) {
     if (e?.name !== 'AbortError') {
       positionHistError.value = String(e?.message || e)
@@ -498,7 +501,9 @@ function positionSeries(symbol) {
 function positionChange(symbol) {
   const pts = positionHistoricals.value?.[symbol] || []
   if (pts.length < 2) return { dollars: 0, pct: 0, isUp: true, hasData: false }
-  const start = Number(pts[0].value || 0)
+  // A day's move is measured from the previous close; longer ranges from the first bar.
+  const prev = Number(positionPreviousClose.value?.[symbol])
+  const start = prev > 0 ? prev : Number(pts[0].value || 0)
   const end = Number(pts[pts.length - 1].value || 0)
   const dollars = end - start
   const pct = start ? (dollars / start) * 100 : 0
