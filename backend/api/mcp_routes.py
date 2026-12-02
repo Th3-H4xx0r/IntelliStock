@@ -314,12 +314,23 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         operation_id = "mcp_internal_verify_password"
         username = body.username.strip().lower()
         audit = {"username": username, "args_summary": summarize_args({}, {"username": username})}
-        if auth_utils.login_is_rate_limited(username, MCP_LIMITER_HOST, per_ip=False):
+
+        def too_many_attempts() -> JSONResponse:
             retry_after_s = auth_utils.login_rate_limit_config()[1]
             _internal_audit(request, outcome="verify_password_limited", status=429,
                             operation_id=operation_id, **audit)
             return JSONResponse({"detail": TOO_MANY_ATTEMPTS_DETAIL, "retry_after_s": retry_after_s},
                                 status_code=429, headers={"Retry-After": str(retry_after_s)})
+
+        if auth_utils.login_is_rate_limited(username, MCP_LIMITER_HOST, per_ip=False):
+            return too_many_attempts()
+        # The attempt is charged before the password is checked, and the charge
+        # cleared on success. Checked first and recorded after, guesses sent
+        # together all passed the check above while bcrypt ran for each; a
+        # charge is taken under the limiter's lock, so they get one slot each.
+        max_attempts = auth_utils.login_rate_limit_config()[0]
+        if auth_utils.record_failed_login(username, MCP_LIMITER_HOST, per_ip=False) > max_attempts:
+            return too_many_attempts()
         user = auth_utils.get_user_by_username(None, username)
         stored = user.get("password_hash") if isinstance(user, dict) else None
         if isinstance(stored, str) and stored:
@@ -328,7 +339,6 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
             auth_utils.verify_password(body.password, _dummy_bcrypt_hash())
             ok = False
         if not ok:
-            auth_utils.record_failed_login(username, MCP_LIMITER_HOST, per_ip=False)
             _internal_audit(request, outcome="verify_password_failed", status=401,
                             operation_id=operation_id, **audit)
             raise HTTPException(status_code=401, detail=INVALID_CREDENTIALS_DETAIL)

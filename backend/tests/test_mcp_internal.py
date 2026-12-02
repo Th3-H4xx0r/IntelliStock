@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
@@ -282,6 +284,27 @@ def test_verify_password_ok_401_429(monkeypatch, store, pw_user):
     assert ok["operation_id"] == "mcp_internal_verify_password" and ok["path"] == VERIFY
     dumped = json.dumps(rows)
     assert PASSWORD not in dumped and '"wrong"' not in dumped and pw_user["password_hash"] not in dumped
+
+
+def test_verify_password_guesses_sent_together_stay_within_the_limit(monkeypatch, pw_user):
+    """The limiter was check-then-record around a slow bcrypt check, so guesses sent
+    together all passed the check before any failure was recorded: twelve parallel
+    guesses made twelve password checks against a limit of three."""
+    monkeypatch.setenv("LOGIN_RATE_LIMIT_MAX_ATTEMPTS", "3")
+    checks = []
+
+    def slow_wrong(plain, hashed):
+        checks.append(plain)
+        time.sleep(0.2)
+        return False
+
+    monkeypatch.setattr(auth_utils, "verify_password", slow_wrong)
+    c = _svc()
+    with ThreadPoolExecutor(12) as pool:
+        codes = list(pool.map(lambda i: c.post(VERIFY, json={"username": "pwuser", "password": f"guess{i}"})
+                              .status_code, range(12)))
+    assert len(checks) == 3
+    assert sorted(codes) == [401] * 3 + [429] * 9
 
 
 def test_verify_password_spray_does_not_lock_out_the_operator(monkeypatch, pw_user):
