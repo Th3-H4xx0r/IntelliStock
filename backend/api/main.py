@@ -316,6 +316,19 @@ def api_startup_ensure_auth_tables():
 
 
 @app.on_event("startup")
+async def _startup_mcp_approval_sweep():
+    """Start the MCP approval sweep: it expires abandoned pending approvals and
+    scrubs the secrets in their stored bodies without waiting for a read. It
+    runs with MCP_ENABLED off too, and a failure here never stops the API."""
+    try:
+        import mcp_approvals
+        mcp_approvals.start_sweep_task()
+    except Exception as e:
+        import logging
+        logging.getLogger("uvicorn.error").warning("MCP approval sweep not started (%s)", type(e).__name__)
+
+
+@app.on_event("startup")
 def _startup_init_telemetry():
     """Wire the LLM telemetry sink into the FastAPI lifecycle.
 

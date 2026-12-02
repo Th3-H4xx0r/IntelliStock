@@ -439,3 +439,23 @@ def test_sweep_loop_keeps_sweeping_after_an_error(monkeypatch, caplog):
         asyncio.run(mcp_approvals.sweep_loop(interval_s=0, config_loader=lambda: CFG))
     assert calls == [CFG, CFG, CFG]
     assert "RuntimeError" in caplog.text and "secret-looking message" not in caplog.text
+
+
+def test_the_api_startup_starts_the_approval_sweep(monkeypatch):
+    # Without this hook the sweep runs only when a new approval is created, so
+    # the last held body (and any broker key in it) is never scrubbed.
+    import asyncio
+    from api import main as api_main
+    started = []
+    monkeypatch.setattr(mcp_approvals, "start_sweep_task", lambda: started.append(1))
+    handlers = [h for h in api_main.app.router.on_startup if h.__name__ == "_startup_mcp_approval_sweep"]
+    assert len(handlers) == 1
+    asyncio.run(handlers[0]())
+    assert started == [1]
+
+
+def test_a_failing_sweep_start_does_not_stop_the_api(monkeypatch):
+    import asyncio
+    from api import main as api_main
+    monkeypatch.setattr(mcp_approvals, "start_sweep_task", Mock(side_effect=RuntimeError("boom")))
+    asyncio.run(api_main._startup_mcp_approval_sweep())
