@@ -15,7 +15,7 @@ from fake_api import SERVICE_TOKEN, FakeApi
 from mcp_server import __version__
 from mcp_server.catalog import CLASSES, build_catalog
 from mcp_server.config import MAX_DIRECT_TOOLS
-from mcp_server.results import REDACTED, UNTRUSTED_NOTICE
+from mcp_server.results import ERROR_UNTRUSTED_NOTICE, REDACTED, UNTRUSTED_NOTICE
 from mcp_server.tools import BUILTIN_TOOLS, INSTRUCTIONS, ToolRegistry, make_server
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -429,7 +429,7 @@ async def test_api_unavailable_result(registry, fake):
 async def test_api_error_results(registry, fake):
     fake.set_route("GET", "/instances/nope", 404, {"detail": "instance not found"})
     assert _error(await _call(registry, "get_instance", {"instance_id": "nope"})) == {
-        "status": 404, "detail": "instance not found"}
+        "status": 404, "detail": "instance not found", "untrusted_content": True, "notice": ERROR_UNTRUSTED_NOTICE}
 
     fake.set_route("GET", "/instances/abc", 500, {"detail": "Traceback: KeyError 'secret'"})
     error = _error(await _call(registry, "get_instance", {"instance_id": "abc"}))
