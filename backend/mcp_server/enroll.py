@@ -30,7 +30,9 @@ a stage machine, and nothing reaches users or passkeys before the last step:
 5. POST /enroll/totp checks the code against the pending secret. One
    transaction then writes the user (the secret re-sealed with aad = user_id,
    totp_last_step = the code's step, so that code cannot also sign in), deletes
-   all of the user's passkeys, inserts the new one and completes the row. The
+   all of the user's passkeys, inserts the new one and completes the row. A
+   users row that holds the same username under another user id (an account
+   the API has since replaced) is deleted there too, with its sessions. The
    row is read again inside that transaction, because a newer enroll, from the
    CLI's own process, deletes unfinished rows. After it every session of the
    user is revoked ("re-enrolled") and enrolled is audited.
@@ -122,6 +124,7 @@ class _Enrolled:
     user_id: str
     username: str
     reenrolled: bool
+    stale_sessions_revoked: int
 
 
 def _field(form: Mapping[str, Any], name: str) -> str:
@@ -274,7 +277,8 @@ class _EnrollPages:
             enrolled = self._complete(row, secret, step)
         except _Refused as refused:
             return self._error_page(refused.status, refused.message)
-        revoked = self._deps.sessions.revoke_all(REENROLL_REASON, user_id=enrolled.user_id)
+        revoked = (self._deps.sessions.revoke_all(REENROLL_REASON, user_id=enrolled.user_id)
+                   + enrolled.stale_sessions_revoked)
         self._deps.audit.record("enrolled", user_id=enrolled.user_id, username=enrolled.username,
                                 reenrolled=enrolled.reenrolled, sessions_revoked=revoked)
         response = self._page(ENROLL_TITLE, message_html(DONE))
@@ -401,6 +405,13 @@ class _EnrollPages:
             user_id, username = current["user_id"], current["username"]
             passkey = json.loads(current["pending_passkey"])
             reenrolled = conn.execute("SELECT 1 FROM users WHERE user_id = ?", (user_id,)).fetchone() is not None
+            # users.username is UNIQUE and the API has just said whose this name is now: a row that keeps it
+            # under another user id is a stale account. It goes, with its passkeys (cascade) and its sessions.
+            stale_sessions_revoked = 0
+            for stale in conn.execute("SELECT user_id FROM users WHERE username = ? AND user_id != ?",
+                                      (username, user_id)).fetchall():
+                conn.execute("DELETE FROM users WHERE user_id = ?", (stale["user_id"],))
+                stale_sessions_revoked += self._deps.sessions.revoke_all(REENROLL_REASON, user_id=stale["user_id"])
             conn.execute(
                 "INSERT INTO users (user_id, username, enrolled_at, totp_secret_enc, totp_last_step) "
                 "VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET username = excluded.username, "
@@ -420,7 +431,8 @@ class _EnrollPages:
                 "pending_totp_enc = NULL WHERE token_hash = ?",
                 (now, current["token_hash"]),
             )
-        return _Enrolled(user_id=user_id, username=username, reenrolled=reenrolled)
+        return _Enrolled(user_id=user_id, username=username, reenrolled=reenrolled,
+                         stale_sessions_revoked=stale_sessions_revoked)
 
     # --- Responses -------------------------------------------------------------------------------
 

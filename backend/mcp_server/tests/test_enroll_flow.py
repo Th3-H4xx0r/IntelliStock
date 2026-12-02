@@ -21,6 +21,7 @@ import pyotp
 import pytest
 from starlette.applications import Starlette
 
+from conftest import seed_enrolled_user
 from fake_api import VERIFY_PASSWORD_PATH, FakeApi
 from mcp_server.admin import create_enrollment
 from mcp_server.audit import AuditSink
@@ -809,3 +810,37 @@ async def test_json_nested_too_deeply_is_a_bad_request(browser, settings, path):
                                   headers={**_origin(settings), "Content-Type": "application/json"})
     assert response.status_code == 400
     assert response.json() == {"error": "The request was not understood."}
+
+
+async def test_newer_enrollment_ends_one_whose_username_the_api_respelled(app, browser, deps, settings, fake):
+    # The operator types "Operator"; the API knows the account as "operator", and the password step keeps that
+    # spelling on the row. A second "enroll Operator" must still end the first, which may be in a thief's browser.
+    fake.set_route("POST", VERIFY_PASSWORD_PATH, 200, {"user_id": USER, "username": "operator"})
+    await _to_passkey(browser, deps, _link(deps, "Operator"))
+    assert (await browser.get("/enroll")).status_code == 200
+
+    newer = _link(deps, "Operator")
+
+    stale = await browser.get("/enroll")
+    assert stale.status_code == 400 and NOT_OPEN in stale.text
+    assert (await _options(browser, settings)).status_code == 400
+    async with _browser(app, settings) as other:
+        assert (await other.get(newer)).status_code == 200  # the newer link itself is live
+
+
+async def test_username_taken_by_a_stale_user_id_is_replaced(browser, deps, settings, device, db):
+    # The API now gives "operator" to u-123; an earlier account of that name (another user id) is still enrolled
+    # here. users.username is UNIQUE, so the last step used to be a bare 500 and nobody could enroll as operator.
+    seed_enrolled_user(db, deps.passkeys, deps.totp, user_id="u-old", username="operator")
+    _, stale = deps.sessions.start(user_id="u-old", client_id=settings.jarvis_client_id)
+    _, bystander = deps.sessions.start(user_id="u-456", client_id=settings.jarvis_client_id)
+
+    await _enroll(browser, deps, device)
+
+    assert [(row["user_id"], row["username"]) for row in db.query("SELECT user_id, username FROM users")] == [
+        (USER, "operator")]
+    assert [row["user_id"] for row in db.query("SELECT user_id FROM passkeys")] == [USER]
+    assert deps.sessions.lookup(stale.refresh_token) is None  # the stale account's session is revoked with it
+    assert deps.sessions.lookup(bystander.refresh_token) is not None
+    assert [detail for event, detail in _events(db) if event == "enrolled"] == [
+        {"reenrolled": False, "sessions_revoked": 1, "user_id": USER, "username": "operator"}]

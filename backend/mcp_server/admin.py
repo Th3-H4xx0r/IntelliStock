@@ -36,6 +36,7 @@ from mcp_server.authdb import AuthDB
 from mcp_server.config import ENROLL_TTL_S, Settings, SettingsError, load_settings
 from mcp_server.crypto import hash_token, new_token
 from mcp_server.sessions import SessionInfo, SessionService
+from mcp_server.throttle import normalize_username
 from mcp_server.tokens import AccessTokenIssuer, SigningKeyring
 
 PROG = "python -m mcp_server.admin"
@@ -70,7 +71,9 @@ def create_enrollment(db: AuthDB, settings: Settings, username: str, *, clock,
     The token is new_token("mcpen_") and only its hash is stored. The row starts at
     stage "password" with opened_at NULL. Every earlier enrollment of the same
     username that has not completed is deleted in the same transaction, so its
-    link, and a browser already part-way through it, stop working.
+    link, and a browser already part-way through it, stop working. Usernames are
+    compared normalised (throttle.normalize_username, as the API compares them),
+    because the password step rewrites a row's username to the API's spelling.
     """
     if not username.strip():
         raise ValueError("username must not be empty")
@@ -78,7 +81,10 @@ def create_enrollment(db: AuthDB, settings: Settings, username: str, *, clock,
     with db.tx() as conn:
         now = clock()
         expires_at = now + ttl_s
-        conn.execute("DELETE FROM enrollments WHERE username = ? AND completed_at IS NULL", (username,))
+        name = normalize_username(username)
+        for row in conn.execute("SELECT token_hash, username FROM enrollments WHERE completed_at IS NULL").fetchall():
+            if normalize_username(row["username"] or "") == name:
+                conn.execute("DELETE FROM enrollments WHERE token_hash = ?", (row["token_hash"],))
         conn.execute(
             "INSERT INTO enrollments (token_hash, username, created_at, expires_at, stage) VALUES (?, ?, ?, ?, ?)",
             (hash_token(token), username, now, expires_at, ENROLL_FIRST_STAGE),
