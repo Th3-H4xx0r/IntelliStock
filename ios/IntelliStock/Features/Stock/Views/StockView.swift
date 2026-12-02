@@ -182,7 +182,7 @@ private struct StockContent: View {
         let vals = model.series?.vals
         let ready = (vals?.count ?? 0) >= 2
         if ready, let vals {
-            let first = vals[0]
+            let first = model.series?.baseline ?? vals[0]
             let last = vals[vals.count - 1]
             let idx = model.scrubIndex
             let shown = (idx != nil && idx! >= 0 && idx! < vals.count) ? vals[idx!] : last
@@ -223,7 +223,7 @@ private struct StockContent: View {
     @ViewBuilder
     private var chartArea: some View {
         if let series = model.series, series.vals.count >= 2 {
-            let up = series.vals[series.vals.count - 1] >= series.vals[0]
+            let up = series.vals[series.vals.count - 1] >= (series.baseline ?? series.vals[0])
             // A range clears the series and remounts the chart, which draws
             // the new one in from the left; 10 s polls redraw in place
             // without replaying it.

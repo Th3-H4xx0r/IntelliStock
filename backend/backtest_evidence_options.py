@@ -52,8 +52,12 @@ CANDIDATE_OVERRIDE_KEYS = frozenset({
 COST_SCENARIO_TARGETS_BPS = (25.0, 50.0)
 
 #: Symbol-tier presets a queued run may select. Closed set: a run must not be
-#: able to invent its own cost basis from a backtest payload.
-EQUITY_COST_TIER_PRESETS = frozenset({"etf-liquid"})
+#: able to invent its own cost basis from a backtest payload. Each id must be
+#: a key of simulated_execution.COST_TIER_PRESETS.
+#:   etf-liquid    4.4 bps on 8 ETFs (an assumption; kept for its receipts)
+#:   etf-measured  0.6 bps SPY/QQQ/IWM, 2.0 bps on 10 other ETFs (measured,
+#:                 Alpaca Rule 605 + real fills, orders <= $5k)
+EQUITY_COST_TIER_PRESETS = frozenset({"etf-liquid", "etf-measured"})
 
 _OPTION_KEYS = frozenset({
     "evidence_mode", "fixture_build_id", "replay_fixture_id",

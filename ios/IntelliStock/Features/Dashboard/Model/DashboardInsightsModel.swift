@@ -141,11 +141,12 @@ nonisolated struct DashboardInsightsLoader: Sendable {
     /// `_quotesFor`: one 1D batch for the universe; symbols without data or
     /// without a computable move are skipped.
     func quotes(_ universe: [(symbol: String, label: String)], sortByPct: Bool) async throws -> [MarketQuote] {
-        let hist = try await live.symbolHistoricals(universe.map(\.symbol), "1D")
+        let hist = try await live.symbolHistory(universe.map(\.symbol), "1D")
         var out: [MarketQuote] = []
         for (sym, label) in universe {
-            guard let pts = hist[sym] else { continue }
-            let vals = pts.map(\.value)
+            guard let pts = hist.points[sym] else { continue }
+            // Led by the previous close: the move and the sparkline's baseline.
+            let vals = hist.anchored(sym, pts.map(\.value))
             guard let pct = pctChangeOf(vals) else { continue }
             out.append(MarketQuote(symbol: sym, label: label, pct: pct, values: vals))
         }

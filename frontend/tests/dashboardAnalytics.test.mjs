@@ -5,6 +5,7 @@ import {
   riskMetrics,
   aggregateBySector,
   pctChangeOf,
+  anchorAtPreviousClose,
   holdingPnl,
   rangeForHoldingAge,
   sliceSinceMidnight,
@@ -76,6 +77,16 @@ test('pctChangeOf: first to last, null when not computable', () => {
   assert.equal(pctChangeOf([5]), null)
 })
 
+test('anchorAtPreviousClose: a day is measured from the previous close, not the open', () => {
+  // SPY opened at 731.60 and trades at 729.45: down on the open, up 0.16% on the day.
+  const day = anchorAtPreviousClose([731.60, 729.45], 728.28)
+  assert.deepEqual(day, [728.28, 731.60, 729.45])
+  assert.equal(pctChangeOf(day).toFixed(2), '0.16')
+  assert.deepEqual(anchorAtPreviousClose([1, 2], undefined), [1, 2])
+  assert.deepEqual(anchorAtPreviousClose([1, 2], 0), [1, 2])
+  assert.equal(anchorAtPreviousClose(null, 5), null)
+})
+
 test('holdingPnl: daily from the 1D spark, total from unrealized P&L', () => {
   const p = { marketValue: 110, unrealizedPnl: -4, unrealizedPnlPct: -3.5 }
   const daily = holdingPnl(p, [100, 110], 'daily')
@@ -83,6 +94,11 @@ test('holdingPnl: daily from the 1D spark, total from unrealized P&L', () => {
   assert.ok(Math.abs(daily.abs - 10) < 1e-9)
   assert.ok(Math.abs(daily.pct - 10) < 1e-9)
   assert.equal(holdingPnl(p, null, 'daily').hasPnl, false)
+  // The broker's day figure wins over the chart: half the shares were bought today.
+  const broker = { ...p, dayPnl: 3.25, dayPnlPct: 0.4 }
+  assert.deepEqual(holdingPnl(broker, [100, 110], 'daily'), { hasPnl: true, abs: 3.25, pct: 0.4 })
+  assert.deepEqual(holdingPnl(broker, null, 'daily'), { hasPnl: true, abs: 3.25, pct: 0.4 })
+  assert.deepEqual(holdingPnl({ ...p, dayPnl: null }, [100, 110], 'daily').hasPnl, true)
   assert.deepEqual(holdingPnl(p, null, 'total'), { hasPnl: true, abs: -4, pct: -3.5 })
 })
 

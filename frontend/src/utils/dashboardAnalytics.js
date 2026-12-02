@@ -40,6 +40,17 @@ export function pctChangeOf(values) {
 }
 
 /**
+ * A 1D series led by the previous close, so first-to-last is the day's change
+ * as brokers quote it (previous close to now), not open to now. Unchanged when
+ * the previous close is unknown.
+ */
+export function anchorAtPreviousClose(values, previousClose) {
+  const prev = Number(previousClose)
+  if (!values || previousClose == null || !Number.isFinite(prev) || prev <= 0) return values
+  return [prev, ...values]
+}
+
+/**
  * Largest holding's weight (0-100), position count, Herfindahl index (0-1)
  * and a 0-100 diversification score (100 = perfectly even).
  */
@@ -115,8 +126,14 @@ export function aggregateBySector(valueBySymbol, sectorBySymbol) {
  */
 export function holdingPnl(position, spark, mode) {
   if (mode !== 'daily') return { hasPnl: true, abs: position.unrealizedPnl, pct: position.unrealizedPnlPct }
-  if (!spark || spark.length < 2 || spark[0] === 0) return { hasPnl: false, abs: 0, pct: 0 }
-  const ratio = spark[spark.length - 1] / spark[0]
+  const ratio = spark && spark.length >= 2 && spark[0] !== 0 ? spark[spark.length - 1] / spark[0] : null
+  // The broker's own figure for today, when it reports one: it counts shares
+  // bought today from their cost, so the rows add up to the account's day.
+  if (position.dayPnl != null && Number.isFinite(position.dayPnl)) {
+    const pct = position.dayPnlPct ?? (ratio != null ? (ratio - 1) * 100 : 0)
+    return { hasPnl: true, abs: position.dayPnl, pct }
+  }
+  if (ratio == null) return { hasPnl: false, abs: 0, pct: 0 }
   return { hasPnl: true, abs: position.marketValue * (1 - 1 / ratio), pct: (ratio - 1) * 100 }
 }
 

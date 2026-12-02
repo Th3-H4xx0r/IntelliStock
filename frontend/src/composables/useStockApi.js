@@ -5,6 +5,7 @@
 
 import { getToken } from '../utils/auth.js'
 import { apiGet } from './useDashboardData.js'
+import { anchorAtPreviousClose } from '../utils/dashboardAnalytics.js'
 
 export const API_BASE = import.meta.env.DEV ? '/api' : (import.meta.env.VITE_API_URL || '/api')
 
@@ -53,18 +54,24 @@ export async function loadPositions(brokerageId) {
       unrealizedPnlPct: Number(p.unrealizedPnlPct) || 0,
       lastPrice: n(p.lastPrice),
       avgEntryPrice: n(p.avgEntryPrice),
+      dayPnl: n(p.dayPnl),
+      dayPnlPct: n(p.dayPnlPct),
     })),
   }
 }
 
-/** GET /symbol-historicals → { SYMBOL: number[] } of 1D values. */
+/**
+ * GET /symbol-historicals → { SYMBOL: number[] } of 1D values, led by the
+ * previous close so first-to-last is the day's change.
+ */
 export async function loadDayValues(symbols) {
   if (!symbols.length) return {}
   const q = new URLSearchParams({ symbols: symbols.join(','), range: '1D' })
   const d = await apiGet(`/symbol-historicals?${q}`)
   const out = {}
   for (const [sym, pts] of Object.entries(d?.results || {})) {
-    out[sym] = (pts || []).map(p => Number(p?.value)).filter(Number.isFinite)
+    const vals = (pts || []).map(p => Number(p?.value)).filter(Number.isFinite)
+    out[sym] = anchorAtPreviousClose(vals, d?.previous_close?.[sym])
   }
   return out
 }

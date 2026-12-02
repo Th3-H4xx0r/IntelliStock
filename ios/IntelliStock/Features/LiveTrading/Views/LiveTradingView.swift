@@ -369,7 +369,8 @@ private struct LiveTradingContent: View {
                         chartStyle: chartStyle,
                         range: s.currentRange,
                         historicals: s.positionHistoricals[p.symbol] ?? [],
-                        historicalsRange: s.positionHistoricalsRange
+                        historicalsRange: s.positionHistoricalsRange,
+                        previousClose: s.positionPreviousClose[p.symbol]
                     )
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if p.canClose {
