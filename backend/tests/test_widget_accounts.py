@@ -85,3 +85,33 @@ def test_widget_accounts_skips_instance_without_history(monkeypatch):
     monkeypatch.setattr(main, "action_get_live_state", lambda conn, iid: None)
     res = main.api_widget_accounts(conn=None, current_user={"id": "u1"})
     assert res["accounts"] == []
+
+
+def test_widget_accounts_names_the_accounts_it_could_not_read(monkeypatch):
+    """An unreadable account is listed as unavailable, so a reader (an agent) never takes it for an empty one;
+    an instance with no brokerage is not an account at all. Each account names its brokerage, which instances
+    that share one repeat."""
+    from api import main
+    monkeypatch.setattr(main, "action_instances", lambda conn: {"instances": [
+        {"id": "f14-paper", "name": "F14"}, {"id": "alpaca-main", "name": "Main"},
+        {"id": "kalshi-paper", "name": "K"}, {"id": "lab", "name": "Lab"}]})
+    links = {"f14-paper": "brk-paper", "alpaca-main": "brk-live", "kalshi-paper": "brk-kalshi", "lab": None}
+    monkeypatch.setattr(main, "action_get_instance",
+                        lambda conn, iid: {"id": iid, "brokerage": {"brokerage_id": links[iid]}})
+
+    def history(conn, bid, rng):
+        if bid == "brk-live":
+            raise RuntimeError("Alpaca 503")
+        if bid == "brk-kalshi":
+            raise ValueError("Unsupported brokerage type: kalshi")
+        return {"timestamps": [1781136000000], "values": [100.0], "current_value": 100.0,
+                "change_abs": 0.0, "change_pct": 0.0}
+
+    monkeypatch.setattr(main, "action_get_portfolio_history", history)
+    monkeypatch.setattr(main, "action_get_live_state", lambda conn, iid: None)
+    res = main.api_widget_accounts(conn=None, current_user={"id": "u1"})
+    assert [(a["id"], a["brokerage_id"]) for a in res["accounts"]] == [("f14-paper", "brk-paper")]
+    assert res["unavailable"] == [
+        {"instance_id": "alpaca-main", "brokerage_id": "brk-live", "reason": "RuntimeError"},
+        {"instance_id": "kalshi-paper", "brokerage_id": "brk-kalshi", "reason": "Unsupported brokerage type: kalshi"},
+    ]

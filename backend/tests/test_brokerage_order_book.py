@@ -130,7 +130,7 @@ def test_order_book_non_alpaca_is_unsupported(client, monkeypatch):
                         lambda table, key: {"id": "k1", "brokerage_type": "kalshi"})
     r = c.get("/brokerages/k1/order-book")
     assert r.status_code == 200
-    assert r.json() == {"brokerage_id": "k1", "supported": False, "open": [], "recent": []}
+    assert r.json() == {"brokerage_id": "k1", "instance_id": None, "supported": False, "open": [], "recent": []}
 
 
 def test_order_book_unknown_brokerage_404(client, monkeypatch):

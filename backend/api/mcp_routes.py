@@ -35,12 +35,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import re
 import secrets
 from collections.abc import Callable
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
 import auth_utils
@@ -90,6 +92,9 @@ RELAY_SUMMARY_MAX = 1900
 _CORRELATION_ID_MAX = 128
 _HTTP_METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 _SCHEMA_REF_PREFIX = "#/components/schemas/"
+# A sentence ends at . ! or ? followed by whitespace and a capital, digit or
+# quote, so "e.g. the" does not end one.
+_SENTENCE_END = re.compile(r"""(?<=[.!?])\s+(?=[A-Z0-9`"'(])""")
 # bcrypt of a random string, made on first use: an unknown user is checked
 # against it, so the time a check takes does not tell whether the user exists.
 _DUMMY_BCRYPT_HASH: str | None = None
@@ -133,12 +138,39 @@ def _exposed_paths(paths: dict) -> dict:
     return kept
 
 
+def _first_sentence(description: str) -> str:
+    """The first sentence of a route's description, its first paragraph's lines joined."""
+    paragraph = " ".join(description.strip().split("\n\n", 1)[0].split())
+    return _SENTENCE_END.split(paragraph, 1)[0]
+
+
+def _fill_summaries(app, paths: dict) -> None:
+    """Give each operation in paths whose route sets no summary its docstring's first sentence.
+
+    FastAPI otherwise publishes the function name title-cased ("Api Brokerage
+    Positions"), and the MCP server lists the summary in find_endpoints and
+    describe_endpoint. A route's description is its docstring up to a form
+    feed, so developer notes after one stay out of both.
+    """
+    for route in app.routes:
+        if not isinstance(route, APIRoute) or route.summary or not route.description:
+            continue
+        item = paths.get(route.path_format)
+        if not isinstance(item, dict):
+            continue
+        for method in route.methods or ():
+            op = item.get(method.lower())
+            if isinstance(op, dict):
+                op["summary"] = _first_sentence(route.description)
+
+
 def build_internal_openapi(app) -> dict:
     """The OpenAPI document the MCP server builds its tools from (contract §4).
 
     A deep copy of app.openapi() with only the operations an MCP caller may
     reach, each keeping its x-mcp object, and only the component schemas those
-    operations reach, transitively. SCHEMA_HASH_KEY holds the sha256 of the
+    operations reach, transitively; an operation whose route sets no summary
+    takes its docstring's first sentence. SCHEMA_HASH_KEY holds the sha256 of the
     canonical JSON of {"paths", "components"} of this filtered document
     (contract §4): FastAPI keeps body and response models in components, so a
     hash of paths alone would miss a model change. Cached on
@@ -149,6 +181,7 @@ def build_internal_openapi(app) -> dict:
         return cached
     doc = copy.deepcopy(app.openapi())
     doc["paths"] = _exposed_paths(doc.get("paths") or {})
+    _fill_summaries(app, doc["paths"])
     components = doc.get("components")
     if isinstance(components, dict) and isinstance(components.get("schemas"), dict):
         schemas = components["schemas"]
@@ -268,7 +301,11 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
 
     @router.get("/mcp/approvals", operation_id="list_pending_approvals",
                 openapi_extra=mcp_policy("read", tool="list_pending_approvals"))
-    def api_list_mcp_approvals(status: str = "pending", limit: int = 50, current_user: dict = authed):
+    def api_list_mcp_approvals(
+        status: str = Query("pending", description="pending (the default) or all."),
+        limit: int = Query(50, description=f"At most this many approvals ({LIST_LIMIT_MIN}-{LIST_LIMIT_MAX})."),
+        current_user: dict = authed,
+    ):
         """List MCP approval requests (pending by default)."""
         if status not in mcp_approvals.LIST_STATUSES:
             raise HTTPException(status_code=400, detail="status must be pending or all")
@@ -279,7 +316,8 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
 
     @router.get("/mcp/approvals/{approval_id}", operation_id="get_approval",
                 openapi_extra=mcp_policy("read", tool="get_approval"))
-    def api_get_mcp_approval(approval_id: str, current_user: dict = authed):
+    def api_get_mcp_approval(approval_id: str = Path(description="The id from a pending_approval result."),
+                             current_user: dict = authed):
         """One MCP approval request and, once executed, its result."""
         row = mcp_approvals.get_visible(approval_id, viewer=current_user, cfg=mcp_settings.current_config())
         if row is None:

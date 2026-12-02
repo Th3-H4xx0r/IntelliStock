@@ -22,9 +22,9 @@ import asyncio
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional, Union
+from typing import Annotated, Any, Dict, List, Optional, Union
 
-from fastapi import Body, FastAPI, HTTPException, Depends, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Depends, Path, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -832,34 +832,53 @@ class BenzingaTestBody(BaseModel):
     sources: Optional[List[str]] = None  # if None, test all 10
 
 
+_RESEARCH_ONLY = "Deterministic-replay research only; leave unset for an ordinary backtest."
+
+
 class CreateBacktestBody(BaseModel):
-    instance_id: Optional[str] = None
-    stocks: List[str] = Field(default_factory=list)  # V7.3: Allow empty for pure discovery
-    start_date: str = Field(..., min_length=1)
-    end_date: str = Field(..., min_length=1)
-    granularity: Optional[str] = "60"
-    key: Optional[str] = None
-    secret: Optional[str] = None
-    initial_cash: Optional[float] = 100000.0
+    """A backtest request: instance_id, start_date, end_date and granularity are what an ordinary run needs."""
+    instance_id: Optional[str] = Field(
+        None, description="Required: the instance whose strategy is backtested, such as f14-paper (list_instances).")
+    stocks: List[str] = Field(  # V7.3: Allow empty for pure discovery
+        default_factory=list,
+        description="Symbols to trade, such as [\"TQQQ\", \"GLD\"]; empty lets the strategy choose its own.")
+    start_date: str = Field(..., min_length=1, description="First day of the window, YYYY-MM-DD.")
+    end_date: str = Field(..., min_length=1, description="Last day of the window, YYYY-MM-DD.")
+    granularity: Optional[str] = Field(
+        "60", description="Step size in SECONDS, as a string. Pass \"900\" (15-minute steps) unless the operator "
+                          "asked otherwise; the default \"60\" steps every minute and costs far more.")
+    key: Optional[str] = Field(
+        None, description="Leave unset: the instance's linked brokerage supplies credentials (refused for equities).")
+    secret: Optional[str] = Field(
+        None, description="Leave unset: the instance's linked brokerage supplies credentials (refused for equities).")
+    initial_cash: Optional[float] = Field(100000.0, description="Starting cash in dollars.")
     # Crypto only: emulate a specific venue's taker fee instead of the instance's
     # own brokerage. None / "default" = use the instance's linked brokerage.
     # Recognized: binanceus | alpaca | kraken | coinbase (see broker_adapters.fees).
-    emulate_fee_venue: Optional[str] = None
+    emulate_fee_venue: Optional[str] = Field(
+        None, description="Crypto only: charge this venue's taker fee (binanceus, alpaca, kraken or coinbase) "
+                          "instead of the linked brokerage's. Leave unset otherwise.")
     # Deterministic-replay evidence contract (2026-07-28). All optional; a POST
     # that omits them queues an ordinary backtest exactly as before. Validated
     # by backtest_evidence_options before the row is written, and again at
     # broker startup so a hand-edited row cannot smuggle anything past here.
-    evidence_mode: Optional[str] = None          # off | record | record_extend | replay
-    fixture_build_id: Optional[str] = None       # required for record modes
-    replay_fixture_id: Optional[str] = None      # required for formal replay
-    matrix_manifest_id: Optional[str] = None     # required for every non-off mode
-    matrix_arm_id: Optional[str] = None
-    cost_scenario_id: Optional[str] = None
-    equity_total_cost_bps: Optional[float] = None  # nominal (absent), 25 or 50
-    equity_cost_tiers: Optional[str] = None      # None (flat 23.2 bps) or "etf-liquid"
-    fixture_ordinal: Optional[int] = None        # which preregistered fixture this run builds
-    pit_mode: Optional[str] = None               # strict (default) | research (declared lookahead bias)
-    nexus_candidate_overrides: Optional[Dict[str, Any]] = None
+    evidence_mode: Optional[str] = Field(  # off | record | record_extend | replay
+        None, description="Replay evidence mode: off, record, record_extend or replay. " + _RESEARCH_ONLY)
+    fixture_build_id: Optional[str] = Field(None, description=_RESEARCH_ONLY)  # required for record modes
+    replay_fixture_id: Optional[str] = Field(None, description=_RESEARCH_ONLY)  # required for formal replay
+    matrix_manifest_id: Optional[str] = Field(None, description=_RESEARCH_ONLY)  # required for every non-off mode
+    matrix_arm_id: Optional[str] = Field(None, description=_RESEARCH_ONLY)
+    cost_scenario_id: Optional[str] = Field(None, description=_RESEARCH_ONLY)
+    equity_total_cost_bps: Optional[float] = Field(  # nominal (absent), 25 or 50
+        None, description="Equities: charge 25 or 50 bps per trade instead of the default flat 23.2 bps. "
+                          "Leave unset for the default.")
+    equity_cost_tiers: Optional[str] = Field(  # None (flat 23.2 bps) or "etf-liquid"
+        None, description="Equities: \"etf-liquid\" charges liquid ETFs their lower real cost instead of the flat "
+                          "23.2 bps. Leave unset for the flat cost.")
+    fixture_ordinal: Optional[int] = Field(None, description=_RESEARCH_ONLY)  # which preregistered fixture this run builds
+    pit_mode: Optional[str] = Field(  # strict (default) | research (declared lookahead bias)
+        None, description="Point-in-time data mode, strict or research; equities default to research. Leave unset.")
+    nexus_candidate_overrides: Optional[Dict[str, Any]] = Field(None, description=_RESEARCH_ONLY)
 
 
 class KalshiBacktestBody(BaseModel):
@@ -2723,11 +2742,27 @@ def api_history(ticker: Optional[str] = None, limit: int = 30, conn=Depends(conn
 
 # --- Instances ---
 
+# An agent reaches these routes as MCP tools and sees only their OpenAPI
+# schema: a route's docstring, up to a form feed, is the tool's description,
+# and these strings describe its arguments. Say what to pass and where to get it.
+_INSTANCE_ID_ARG = "Instance id, such as f14-paper or alpaca-main. Never guess one: list_instances lists them."
+_BROKERAGE_ID_ARG = ("The brokerage account's UUID, or the id of an instance linked to it (such as f14-paper). "
+                     "An id that is neither is a 404.")
+_BACKTEST_ID_ARG = "Integer backtest id, as create_backtest returned it or list_backtests lists it."
+_HISTORY_RANGE_ARG = "History window: 1D, 1W, 1M, 3M, YTD, 1Y or ALL."
+
 
 @app.get("/instances", response_class=JSONResponse,
          operation_id="list_instances", openapi_extra=mcp_policy("read", tool="list_instances"))
 def api_instances(conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Return every instance: run flag, symbols, strategy and brokerage ids, kind and crash state."""
+    """List every instance (one deployed strategy) with its id, name, runCommand, crashed, symbols, strategy_id, brokerage_id and kind.
+
+    Start here for an instance id. runCommand true means the instance is set
+    to run; crashed means its process died. brokerage_id is the account it
+    trades, and several instances can share one. kind is null for equities,
+    else crypto or kalshi. For one instance in full use get_instance; for
+    account values, get_account_summary.
+    """
     return _run(action_instances, conn)
 
 
@@ -2756,8 +2791,15 @@ def api_create_instance(body: CreateInstanceBody, conn=Depends(conn_dependency),
 
 @app.get("/instances/{instance_id}", response_class=JSONResponse,
          operation_id="get_instance", openapi_extra=mcp_policy("read", tool="get_instance"))
-def api_get_instance(instance_id: str, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Return one instance with its strategy, masked brokerages, backtests and uptime."""
+def api_get_instance(instance_id: str = Path(description=_INSTANCE_ID_ARG), conn=Depends(conn_dependency),
+                     current_user: dict = Depends(get_current_user)):
+    """One instance in full: run state, symbols, its strategy config, the brokerage account it trades (credentials masked), its backtests and uptime.
+
+    Use it to tell whether an instance is running (runCommand, crashed,
+    uptime) and how it is set up. The brokerage block names the account and
+    whether it is paper or live. For what the bot is doing now use
+    get_live_state; for the account's holdings, get_positions.
+    """
     return _run(action_get_instance, conn, instance_id)
 
 
@@ -2804,8 +2846,16 @@ def api_remove_stock(instance_id: str, symbol: str, conn=Depends(conn_dependency
 @app.post("/instances/{instance_id}/start", response_class=JSONResponse,
           operation_id="start_instance",
           openapi_extra=mcp_policy("money", tool="start_instance", target={"instance": "instance_id"}))
-def api_start_instance(instance_id: str, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Start an instance (sets runCommand). Can start LIVE trading on a funded brokerage."""
+def api_start_instance(instance_id: str = Path(description=_INSTANCE_ID_ARG), conn=Depends(conn_dependency),
+                       current_user: dict = Depends(get_current_user)):
+    """Start an instance: its bot begins trading on the linked brokerage, with real money when that account is live.
+
+    Use only when the operator asked for it. A live, protected or unknown
+    target returns pending_approval until the operator approves on their
+    phone (follow it with get_approval). A Kalshi instance is refused (409)
+    while another instance runs on the same Kalshi account. Confirm with
+    get_instance.
+    """
     # One running instance per Kalshi brokerage: a single account can't have two
     # bots trading it at once (they'd fight over balance/positions). Block the start
     # if a sibling Kalshi instance on the same brokerage is already running.
@@ -2836,8 +2886,15 @@ def api_start_instance(instance_id: str, conn=Depends(conn_dependency), current_
 @app.post("/instances/{instance_id}/stop", response_class=JSONResponse,
           operation_id="stop_instance",
           openapi_extra=mcp_policy("money", tool="stop_instance", target={"instance": "instance_id"}))
-def api_stop_instance(instance_id: str, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Stop an instance (clears runCommand). Halts its broker, a LIVE one included."""
+def api_stop_instance(instance_id: str = Path(description=_INSTANCE_ID_ARG), conn=Depends(conn_dependency),
+                      current_user: dict = Depends(get_current_user)):
+    """Stop an instance: clears its run flag, so its bot stops trading, a live one included; positions stay as they are.
+
+    Use only when the operator asked for it. A live, protected or unknown
+    target returns pending_approval until the operator approves on their
+    phone (follow it with get_approval). To cancel open orders as well, send
+    live_command halt first.
+    """
     return _run(action_stop_instance, conn, instance_id)
 
 
@@ -3164,14 +3221,22 @@ def api_available_strategies(current_user: dict = Depends(get_current_user)):
 @app.get("/strategies", response_class=JSONResponse,
          operation_id="list_strategies", openapi_extra=mcp_policy("read", tool="list_strategies"))
 def api_strategies(conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Return every strategy config with its sub-strategies and the instances using it."""
+    """List every strategy config: integer id, name, sub-strategies and the instances using it.
+
+    An instance's strategy_id names its config; get_strategy reads one.
+    """
     return _run(action_strategies, conn)
 
 
 @app.get("/strategies/{strategy_id}", response_class=JSONResponse,
          operation_id="get_strategy", openapi_extra=mcp_policy("read", tool="get_strategy"))
-def api_get_strategy(strategy_id: int, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Return one strategy config: id, name and its sub-strategies."""
+def api_get_strategy(
+    strategy_id: int = Path(description="Integer strategy id: an instance's strategy_id (get_instance) or one "
+                                        "from list_strategies."),
+    conn=Depends(conn_dependency),
+    current_user: dict = Depends(get_current_user),
+):
+    """One strategy config by integer id: its name and sub-strategies, the rules and parameters an instance trades with."""
     return _run(action_get_strategy, conn, strategy_id)
 
 
@@ -3948,15 +4013,20 @@ def api_model_strategies(model_id: str, conn=Depends(conn_dependency), current_u
 @app.get("/backtests", response_class=JSONResponse,
          operation_id="list_backtests", openapi_extra=mcp_policy("read", tool="list_backtests"))
 def api_list_backtests(
-    instance_id: Optional[str] = None,
-    page: int = 1,
-    per_page: int = 20,
-    sort_by: str = "completed_at",
-    sort_order: str = "desc",
+    instance_id: Optional[str] = Query(None, description="Only this instance's backtests (an instance id); omit "
+                                                         "for all."),
+    page: int = Query(1, description="Page number, from 1."),
+    per_page: int = Query(20, description="Backtests per page."),
+    sort_by: str = Query("completed_at", description="completed_at, pnl or pnl_percent."),
+    sort_order: str = Query("desc", description="desc (newest or best first) or asc."),
     conn=Depends(conn_dependency),
     current_user: dict = Depends(get_current_user),
 ):
-    """Return backtests, optionally for one instance_id, paged and sorted by completed_at, pnl or pnl_percent."""
+    """List backtests, newest first by default, optionally for one instance: id, instance, symbols, dates, granularity, status and P&L.
+
+    Paged: the answer carries total and total_pages. Read one run's results
+    with get_backtest_summary.
+    """
     return _run(
         action_list_backtests,
         conn,
@@ -3994,7 +4064,14 @@ def api_list_instance_backtests(
 @app.post("/backtests", response_class=JSONResponse,
           operation_id="create_backtest", openapi_extra=mcp_policy("write", tool="create_backtest", cost=True))
 def api_create_backtest(body: CreateBacktestBody, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Queue a paid backtest run of an instance's strategy from start_date to end_date; granularity is in seconds (default 60)."""
+    """Queue a backtest of an instance's strategy over a past window; it spends real money on LLM and data calls and runs for minutes to hours.
+
+    Run one at a time: wait until get_backtest_status says the last one has
+    finished before queueing the next. Pass granularity "900" (seconds, so
+    15-minute steps) unless the operator asked otherwise. Returns the new
+    backtest's integer id; poll get_backtest_status, then read the results
+    with get_backtest_summary.
+    """
     gran_sec = parse_granularity_to_seconds(body.granularity) if body.granularity else 60
     return _run(
         action_create_backtest,
@@ -4167,8 +4244,13 @@ def api_stop_all_backtests(conn=Depends(conn_dependency), current_user: dict = D
 
 @app.post("/backtests/{backtest_id}/stop", response_class=JSONResponse,
           operation_id="stop_backtest", openapi_extra=mcp_policy("write", tool="stop_backtest"))
-def api_stop_backtest(backtest_id: int, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Stop a running backtest and mark its result stopped; refused unless its status is running."""
+def api_stop_backtest(backtest_id: int = Path(description=_BACKTEST_ID_ARG), conn=Depends(conn_dependency),
+                      current_user: dict = Depends(get_current_user)):
+    """Stop a running backtest and mark its result stopped; refused (400) unless it is running.
+
+    Use only when the operator asked for it, or to stop a run this session
+    started by mistake.
+    """
     return _run(action_stop_backtest, conn, backtest_id)
 
 
@@ -4188,15 +4270,26 @@ def api_resume_backtest(backtest_id: int, conn=Depends(conn_dependency), current
 
 @app.get("/backtests/{backtest_id}/status", response_class=JSONResponse,
          operation_id="get_backtest_status", openapi_extra=mcp_policy("read", tool="get_backtest_status"))
-def api_backtest_status(backtest_id: int, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Return status and progress from BacktestResults (or queue if not yet run)."""
+def api_backtest_status(backtest_id: int = Path(description=_BACKTEST_ID_ARG), conn=Depends(conn_dependency),
+                        current_user: dict = Depends(get_current_user)):
+    """A backtest's status (such as queued, running, completed, failed or stopped) and progress.
+
+    Poll it after create_backtest, every few minutes rather than seconds;
+    when it has finished, read the results with get_backtest_summary.
+    \f
+    Read from BacktestResults, or from the queue row before the run starts.
+    """
     return _run(action_get_backtest_status, conn, backtest_id)
 
 
 @app.get("/backtests/{backtest_id}/summary", response_class=JSONResponse,
          operation_id="get_backtest_summary", openapi_extra=mcp_policy("read", tool="get_backtest_summary"))
-def api_summarize_backtest(backtest_id: int, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Return a backtest's summary: status, dates, tickers, P&L overall and per stock, fees and elapsed time."""
+def api_summarize_backtest(backtest_id: int = Path(description=_BACKTEST_ID_ARG), conn=Depends(conn_dependency),
+                           current_user: dict = Depends(get_current_user)):
+    """A backtest's results: status, dates, tickers, P&L overall and per stock, fees and elapsed time.
+
+    Read it once get_backtest_status says the run has finished.
+    """
     return _run(action_summarize_backtest, conn, backtest_id)
 
 
@@ -4320,15 +4413,28 @@ def api_get_nexus_graph_build_logs(build_id: str, since_line: int = 0, conn=Depe
 # modals provide the safety gate. Reads are authenticated too.
 
 class LiveCommandBody(BaseModel):
-    type: str = Field(pattern="^(halt|close_position|submit_order)$")
-    payload: Optional[dict] = None
+    """A command for an instance's running bot."""
+    type: str = Field(pattern="^(halt|close_position|submit_order)$",
+                      description="halt, close_position or submit_order.")
+    payload: Optional[dict] = Field(
+        None, description="halt: {} or omitted. close_position: {symbol, qty (optional, default the whole "
+                          "position)}. submit_order: {symbol, side: buy|sell, qty or notional (dollars), "
+                          "order_type: market|limit, limit_price (limit orders), tif: day|gtc|ioc|fok, "
+                          "extended_hours (limit + day only)}.")
 
 
 @app.get("/instances/{instance_id}/live-state", response_class=JSONResponse,
          operation_id="get_live_state", openapi_extra=mcp_policy("read", tool="get_live_state"))
-def api_get_live_state(instance_id: str, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Return the current LiveState row for an instance. 404 if the instance
-    has never booted a broker, or has already been shut down (no row)."""
+def api_get_live_state(instance_id: str = Path(description=_INSTANCE_ID_ARG), conn=Depends(conn_dependency),
+                       current_user: dict = Depends(get_current_user)):
+    """What an instance's bot is doing now: status, trading_active, cash, equity, positions, recent_trades and lookback, read from its broker.
+
+    Use it, with the get_live_trading_logs operation (through call_endpoint),
+    to explain why an instance did or did not trade. A set broker_fetch_error
+    means the broker could not be read and the numbers are the bot's last
+    report. 404 when the instance has never started a bot or has been shut
+    down (no live state).
+    """
     return _run(action_get_live_state, conn, instance_id)
 
 
@@ -4562,13 +4668,25 @@ def _widget_account(inst, hist, positions):
 @app.get("/widget/accounts", response_class=JSONResponse,
          operation_id="get_account_summary", openapi_extra=mcp_policy("read", tool="get_account_summary"))
 def api_widget_accounts(conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Full widget payload (value + day P&L + intraday curve + positions) for
-    each instance, in ONE authenticated call — so the iOS widget can fetch fresh
-    data on its own timeline reloads instead of going stale when the app's shut.
-    Curve/value come from the broker's portfolio history (dense + persistent +
-    continuous overnight); positions from live-state."""
+    """Every account at a glance: value, today's P&L, intraday curve and holdings for each instance whose account can be read.
+
+    Use it for "what do I hold" or "what is everything worth". Each account's
+    id is the instance id and brokerage_id the account it trades; instances
+    that share a brokerage repeat its numbers, so count each brokerage_id once.
+    Fields: label, accountValue and dayPnlAbs (dollars), dayPnlPct (percent),
+    intradayPoints ({t: epoch seconds, v: dollars}) and positions (symbol,
+    marketValue, unrealizedPnlPct). unavailable lists the instances whose
+    account could not be read, with the reason: report those as unknown, never
+    as empty. For one account's full positions use get_positions.
+    \f
+    One authenticated call, so the iOS widget can fetch fresh data on its own
+    timeline reloads instead of going stale when the app is shut. Curve and
+    value come from the broker's portfolio history (dense, persistent and
+    continuous overnight); positions from live-state.
+    """
     import time as _time
     out = []
+    unavailable = []
     try:
         res = action_instances(conn)
         inst_list = res.get("instances", []) if isinstance(res, dict) else (res or [])
@@ -4586,12 +4704,20 @@ def api_widget_accounts(conn=Depends(conn_dependency), current_user: dict = Depe
             pass
         bid = _widget_brokerage_id(full)
         hist = None
+        reason = "no portfolio history"
         if bid:
             try:
                 hist = action_get_portfolio_history(conn, bid, "1D")
-            except Exception:
+            except Exception as exc:
                 hist = None
+                # A ValueError carries this API's own message (unsupported type,
+                # unknown account); anything else is named by type only.
+                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         if not isinstance(hist, dict):
+            # An instance with no brokerage is not an account; one whose account
+            # cannot be read is named, so a reader never takes it for empty.
+            if bid:
+                unavailable.append({"instance_id": iid, "brokerage_id": str(bid), "reason": reason[:200]})
             continue
         positions = []
         try:
@@ -4600,34 +4726,50 @@ def api_widget_accounts(conn=Depends(conn_dependency), current_user: dict = Depe
             positions = []
         try:
             acct = _widget_account(inst, hist, positions)
+            acct["brokerage_id"] = str(bid)
             if acct["accountValue"] > 0 or acct["intradayPoints"]:
                 out.append(acct)
-        except Exception:
+        except Exception as exc:
+            unavailable.append({"instance_id": iid, "brokerage_id": str(bid), "reason": type(exc).__name__})
             continue
-    return {"accounts": out, "synced_at": int(_time.time())}
+    return {"accounts": out, "unavailable": unavailable, "synced_at": int(_time.time())}
 
 
 @app.get("/instances/{instance_id}/live-logs", response_class=JSONResponse,
          operation_id="get_live_trading_logs", openapi_extra=mcp_policy("read"))
-def api_get_live_trading_logs(instance_id: str, since_line: int = 0, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Live-tail of the broker's log for this instance. since_line cursor
-    exactly mirrors /nexus-graph-builds/{id}/logs so the frontend can reuse
-    the same polling logic with a different endpoint."""
+def api_get_live_trading_logs(
+    instance_id: str = Path(description=_INSTANCE_ID_ARG),
+    since_line: int = Query(0, description="Return lines from this line number on; pass the previous answer's "
+                                           "next_line to read only what is new."),
+    conn=Depends(conn_dependency),
+    current_user: dict = Depends(get_current_user),
+):
+    """The tail of an instance bot's log: logs (lines), next_line, total_lines and final_status.
+
+    Use it with get_live_state to see why the bot did or did not trade.
+    \f
+    The since_line cursor mirrors /nexus-graph-builds/{id}/logs exactly, so
+    the frontend reuses the same polling logic with a different endpoint.
+    """
     return _run(action_live_trading_logs, conn, instance_id, since_line)
 
 
 @app.post("/instances/{instance_id}/live-command", response_class=JSONResponse,
           operation_id="live_command",
           openapi_extra=mcp_policy("money", tool="live_command", target={"instance": "instance_id"}))
-def api_submit_live_command(instance_id: str, body: LiveCommandBody, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Submit a command to the broker. Any authenticated user can halt,
-    close a position, or submit a manual order — the UI typed-confirm modals
-    already provide the safety gate. Broker picks up within ~1s.
+def api_submit_live_command(instance_id: Annotated[str, Path(description=_INSTANCE_ID_ARG)], body: LiveCommandBody,
+                            conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
+    """Send a command to an instance's running bot: halt (cancel its open orders and stop trading), close_position or submit_order. These place or cancel REAL orders on a live account.
 
-    Body: {type: "halt"|"close_position"|"submit_order", payload: {...}}
-    Payload shape depends on type — see the action docstring. The response
-    includes {command_id} which the client should poll at
-    /live-commands/{command_id} to see status and result.
+    Use only when the operator asked for it. A live, protected or unknown
+    target returns pending_approval until the operator approves on their
+    phone (follow it with get_approval). The bot must be running, except to
+    halt. Returns {command_id, status}; the bot picks the command up within
+    about a second, and the get_live_command operation (through
+    call_endpoint) reports its result.
+    \f
+    Any authenticated user can halt, close a position or submit a manual
+    order: the UI's typed-confirm modals are the safety gate there.
     """
     return _run(
         action_submit_live_command, conn, instance_id, body.type, body.payload or {},
@@ -4662,10 +4804,16 @@ class SwingDecisionBody(BaseModel):
 
 @app.get("/instances/{instance_id}/swing/signals", response_class=JSONResponse,
          operation_id="list_swing_signals", openapi_extra=mcp_policy("read", tool="list_swing_signals"))
-def api_swing_list_signals(instance_id: str, status: Optional[str] = None, limit: int = 100,
+def api_swing_list_signals(instance_id: str = Path(description="A swing-trader instance's id (list_instances)."),
+                           status: Optional[str] = Query(None, description="Only signals in this status, such as "
+                                                                           "pending; omit for all."),
+                           limit: int = Query(100, description="At most this many signals."),
                            conn=Depends(conn_dependency),
                            current_user: dict = Depends(get_current_user)):
-    """Return this instance's swing-trader signals, newest first, optionally filtered by status."""
+    """A swing-trader instance's signals (trade ideas with their score, size and status), newest first.
+
+    status pending lists the ones waiting for the operator's decision.
+    """
     return _run(action_swing_list_signals, conn, instance_id, status, limit)
 
 
@@ -5587,19 +5735,55 @@ def _fetch_direct_alpaca_positions(brokerage_id: str) -> tuple[float | None, lis
     return cash, normalize_alpaca_positions(positions.json())
 
 
+def _resolve_brokerage_ref(ref: str) -> tuple[str, "str | None", dict]:
+    """(brokerage_id, instance_id, brokerage row) for a brokerage UUID or an instance id.
+
+    The brokerage read routes take either, because an agent asked for the
+    positions of "f14-paper" (an instance id), got a 200 with no positions,
+    and told the operator the account was empty. A brokerage UUID resolves to
+    itself (instance_id None); an instance id to the brokerage it is linked
+    to. Anything else is a 404, never an empty account.
+    """
+    ref = str(ref or "").strip()
+    row = db_store.get("BrokerageAccounts", ref) if ref else None
+    if row:
+        return ref, None, row
+    inst = db_store.get("Instances", ref) if ref else None
+    if not inst:
+        raise HTTPException(status_code=404, detail=f"no brokerage or instance with id {ref!r}")
+    instance_id = str(inst.get("id") or ref)
+    bid = str(inst.get("brokerage_id") or "").strip()
+    row = db_store.get("BrokerageAccounts", bid) if bid else None
+    if not row:
+        raise HTTPException(status_code=404, detail=f"instance {instance_id!r} has no linked brokerage")
+    return bid, instance_id, row
+
+
 @app.get("/brokerages/{brokerage_id}/positions", response_class=JSONResponse,
          operation_id="get_positions", openapi_extra=mcp_policy("read", tool="get_positions"))
 def api_brokerage_positions(
-    brokerage_id: str,
+    brokerage_id: str = Path(description=_BROKERAGE_ID_ARG),
     conn=Depends(conn_dependency),
     current_user: dict = Depends(get_current_user),
 ):
-    """Current open positions (holdings) for a linked brokerage account.
+    """Open positions and uninvested cash of one brokerage account, largest market value first.
 
-    Resolved via the broker-direct live-state of an instance using this
-    brokerage (positions are the whole account, shared by all its instances),
-    sorted by market value. Empty when the brokerage has no instance/positions.
+    Pass the account's UUID or the id of an instance linked to it (such as
+    f14-paper); the answer names both (brokerage_id, instance_id). Holdings
+    belong to the whole account, shared by every instance on it. Each
+    position: symbol, qty, avgEntryPrice, lastPrice, marketValue,
+    unrealizedPnl, unrealizedPnlPct, dayPnl, dayPnlPct (dollars, and percent
+    for the Pct fields). An unknown id is a 404 and an unreadable account an
+    error, so an empty list is a truly empty account. For every account at
+    once use get_account_summary.
+    \f
+    Read from the broker-direct live state of an instance on the brokerage
+    (sorted by market value), falling back to Alpaca directly when none
+    reports holdings, so the dashboard stays an account view with no instance
+    running. With neither source answering it is an error, not an empty book:
+    a 502 when the Alpaca read fails, a 409 for another broker type.
     """
+    brokerage_id, instance_id, brokerage_row = _resolve_brokerage_ref(brokerage_id)
     ls = None
     try:
         res = action_instances(conn)
@@ -5653,15 +5837,29 @@ def api_brokerage_positions(
     # A brokerage account may be linked but have no running strategy instance.
     # Fall back to Alpaca directly so the dashboard remains an account view.
     if not positions:
-        try:
-            direct_cash, direct_positions = _fetch_direct_alpaca_positions(brokerage_id)
-            if direct_cash is not None:
-                cash = direct_cash
-            positions = direct_positions
-        except Exception:
-            pass
+        # A live state that read its broker cleanly is a real answer, holdings
+        # or none; one carrying broker_fetch_error is the bot's last report.
+        live_state_read = isinstance(ls, dict) and not ls.get("broker_fetch_error")
+        btype = str(brokerage_row.get("brokerage_type") or "").strip().lower()
+        if btype == "alpaca":
+            try:
+                direct_cash, direct_positions = _fetch_direct_alpaca_positions(brokerage_id)
+            except Exception as exc:
+                if not live_state_read:
+                    import logging
+                    logging.getLogger("uvicorn.error").warning(
+                        "positions: Alpaca read failed for %s: %s", brokerage_id, type(exc).__name__)
+                    raise HTTPException(status_code=502, detail="Couldn't load positions from Alpaca")
+            else:
+                if direct_cash is not None:
+                    cash = direct_cash
+                positions = direct_positions
+        elif not live_state_read:
+            raise HTTPException(status_code=409, detail=(
+                f"no running instance reports the positions of brokerage {brokerage_id!r}, and a "
+                f"{btype or 'non-Alpaca'} account is not read directly"))
     positions.sort(key=lambda x: x.get("marketValue") or 0.0, reverse=True)
-    return {"brokerage_id": brokerage_id, "cash": cash, "positions": positions}
+    return {"brokerage_id": brokerage_id, "instance_id": instance_id, "cash": cash, "positions": positions}
 
 
 # Acquisition-date cache: brokerage_id -> (expiry_epoch, {symbol: opened_at_iso}).
@@ -5832,22 +6030,34 @@ def api_brokerage_holding_opens(
 @app.get("/brokerages/{brokerage_id}/orders", response_class=JSONResponse,
          operation_id="get_orders", openapi_extra=mcp_policy("read", tool="get_orders"))
 def api_brokerage_orders(
-    brokerage_id: str,
-    symbol: str = "",
-    limit: int = 50,
+    brokerage_id: str = Path(description=_BROKERAGE_ID_ARG),
+    symbol: str = Query("", description="Only this ticker, such as TQQQ; omit for all."),
+    limit: int = Query(50, description="At most this many fills, newest first."),
     conn=Depends(conn_dependency),
     current_user: dict = Depends(get_current_user),
 ):
-    """Recent fills/orders for a linked brokerage, optionally filtered to one
-    symbol (newest first). Sourced from the broker-direct live-state
-    `recent_trades` of an instance using this brokerage — same resolution path
-    as the positions endpoint."""
+    """Recent fills on one brokerage account as its bot recorded them, newest first, optionally for one symbol.
+
+    Pass the account's UUID or the id of an instance linked to it (such as
+    f14-paper); the answer names both (brokerage_id, instance_id). Each order:
+    ts, symbol, side, qty, price, order_id. Only fills an instance on the
+    account reports are here; for the account's open orders and full order
+    history from the broker, use the brokerage_order_book operation through
+    call_endpoint. An unknown id is a 404, and an account no instance reports
+    on is an error, never an empty list.
+    \f
+    Sourced from the broker-direct live-state `recent_trades` of an instance
+    using this brokerage: the same resolution path as the positions route.
+    """
+    brokerage_id, instance_id, _row = _resolve_brokerage_ref(brokerage_id)
     trades = []
+    linked = 0  # instances on this brokerage
+    answered = False  # one of them gave a live state that can be trusted
     try:
         res = action_instances(conn)
         inst_list = res.get("instances", []) if isinstance(res, dict) else (res or [])
     except Exception:
-        inst_list = []
+        raise HTTPException(status_code=502, detail="Couldn't list the instances to read fills from")
     for inst in (inst_list or []):
         iid = str((inst or {}).get("id") or "")
         if not iid:
@@ -5859,13 +6069,23 @@ def api_brokerage_orders(
             pass
         if _widget_brokerage_id(full) != brokerage_id:
             continue
+        linked += 1
         try:
             ls = action_get_live_state(conn, iid)
         except Exception:
             ls = None
         if isinstance(ls, dict) and ls.get("recent_trades"):
             trades = ls.get("recent_trades") or []
+            answered = True
             break
+        if isinstance(ls, dict) and not ls.get("broker_fetch_error"):
+            answered = True  # read cleanly: no fills is a real answer
+    if not answered:
+        if linked:
+            raise HTTPException(status_code=502, detail="Couldn't read fills from any instance on this brokerage")
+        raise HTTPException(status_code=409, detail=(
+            f"no instance on brokerage {brokerage_id!r} reports fills; the brokerage_order_book operation reads "
+            f"the account's orders from the broker"))
 
     want = (symbol or "").strip().upper()
     out = []
@@ -5886,7 +6106,7 @@ def api_brokerage_orders(
         lim = max(1, int(limit))
     except Exception:
         lim = 50
-    return {"brokerage_id": brokerage_id, "symbol": want or None, "orders": out[:lim]}
+    return {"brokerage_id": brokerage_id, "instance_id": instance_id, "symbol": want or None, "orders": out[:lim]}
 
 
 def normalize_alpaca_orders(raw_orders) -> list[dict]:
@@ -5964,31 +6184,31 @@ def _fetch_alpaca_order_book(row: dict, recent_limit: int) -> tuple[list[dict], 
 @app.get("/brokerages/{brokerage_id}/order-book", response_class=JSONResponse,
          operation_id="brokerage_order_book", openapi_extra=mcp_policy("read"))
 def api_brokerage_order_book(
-    brokerage_id: str,
-    recent_limit: int = 25,
+    brokerage_id: str = Path(description=_BROKERAGE_ID_ARG),
+    recent_limit: int = Query(25, description="At most this many closed orders (1-100), newest first."),
     current_user: dict = Depends(get_current_user),
 ):
-    """Open orders and recent order history for a linked brokerage account.
+    """Open orders and recent order history of one brokerage account, read straight from the broker.
 
-    Read straight from the broker, so it covers every order on the account —
-    the bot's and manual ones — whether or not an instance is running. Only
-    Alpaca is supported; other brokerages answer `supported: false`.
+    Covers every order on the account, the bot's and manual ones, whether or
+    not an instance is running. Pass the account's UUID or the id of an
+    instance linked to it. Only Alpaca is supported; other brokerages answer
+    `supported: false`.
     """
     try:
         lim = max(1, min(100, int(recent_limit)))
     except (TypeError, ValueError):
         lim = 25
-    row = db_store.get("BrokerageAccounts", str(brokerage_id))
-    if not row:
-        raise HTTPException(status_code=404, detail="Brokerage not found")
+    brokerage_id, instance_id, row = _resolve_brokerage_ref(brokerage_id)
     if str(row.get("brokerage_type") or "").strip().lower() != "alpaca":
-        return {"brokerage_id": brokerage_id, "supported": False, "open": [], "recent": []}
+        return {"brokerage_id": brokerage_id, "instance_id": instance_id, "supported": False, "open": [],
+                "recent": []}
 
     key = (str(brokerage_id), lim)
     now = time.time()
     hit = _ORDER_BOOK_CACHE.get(key)
     if hit and hit[0] > now:
-        return hit[1]
+        return {**hit[1], "instance_id": instance_id}
     try:
         open_orders, recent = _fetch_alpaca_order_book(row, lim)
     except Exception as e:
@@ -5998,7 +6218,7 @@ def api_brokerage_order_book(
         raise HTTPException(status_code=502, detail="Couldn't load orders from Alpaca")
     body = {"brokerage_id": brokerage_id, "supported": True, "open": open_orders, "recent": recent}
     _ORDER_BOOK_CACHE[key] = (now + _ORDER_BOOK_TTL, body)
-    return body
+    return {**body, "instance_id": instance_id}
 
 
 # ── Manual orders (web and iOS position controls) ─────────────────────────────
@@ -7366,9 +7586,13 @@ def api_test_kalshi_brokerage(body: TestKalshiBody, conn=Depends(conn_dependency
 
 @app.get("/market/news", response_class=JSONResponse,
          operation_id="get_market_news", openapi_extra=mcp_policy("read", tool="get_market_news"))
-def api_market_news(limit: int = 20, current_user: dict = Depends(get_current_user)):
-    """Recent market/business headlines from Google News (no external key).
-    Best-effort — returns an empty list on any failure."""
+def api_market_news(limit: int = Query(20, description="At most this many headlines (1-40)."),
+                    current_user: dict = Depends(get_current_user)):
+    """Recent general market and business headlines from Google News: title, source, url and published_at (ISO 8601).
+
+    Best effort: an empty list can mean the feed failed, not that there is no
+    news. Not about any one holding.
+    """
     n = max(1, min(int(limit or 20), 40))
     arts = []
     try:
@@ -7539,12 +7763,16 @@ def api_brokerage_nexus_outcomes(brokerage_id: str, conn=Depends(conn_dependency
          operation_id="get_instance_portfolio_history",
          openapi_extra=mcp_policy("read", tool="get_instance_portfolio_history"))
 def api_instance_portfolio_history(
-    instance_id: str,
-    range: Optional[str] = "1D",
+    instance_id: str = Path(description=_INSTANCE_ID_ARG),
+    range: Optional[str] = Query("1D", description=_HISTORY_RANGE_ARG),
     conn=Depends(conn_dependency),
     current_user: dict = Depends(get_current_user),
 ):
-    """Look up the linked brokerage, then fetch its portfolio history."""
+    """The value history of the brokerage account an instance trades: timestamps (ms since epoch), values (dollars), current_value, change_abs and change_pct over the range.
+
+    The curve is the whole account, shared by every instance on it. Alpaca
+    accounts only; 400 when the instance has no linked brokerage.
+    """
     try:
         inst = action_get_instance(conn, instance_id)
     except Exception as e:
@@ -7785,10 +8013,13 @@ def api_symbol_search(q: str, current_user: dict = Depends(get_current_user)):
 
 @app.get("/symbols/{symbol}/info", response_class=JSONResponse,
          operation_id="get_symbol_info", openapi_extra=mcp_policy("read", tool="get_symbol_info"))
-def api_symbol_info(symbol: str, current_user: dict = Depends(get_current_user)):
-    """Display info/stats for a stock (via yfinance): name, sector, market cap,
-    P/E, dividend yield, 52-week range, day stats, analyst recommendation +
-    business summary. Fields are best-effort (None when unavailable)."""
+def api_symbol_info(symbol: str = Path(description="Ticker, such as AAPL or TQQQ."),
+                    current_user: dict = Depends(get_current_user)):
+    """Facts about one stock or ETF from Yahoo Finance: name, sector, market cap, P/E, dividend yield, 52-week range, day stats, analyst view and business summary.
+
+    Fields are best effort (null when unavailable); an answer holding only
+    the symbol means the lookup failed.
+    """
     try:
         from fundamentals_util import get_stock_info
         return get_stock_info(symbol)
@@ -7799,20 +8030,17 @@ def api_symbol_info(symbol: str, current_user: dict = Depends(get_current_user))
 @app.get("/symbol-historicals", response_class=JSONResponse,
          operation_id="get_symbol_historicals", openapi_extra=mcp_policy("read", tool="get_symbol_historicals"))
 def api_symbol_historicals(
-    symbols: str,
-    range: str = "1D",
+    symbols: str = Query(description="Comma-separated tickers, such as AAPL,MSFT,GOOG (at most 75)."),
+    range: str = Query("1D", description=_HISTORY_RANGE_ARG),
     current_user: dict = Depends(get_current_user),
 ):
-    """
-    Fetch close-price history for one or more symbols from the configured
-    market-data provider. Returns points keyed by symbol.
+    """Close-price history for one or more symbols: {range, results: {SYMBOL: [{ts, value}]}}.
 
-    Query params:
-      symbols: CSV of tickers (max 75 per RH batch limit), e.g. "AAPL,MSFT,GOOG"
-      range:   1D | 1W | 1M | 3M | YTD | 1Y | ALL
-
-    Response: { range, results: { SYMBOL: [{ts, value}, ...], ... } }
-    1D adds previous_close: { SYMBOL: price } — the baseline for a day's change.
+    Range 1D also returns previous_close per symbol, the base of the day's
+    change. For a holding's value use get_positions instead.
+    \f
+    From the configured market-data provider; at most 75 symbols, the RH
+    batch limit.
     """
     try:
         return fetch_symbol_historicals(symbols, range)
