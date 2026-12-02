@@ -83,11 +83,16 @@ def _result_body(raw: bytes) -> object:
     text = raw.decode("utf-8", errors="replace").replace("\x00", "\ufffd")
     try:
         body = replace_nul(json.loads(text, parse_constant=_reject_constant))
+        if body is not None and not isinstance(body, dict):
+            body = {"value": body}
+        # A "\\ud800" escape parses to a lone surrogate, which neither UTF-8 nor
+        # jsonb can hold (UnicodeEncodeError is a ValueError): such a result is
+        # kept as its text, like any other the store could not hold.
+        size = _stored_size(body)
     except (ValueError, RecursionError):
         body = {"text": text}
-    if body is not None and not isinstance(body, dict):
-        body = {"value": body}
-    if _stored_size(body) > RESULT_CAP_BYTES:
+        size = _stored_size(body)
+    if size > RESULT_CAP_BYTES:
         return _truncated(text)
     return body
 

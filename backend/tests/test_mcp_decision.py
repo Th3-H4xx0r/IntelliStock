@@ -654,6 +654,17 @@ def test_replay_result_with_a_nul_can_be_stored():
     dbjson.dumps(result.body)                                   # what the Postgres store does
 
 
+@pytest.mark.parametrize("raw", [b'{"detail": "bad \\ud800 symbol"}', b'"\\udfff"', b'{"k\\ud800": 1}'])
+def test_replay_result_with_a_lone_surrogate_can_be_stored(raw):
+    # A \ud800 escape parses to a lone surrogate, which neither UTF-8 nor jsonb can
+    # hold: the result raised, the decision route answered 500, and the approval of
+    # a call that had run read "failed: outcome unknown" once stale.
+    app, _ = _bare(status=400, body=raw)
+    result = anyio.run(replay_approved_request, app, APPROVAL, dict(PRINCIPAL))
+    assert result == ReplayResult(status=400, body={"text": raw.decode("ascii")})
+    json.dumps(result.body, ensure_ascii=False).encode("utf-8")
+
+
 @pytest.mark.parametrize("raw,stored", [(b"[1, 2]", {"value": [1, 2]}), (b'"ok"', {"value": "ok"}),
                                         (b"null", None), (b"7", {"value": 7})])
 def test_replay_result_is_always_an_object(raw, stored):         # contract §5: result is object|null
