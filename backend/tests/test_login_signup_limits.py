@@ -387,3 +387,25 @@ def test_a_huge_username_or_host_is_not_stored_whole():
         auth_utils.record_failed_login("a" * 1_000_000, "h" * 1_000_000, now=T0 + 1 + i)
     assert auth_utils.login_is_rate_limited("a" * 1_000_000, "h" * 1_000_000, now=T0 + 11, per_ip=False)
 
+
+# --- an unknown username costs the same password check as a known one --------
+
+
+def test_an_unknown_username_still_pays_for_a_password_check(root_login, monkeypatch):
+    burned: list = []
+    monkeypatch.setattr(main, "burn_password_check", burned.append)
+    with pytest.raises(HTTPException) as e:
+        root_login("nobody", "guess", "203.0.113.5")
+    assert e.value.status_code == 401 and burned == ["guess"]
+    with pytest.raises(HTTPException):
+        root_login("root", "wrong", "203.0.113.5")          # a known user is checked once, for real
+    assert burned == ["guess"]
+
+
+def test_burn_password_check_runs_one_real_bcrypt_comparison(monkeypatch):
+    import bcrypt
+    calls: list = []
+    real = bcrypt.checkpw
+    monkeypatch.setattr(bcrypt, "checkpw", lambda pw, hashed: calls.append(pw) or real(pw, hashed))
+    assert auth_utils.burn_password_check("guess") is None
+    assert calls == [b"guess"]

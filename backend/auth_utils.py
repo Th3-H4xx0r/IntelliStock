@@ -109,6 +109,24 @@ def verify_password(plain: str, hashed: str) -> bool:
         return False
 
 
+_DUMMY_PASSWORD_HASH: Optional[str] = None
+
+
+def burn_password_check(plain: str) -> None:
+    """Spend one bcrypt comparison on a password that cannot match.
+
+    Login calls this for a username that does not exist, so that answer takes
+    as long as a wrong password for one that does, and response time does not
+    say which usernames are real.
+    """
+    global _DUMMY_PASSWORD_HASH
+    if not _check_bcrypt():
+        return
+    if _DUMMY_PASSWORD_HASH is None:
+        _DUMMY_PASSWORD_HASH = hash_password(uuid.uuid4().hex)
+    verify_password(plain, _DUMMY_PASSWORD_HASH)
+
+
 def user_doc_to_public(doc: Optional[Dict]) -> Optional[Dict]:
     """Return user without password_hash for API responses."""
     if doc is None:
@@ -272,9 +290,14 @@ SIGNUP_RATE_LIMIT_MAX_ATTEMPTS_DEFAULT = 5
 SIGNUP_RATE_LIMIT_WINDOW_SECONDS_DEFAULT = 3600  # 1 hour
 
 # Once a bucket holds this many keys, recording a new key first sweeps out
-# every key that has aged out of the window, so a spray across usernames or
-# spoofed hosts does not keep growing the dict after its attempts expire.
+# every key that has aged out of the window, then evicts the longest-held
+# keys, so a spray across usernames or spoofed hosts cannot grow the dict
+# past this many keys.
 _ATTEMPT_BUCKETS_MAX_KEYS = 10_000
+
+# A username or host longer than this is cut before it becomes part of a
+# bucket key: neither field has a length limit on the way in.
+_BUCKET_KEY_PART_MAX_CHARS = 256
 
 
 class _AttemptBuckets:
@@ -303,6 +326,12 @@ class _AttemptBuckets:
                 for k in [k for k, v in self._attempts.items()
                           if not any(t > ts - window for t in v)]:
                     self._attempts.pop(k, None)
+                # Still full: every key is inside the window. Evict the
+                # longest-held keys so the dict stays at max_keys. A caller
+                # can push its own key out this way, at the price of
+                # max_keys requests per reset.
+                while len(self._attempts) >= self._max_keys:
+                    self._attempts.pop(next(iter(self._attempts)), None)
             recent = [t for t in self._attempts.get(key, ()) if t > ts - window]
             recent.append(ts)
             self._attempts[key] = recent
@@ -361,11 +390,12 @@ def _now(now: Optional[float]) -> float:
 
 
 def _host_key(client_host: str) -> str:
-    return str(client_host or "unknown").strip()
+    return str(client_host or "unknown").strip()[:_BUCKET_KEY_PART_MAX_CHARS]
 
 
 def _login_bucket_key(username: str, client_host: str) -> tuple:
-    return (str(username or "").strip().lower(), _host_key(client_host))
+    return (str(username or "").strip().lower()[:_BUCKET_KEY_PART_MAX_CHARS],
+            _host_key(client_host))
 
 
 def login_is_rate_limited(username: str, client_host: str, now: Optional[float] = None,

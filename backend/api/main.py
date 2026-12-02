@@ -61,6 +61,7 @@ from auth_utils import (
     verify_password,
     verify_secret_auth_key,
     clear_login_attempts,
+    burn_password_check,
     create_access_token,
     login_is_rate_limited,
     record_failed_login,
@@ -1535,6 +1536,9 @@ def api_login(body: LoginBody, request: Request = None, conn=Depends(conn_depend
             detail="Too many login attempts. Try again in a few minutes.",
         )
     user = get_user_by_username(conn, username)
+    if not user:
+        # Same bcrypt cost as a wrong password, so timing names no usernames.
+        burn_password_check(body.password)
     if not user or not verify_password(body.password, user.get("password_hash", "")):
         if _no_users_exist(conn):
             # A deployment with no accounts has no password to guess, so this
