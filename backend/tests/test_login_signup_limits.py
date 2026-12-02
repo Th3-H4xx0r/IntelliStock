@@ -354,3 +354,36 @@ def test_signup_route_limits_attempts_per_ip(monkeypatch):
         main.api_signup(body=body("right-key"), request=_FakeRequest("1.2.3.4"), conn=None)
     assert e.value.status_code == 429 and e.value.detail == "Too many signup attempts. Try again later."
     assert main.api_signup(body=body("right-key"), request=_FakeRequest("9.9.9.9"), conn=None)["access_token"]
+
+
+# --- the buckets stay bounded while attempts are still inside the window ------
+
+
+def test_a_spray_of_fresh_keys_cannot_grow_a_bucket_past_its_cap():
+    buckets = auth_utils._AttemptBuckets(max_keys=100)
+    for i in range(1000):                                  # all inside one window: nothing ages out
+        buckets.record(("user%d" % i, "1.2.3.4"), T0 + i * 0.001, 900)
+    assert len(buckets._attempts) <= 100
+    # The newest keys are the ones kept.
+    assert buckets.count(("user999", "1.2.3.4"), T0 + 1, 900) == 1
+
+
+def test_a_full_bucket_still_counts_the_key_being_guessed():
+    buckets = auth_utils._AttemptBuckets(max_keys=100)
+    for i in range(100):
+        buckets.record(("filler%d" % i, "9.9.9.9"), T0, 900)
+    for i in range(10):
+        buckets.record(("root", "1.2.3.4"), T0 + 1 + i, 900)
+    assert buckets.count(("root", "1.2.3.4"), T0 + 20, 900) == 10
+
+
+def test_a_huge_username_or_host_is_not_stored_whole():
+    auth_utils.record_failed_login("a" * 1_000_000, "h" * 1_000_000, now=T0)
+    stored = sum(len(part) for key in auth_utils._LOGIN_ATTEMPTS._attempts for part in key)
+    stored += sum(len(key) for key in auth_utils._LOGIN_IP_ATTEMPTS._attempts)
+    assert stored < 2048
+    assert auth_utils.login_is_rate_limited("a" * 1_000_000, "h" * 1_000_000, now=T0 + 1) is False
+    for i in range(9):
+        auth_utils.record_failed_login("a" * 1_000_000, "h" * 1_000_000, now=T0 + 1 + i)
+    assert auth_utils.login_is_rate_limited("a" * 1_000_000, "h" * 1_000_000, now=T0 + 11, per_ip=False)
+
