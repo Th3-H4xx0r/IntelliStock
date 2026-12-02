@@ -6575,7 +6575,7 @@ def api_kalshi_list_instances(brokerage_id: str, conn=Depends(conn_dependency), 
             "name": r0.get("name"),
             "running": bool(r0.get("runCommand", False)),
             "live_enabled": bool((r0.get("kalshi_config") or {}).get("live_enabled", False)),
-            "config": r0.get("kalshi_config") or {},
+            "config": _kalshi_config_for(current_user, r0.get("kalshi_config") or {}),
         }
         for r0 in rows
     ]
@@ -6634,6 +6634,12 @@ def api_kalshi_update_instance(instance_id: str, body: UpdateKalshiInstanceBody,
     paper = bool(raw.get("paper_mode")) if raw.get("paper_mode") is not None else bool(prev.get("paper_mode", live))
     live_enabled = live and not paper
     config = normalize_config({**raw, "paper_mode": paper}, live_enabled=live_enabled)
+    # The MCP principal is shown these keys as "[redacted]" (_kalshi_config_for):
+    # neither that text nor a field it left out replaces the stored key.
+    if current_user.get("via") == "mcp":
+        for _key in ("odds_api_key", "oddspapi_api_key"):
+            if config.get(_key) in ("", "[redacted]"):
+                config[_key] = str(prev.get(_key) or "")
     # SAFETY: turning real money OFF (live→paper) must not leave resting REAL orders that
     # could still fill after the switch. Cancel them (best-effort) before persisting the
     # flip; the engine restart (server.py, triggered by this config write) then re-boots
@@ -6649,8 +6655,8 @@ def api_kalshi_update_instance(instance_id: str, body: UpdateKalshiInstanceBody,
             canceled_orders = 0
     db_store.update("Instances", str(instance_id),
                     {"name": body.name.strip(), "kalshi_config": config})
-    return {"ok": True, "id": instance_id, "name": body.name.strip(), "config": config,
-            "canceled_orders": canceled_orders}
+    return {"ok": True, "id": instance_id, "name": body.name.strip(),
+            "config": _kalshi_config_for(current_user, config), "canceled_orders": canceled_orders}
 
 
 # --- Kalshi backtests -----------------------------------------------------
@@ -6781,6 +6787,15 @@ def _startup_kalshi_backtest_worker():
         _wlog.exception("kalshi backtest worker failed to start")
 
 
+def _kalshi_config_for(current_user: dict, cfg: dict) -> dict:
+    """An instance's kalshi_config as this caller may see it. The operator's
+    own session gets it whole (the edit form prefills from it); the MCP
+    principal gets the odds-provider keys withheld."""
+    if not isinstance(current_user, dict) or current_user.get("via") != "mcp":
+        return cfg
+    return {k: ("[redacted]" if v and str(k).lower().endswith("api_key") else v) for k, v in cfg.items()}
+
+
 def _kalshi_instance_row(conn, instance_id: str) -> dict:
     row = db_store.get("Instances", str(instance_id))
     if not row or row.get("kind") != "kalshi":
@@ -6847,7 +6862,7 @@ def api_kalshi_instance_detail(instance_id: str, conn=Depends(conn_dependency), 
         "running": bool(row.get("runCommand", False)),
         "brokerage_id": bid,
         "environment": env,
-        "config": cfg,
+        "config": _kalshi_config_for(current_user, cfg),
         # Authoritative paper-vs-real discriminator (mirrors the engine's dry state and
         # the API's data scoping) so web/mobile gate paper UI on the SAME signal the
         # API filters data by — no client-side re-derivation to drift out of sync.

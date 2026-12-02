@@ -319,3 +319,55 @@ def test_public_listener_writes_no_audit(store, monkeypatch):
     public_client(app).get("/whoami", headers={"Authorization": f"Bearer {human_token(monkeypatch)}"})
     public_client(app).get("/whoami", headers={"Authorization": f"Bearer {MCP_TOKEN}"})
     assert store.run("McpAudit") == []
+
+
+# -- secrets a read route would hand the MCP principal --------------------------------
+
+def test_kalshi_config_reads_withhold_the_odds_keys_from_the_mcp_principal(store, monkeypatch):
+    """Both reads return kalshi_config whole, and it holds the instance's
+    The-Odds-API and OddsPapi keys in plaintext. The operator's own session
+    keeps them (the edit form prefills from this); the MCP principal does not."""
+    from api import main
+
+    monkeypatch.setattr(main, "db_store", store)
+    monkeypatch.setattr(main, "conn_dependency", lambda: None)
+    store.insert("BrokerageAccounts", {"id": "b-k", "brokerage_type": "kalshi", "kalshi_environment": "demo"})
+    store.insert("Instances", {"id": "k-1", "kind": "kalshi", "brokerage_id": "b-k", "name": "bot",
+                               "kalshi_config": {"odds_api_key": "ODDS-SECRET", "oddspapi_api_key": "PAPI-SECRET",
+                                                 "edge_threshold": 0.05, "paper_mode": True}})
+    c = mcp_client(main.app)
+    detail = c.get("/instances/k-1/kalshi/detail")
+    listing = c.get("/brokerages/b-k/kalshi/instances")
+    assert detail.status_code == listing.status_code == 200, (detail.text, listing.text)
+    assert "SECRET" not in detail.text and "SECRET" not in listing.text
+    cfg = detail.json()["config"]
+    assert cfg["odds_api_key"] == cfg["oddspapi_api_key"] == "[redacted]" and cfg["edge_threshold"] == 0.05
+    assert listing.json()["instances"][0]["config"]["odds_api_key"] == "[redacted]"
+    human = {"Authorization": f"Bearer {human_token(monkeypatch)}"}
+    assert public_client(main.app).get("/instances/k-1/kalshi/detail", headers=human).json()["config"][
+        "odds_api_key"] == "ODDS-SECRET"
+
+
+def test_an_mcp_kalshi_config_edit_keeps_and_withholds_the_odds_keys(store, monkeypatch):
+    """The MCP principal reads the keys as "[redacted]" (or not at all), so its
+    PATCH cannot be allowed to store that text, or blank, over the real keys;
+    and the PATCH's own answer must not hand them back."""
+    from api import main
+
+    monkeypatch.setattr(main, "db_store", store)
+    store.insert("BrokerageAccounts", {"id": "b-kalshi-demo", "brokerage_type": "kalshi", "kalshi_environment": "demo"})
+    store.insert("Instances", {"id": "k-1", "kind": "kalshi", "brokerage_id": "b-kalshi-demo", "name": "bot",
+                               "kalshi_config": {"odds_api_key": "ODDS-SECRET", "oddspapi_api_key": "PAPI-SECRET",
+                                                 "paper_mode": True}})
+    c = mcp_client(main.app)
+    for i, body in enumerate(({"name": "bot2", "odds_api_key": "[redacted]", "oddspapi_api_key": "[redacted]"},
+                              {"name": "bot3"})):
+        res = c.patch("/instances/k-1/kalshi/config", json=body, headers={"Idempotency-Key": f"k-cfg-{i}"})
+        assert res.status_code == 200, res.text
+        assert "SECRET" not in res.text
+        saved = store.get("Instances", "k-1")["kalshi_config"]
+        assert (saved["odds_api_key"], saved["oddspapi_api_key"]) == ("ODDS-SECRET", "PAPI-SECRET")
+    res = c.patch("/instances/k-1/kalshi/config", json={"name": "bot4", "odds_api_key": "NEW-KEY"},
+                  headers={"Idempotency-Key": "k-cfg-new"})
+    assert res.status_code == 200 and store.get("Instances", "k-1")["kalshi_config"]["odds_api_key"] == "NEW-KEY"
+    assert "SECRET" not in str(store.run("McpIdempotency"))
