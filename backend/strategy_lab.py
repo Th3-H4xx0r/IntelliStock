@@ -180,6 +180,42 @@ DEFAULTS = {
     # raw cash. The wrapper sizes the buy off 0.95 x the sell's proceeds.
     "backtest_credit_pending_sell_proceeds": True,
     "backtest_credit_sell_proceeds_enabled": True,
+    # ── live, on an Alpaca PAPER account only (strategy_lab_live.py) ──
+    # Off by default: every live tick is refused, as before. On, a live tick
+    # trades only when the instance's brokerage is verified as Alpaca paper.
+    # A backtest reads none of these keys.
+    "strategy_lab_paper_live_enabled": False,
+    # The live tick grid the broker runs for this lane: every live_tick_minutes
+    # (1, 3 or 5), live_tick_offset_minutes after each 15-minute bar close, so
+    # a 15:45 decision is sent at 15:46 and a held buy is retried at 15:51.
+    "live_tick_minutes": 5,
+    "live_tick_offset_minutes": 1,
+    # Calendar days of 15-minute bars fetched on each live tick (the noise band
+    # needs 16 sessions; 45 days is about 30).
+    "live_bar_lookback_days": 45,
+    # No decisions below this equity. FINRA retired the pattern-day-trader rule
+    # (the $25k minimum and the 3-day-trades-in-5 limit) on 2026-06-04 and
+    # Alpaca moved to intraday margin that day; what is left is the Reg T
+    # $2,000 minimum for a margin account. Raise it to stop a shrinking account.
+    "live_min_equity_usd": 2000.0,
+    # Orders Alpaca accepted per intraday leg (TQQQ, SQQQ) per NY day, both
+    # sides. The broker sends one order per side per symbol per day for every
+    # other lane; this lane's legs may buy while the buy and its exit still
+    # fit under this many. Sells are never capped. The noise grid makes at
+    # most 13 decisions a session (10:00-15:30 every 30 minutes, then 15:45),
+    # so 16 leaves room for held-buy retries and stops a runaway buy loop.
+    "live_max_orders_per_symbol_day": 16,
+    # A buy whose funding sell is in the same tick is sent only if the cash on
+    # hand covers this share of it; otherwise it is held and retried.
+    "live_min_buy_fill_fraction": 0.9,
+    # The broker's live risk envelope for this document (live_risk_state):
+    # every rung stops new buys, kill also cancels open buys; sells still go.
+    "live_max_order_fraction": 1.0,
+    "live_max_symbol_fraction": 1.0,
+    "live_max_leveraged_fraction": 1.0,
+    "live_soft_drawdown": 0.25,
+    "live_hard_drawdown": 0.35,
+    "live_kill_drawdown": 0.45,
 }
 
 

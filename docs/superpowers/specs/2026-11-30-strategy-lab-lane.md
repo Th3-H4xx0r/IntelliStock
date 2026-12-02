@@ -1,27 +1,36 @@
-# Strategy Lab lane (backtest only)
+# Strategy Lab lane (backtests; live on an Alpaca paper account only)
 
 Date: 2026-11-30. Branch: feat/strategy-lab-lane. Status: built and unit-tested;
 never run on the engine. 2026-12-01: mode blend added on feat/strategy-lab-blend
-(section "blend" below), also never run on the engine.
+(section "blend" below), also never run on the engine. 2026-12-02: live trading
+on an Alpaca PAPER account, behind strategy_lab_paper_live_enabled, added on
+feat/strategy-lab-paper (section "Live on an Alpaca paper account"); never run
+live yet.
 
 One run-once lane, strategy_lab (class StrategyLab), expresses by document
 config the rule-based strategies hunt 3 wants the engine to judge. It is inert
 unless strategy_lab_enabled is true, and it refuses any tick that is not a
-backtest.
+backtest, unless strategy_lab_paper_live_enabled is true and the instance's
+brokerage is verified as an Alpaca paper account. Real money is always refused.
 
 | File | Role |
 |---|---|
 | backend/strategy_lab.py | Pure rules: session clock, NYSE rules, the four modes, the blend, the point-in-time boundary |
-| backend/strategies/strategy_lab.py | Wrapper: live refusal, slot dedupe, order emission (copied from strategy_ht) |
+| backend/strategies/strategy_lab.py | Wrapper: live gate, slot dedupe, order emission (copied from strategy_ht), the live tick (_run_live) |
+| backend/strategy_lab_live.py | Live only: paper verification, the live tick grid, live 15-minute bars, flat-by-close and restart safety, held buys |
 | scripts/strategy_lab_setup.py | Creates doc "Strategy Lab" and instance strategy-lab (granularity 900, stopped) |
-| backend/tests/test_strategy_lab*.py | Pure, blend, wrapper and setup tests |
+| backend/tests/test_strategy_lab*.py | Pure, blend, wrapper, setup, live and broker-wiring tests |
 
 The lane itself edited no existing file. The "etf-measured" cost preset (fact
 e) was added afterwards to simulated_execution.py and
 backtest_evidence_options.py; broker.py is unchanged. broker.py needs no
 registration for a backtest-only lane: the backtest engine reads the lane's
 single-position cap and pending-sell credit from the document config, and the
-instance's stocks supply the bars.
+instance's stocks supply the bars. The paper-live work (2026-12-02) added two
+things to broker.py, both inert unless a document sets
+strategy_lab_paper_live_enabled: the lane's registration for the live envelope
+and live single-position cap, and the live tick grid hook (see "Live on an
+Alpaca paper account").
 
 ## Engine facts (read from the code on main 747ecd3a)
 
@@ -128,19 +137,24 @@ Other things that can still bite:
   broker_max_single_position_pct 1.0 plus honour_single_position_cap, which
   must be in the DOCUMENT config. The setup script writes the full defaults.
 
-## Backtest-only guard
+## Live guard
 
-The wrapper refuses a tick when any of these hold: a scheduler mode is passed,
-the broker's _nexus_is_live_mode marker is set, or sys.modules["broker"].mode
-is not "backtest".
+A tick is live when any of these hold: a scheduler mode is passed, the
+broker's _nexus_is_live_mode marker is set, or sys.modules["broker"].mode is
+not "backtest" (live_refusal). Correction (2026-12-02): the live loop DOES pass
+the scheduler mode (FULL, MONITOR or IDLE; broker.py:17861 `mode=_tick_mode`);
+the marker is computed from that parameter, so it is always False.
 
-In today's broker only the last check can fire. No caller passes a scheduler
-mode to run_run_once_strategies, and the marker is computed from that same
-parameter (broker.py:7695), so it is always False. The other two checks stay
-as cheap redundancy.
-
-A live tick would also get data=None (broker.py:17927), so the lane would
-have no bars to trade on.
+A live tick is refused (logged REFUSING, nothing cached, {} returned) unless
+strategy_lab_paper_live_enabled is true AND every paper check passes
+(strategy_lab_live.paper_account_refusal, on fresh reads each tick): the
+Instances row of the broker process's own instance_id (never one a document
+stores in its config; the live adapter must agree) links a brokerage; that
+BrokerageAccounts row is brokerage_type "alpaca", alpaca_paper is exactly true,
+alpaca_base_url is https://paper-api.alpaca.markets, and the account number,
+when stored, starts with PA; the live adapter's own `_paper` is true; the
+broker process's live_broker_paper is true. A failed read refuses. Backtest
+ticks never reach this code.
 
 ## Decision clock
 
@@ -159,6 +173,179 @@ cover that: holidays plus the 13:00 early closes. They match nyse.com's
 published 2024-2028 dates. Unscheduled closures such as 2025-01-09 cannot be
 projected. On an early-close day every slot is clamped to 12:45, so it fills
 at 13:00.
+
+## Live on an Alpaca paper account (2026-12-02)
+
+Read from the code on main c6df8df2 (line numbers are this branch's).
+
+### What the live engine gives a run-once lane
+
+- **Cadence.** Live ticks come from backend/scheduler.py, not from
+  granularity_time_increment: every 20 minutes from 05:00 to 17:00 PT
+  (scheduler.py:55), plus the 06:30 PT anchor, weekdays, no holiday calendar.
+  That is :00/:20/:40 ET. The lane's :30 slots would act 10 minutes late on
+  the bar ending :30, the :00 slots at :00:00 (before Alpaca has published the
+  bar ending then), and the 15:45 slots never: 15:40 is before them and 16:00 is
+  after the close. On that grid the IBS signal never fires and TQQQ/SQQQ is
+  held overnight.
+- **Bars.** None. The live equity path passes data=None (broker.py:17647); only
+  EB and HT get bars, and those are DAILY (broker.py:17798). The lane fetches
+  its own.
+- **Orders.** Market orders, fractional, regular hours. Sells are sent first,
+  then buys (broker.py:18901), with no wait for fills. The broker lifts a buy's
+  sizing ceiling by 95% of the tick's submitted sells (broker.py:19420), but the
+  adapter's pre-submit check refuses a buy above the account's cash
+  (broker_adapters/_preflight.py:64): a same-tick swap's buy is refused until
+  the sell has filled.
+- **One order per side per symbol per NY day**, in two layers. The restart
+  guard skips a buy (or sell) of a symbol that already has a non-rejected buy
+  (or sell) today (broker.py, `portfolio_emulator.ordered_today`); filled
+  orders count. And a BUY's order identity is keyed on the session date
+  (live_orders/types.py, the "KNOWN LIMITATION"), so a same-day re-entry
+  collides with the morning's filled buy and the order service denies it.
+- **PDT (stale).** The adapter still blocks every buy when equity is under $25k
+  and daytrade_count is 3 or more (broker_adapters/_preflight.py:68). FINRA
+  retired the pattern-day-trader rule on 2026-06-04 and Alpaca implemented
+  its intraday-margin framework that day: no $25k minimum, no day-trade
+  counting, 4x intraday buying power from $2,000 of equity, and pre-trade
+  checks that reject orders creating a margin deficit (alpaca.markets blog
+  "FINRA Retires the PDT Rule: Introducing Alpaca's New Intraday Margin
+  Framework"). Alpaca removed daytrade_count and daytrading_buying_power from
+  GET /v2/account on 2026-07-06 (docs.alpaca.markets changelog 2026-06-03),
+  so the adapter reads 0 and the block is in practice inert for every lane;
+  it is left unchanged outside this lane. The paper account itself
+  (PA3IBY5S84PG, read 2026-12-02 through GET /instances/strategy-ht-paper/
+  live-state) shows equity $9,576 and buying_power $26,882, which is 4x
+  (equity minus maintenance margin on its BIL): the new intraday framework,
+  not the old 2x for a sub-$25k account. The app exposes no PDT field.
+- **Envelope and cap.** An unregistered lane gets the module risk defaults
+  (live_risk_state.py:26: 10% per order, 10% leveraged, rungs 5/9/12% that stop
+  new buys) and the 15% single-position failsafe (broker.py:20765).
+- **State.** The lane's cache is restored from Postgres on the first live tick
+  (broker.py:17346) and saved after every run_once (broker.py:18095).
+- **Launch.** A paper brokerage needs no readiness report or waiver
+  (live_readiness.py:290) and no watchdog preflight (instance.py:673). Clean-room
+  mode needs initial_value (instance.py:232).
+
+### What the lane does live
+
+- **Tick grid.** With the flag on, on an Alpaca paper account, the broker asks
+  strategy_lab_live.scheduler_config for its grid (broker.py:16406,
+  `_strategy_lab_live_schedule`): every live_tick_minutes (5) minutes,
+  live_tick_offset_minutes (1) after each 15-minute bar close, from 09:26 ET
+  (05:00 PT open moved to 06:26 PT; close and anchor unchanged). Ticks land at
+  :01, :06, :11 ... 15:46, 15:51, 15:56. Every other instance keeps the default
+  grid. The lane refuses new decisions on any tick off its grid, so a broker
+  without the hook cannot run it on the 20-minute grid.
+- **Bars.** Each regular-session tick fetches 15-minute bars for the universe
+  over live_bar_lookback_days (45 calendar days, about 30 sessions; the noise
+  band needs 16) through the broker's fetch_alpaca_historical_bars with the
+  tick's data credentials and feed, db_conn=None (the bar cache would freeze
+  today's chunk). The rules read only closed bars (rth_sessions), so the
+  forming bar is harmless. If the bar a due slot decides on (the one ending at
+  the slot minute) is not published yet, the slot waits for the next tick, up
+  to the last tick inside the slot.
+- **Decisions.** The same code as a backtest (_decide: blend_step or the single
+  mode) on a cash-only view of the adapter (no margin buying power). Only on a
+  tick that is on the grid, not IDLE (the broker skipped its account refresh),
+  with bars, and with equity at or above live_min_equity_usd ($2,000).
+- **Funding.** A buy whose funding sell is in the same tick, and that the cash
+  on hand covers by less than live_min_buy_fill_fraction (0.9), is held in the
+  live state and re-sent on later ticks once the sell has settled, until the
+  account holds it, the broker shows a buy for it today, or its deadline
+  (2 minutes before the close; the flatten time for TQQQ/SQQQ). The 15:45 IBS
+  swap therefore sells SPY at 15:46 and buys UPRO at 15:51 when the cash on
+  hand does not cover it.
+- **Same-day re-entries (TQQQ/SQQQ only, this lane on paper only).** For
+  these two symbols the restart guard is replaced
+  (broker.py `_same_day_order_guard` -> `_strategy_lab_same_day_gate` ->
+  strategy_lab_live.same_day_order_gate). A SELL is never refused: an exit
+  that could not be retried would hold the leg overnight, and a sell cannot
+  exceed what is held. A BUY is allowed while the orders Alpaca ACCEPTED
+  today in the symbol, plus two (the buy and its exit), fit in
+  live_max_orders_per_symbol_day (16). The adapter counts each accepted
+  submit as it happens (AlpacaAdapter._note_order_accepted) and resets the
+  counts to Alpaca truth whenever refresh_orders_today runs (boot, the NY
+  date change); refused or skipped orders never count. A re-entry buy
+  carries entry_sequence = the sells accepted today in the symbol
+  (OrderIntent.entry_sequence, which joins the identity and the stored row
+  only when non-zero): a replay with no exit in between keeps the earlier
+  identity and dedupes, a re-entry after an exit gets its own. An end-to-end
+  test drives buy, sell, buy (and a second round trip) through the real
+  adapter and LiveOrderService. SPY and UPRO keep the one-order-per-side
+  guard: the IBS sleeve trades each at most once per side per session. The
+  lane mirrors the buy ceiling (it does not emit a buy the broker would
+  refuse).
+- **PDT.** The adapter's PDT block is skipped for this lane on paper only
+  (`_pdt_preflight_exempt`, set each tick by
+  `_strategy_lab_paper_exemptions`); its cash check stays. The lane refuses
+  decisions below live_min_equity_usd, now $2,000 (the Reg T margin minimum).
+- **Flat by the close, restarts.** On every regular-session tick, whatever else
+  is blocked, TQQQ/SQQQ is sold in full when held at or after the flatten time
+  (15:45; 12:45 on an early close), before the first decision of a session
+  (left over from yesterday), or when no noise sleeve's state books it (the
+  cache was lost). After a cold cache the IBS core (SPY/UPRO) is not sold as
+  "held but wanted by no sleeve" until a sleeve has booked it once; the live
+  state remembers every booked symbol.
+- **Envelope.** The lane is registered in `_LANE_ENABLE_FLAGS` under
+  strategy_lab_paper_live_enabled, with a defaults_by_lane row: 100% per order,
+  per symbol and leveraged, drawdown rungs 25/35/45% (each stops new buys; kill
+  also cancels open buys), and its 1.0 single-position cap honoured live. The
+  entry counts only when `_strategy_lab_paper_live_verified` (live, Alpaca,
+  the broker on a PAPER account, the lane enabled with its flag): a
+  real-money document carrying the flag, a disabled lane, or a backtest keeps
+  its limits exactly.
+- **Live refused with a leg open.** If the flag is switched off or the paper
+  check fails while TQQQ/SQQQ is open (and this lane has traded live on the
+  instance), the lane does NOT trade, not even a sell: on a refused tick it
+  cannot prove the account is paper. It logs red on every tick and sends one
+  notification per NY session (live_alerts, tag strategy-lab-open-leg). The
+  operator closes the leg, or restores the check or the flag, after which the
+  next allowed tick flattens it (past 15:45, before the first decision, or
+  unknown to the sleeve's state). A lane that never ran live on the instance
+  raises nothing.
+
+### Gaps against the backtest
+
+- **Fill timing.** A backtest decision fills at the close of the next 15-minute
+  bar (fact b), so the 15:45 decisions fill at the 16:00 bar close. Live sends a
+  market order about 1-2 minutes after the bar close (15:46-15:47) and fills
+  within seconds. A held buy goes 5 minutes later (15:51). Neither is MOC.
+- **Re-entries.** Allowed live up to 16 orders per leg per day, which the noise
+  grid (13 decisions a session) cannot reach; a held buy retried after the
+  ceiling is dropped.
+- **Funding.** The backtest spends 95% of a same-tick sale at once; live waits a
+  tick when cash does not cover the buy.
+- **Bars.** Same Alpaca 15-minute bars and feed as the backtest (iex on this
+  brokerage). With sip on a free data plan the last 15 minutes are refused, so
+  the lane would decide on stale bars: keep iex.
+- **Late bars.** If Alpaca has not published the bar a slot decides on, the
+  decision waits up to two more ticks (to :11 or :41); the backtest never waits.
+- **Costs.** Real paper fills, not the engine's cost model ("etf-measured" or
+  23.2 bps). Paper fills ignore market impact.
+- **Restarts and outages.** The backtest never loses its state. Live flattens
+  TQQQ/SQQQ whenever its state does not know about them, and sells any leg
+  held into the next session at the first tick after 09:30; a decision on an
+  IDLE or off-grid tick, or with no bars, is skipped, not deferred.
+- **No ledger per sleeve** and the other blend limits are unchanged.
+
+### Setting up strategy-lab-paper (doc 210, after merge and redeploy)
+
+1. Account: any equity above live_min_equity_usd ($2,000). At about $9.6k a
+   blend entry is about $1,000-3,000 per leg. Make sure the old BIL position
+   is gone (the lane never touches BIL, and clean-room mode treats it as
+   external).
+2. Doc 210: set strategy_lab_paper_live_enabled to true. Every other new key
+   defaults from the lane (the lane, the envelope reader and the grid all merge
+   DEFAULTS under the document).
+3. Instance strategy-lab-paper: set initial_value to the account equity and
+   clean_room_mode to true (as strategy-ht-paper). No readiness waiver is
+   needed: the brokerage is paper.
+4. Verify the deploy covers strategy_lab_live.py and strategies/strategy_lab.py
+   (probe GET /strategies/available; check_deployed_code.py does not
+   fingerprint them), then start the instance. Expect "strategy-tick ...
+   next_wake=06:31 PT" style 5-minute wakes and one StrategyLab[live] line per
+   acting tick.
 
 ## Modes
 
@@ -426,3 +613,5 @@ Limits (what blend cannot express faithfully):
    window inside the 15-minute bar history; a7 found the engine's 15-minute
    bar cache starts in 2021-08.
 3. To switch modes, re-run the setup script with --mode. Never edit doc 200.
+4. Paper live: see "Setting up strategy-lab-paper" above. The setup script
+   still writes strategy_lab_paper_live_enabled false.

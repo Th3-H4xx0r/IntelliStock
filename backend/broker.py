@@ -4448,7 +4448,29 @@ _LANE_ENABLE_FLAGS = {
     # rungs 35/50/60) and honours its 1.0 single-position cap live; its
     # defaults_by_lane row is `_HT_DEFAULTS` in `_strategy_eb_risk_limits`.
     "strategy_ht": "strategy_ht_enabled", "strategyht": "strategy_ht_enabled",
+    # 2026-12-01: Strategy Lab's Alpaca PAPER forward test (blend: IBS overlay
+    # + QQQ intraday via TQQQ/SQQQ). Keyed on the paper-live flag, NOT on
+    # strategy_lab_enabled, so the backtest documents stay unregistered. The
+    # lane refuses every live tick whose brokerage is not verified as Alpaca
+    # paper (strategy_lab_live.verify_paper_account). Its defaults_by_lane row
+    # is `_LAB_DEFAULTS` in `_strategy_eb_risk_limits`.
+    "strategy_lab": "strategy_lab_paper_live_enabled",
+    "strategylab": "strategy_lab_paper_live_enabled",
 }
+
+def _strategy_lab_paper_live_verified(cached_strategies) -> bool:
+    """True only when _strategy_lab_paper_live_cfg finds a Strategy Lab paper
+    forward test (live, Alpaca, the broker on a PAPER account, the lane
+    enabled with its paper flag). The strategy_lab entries of
+    _LANE_ENABLE_FLAGS count only then: on any other account or document they
+    widen nothing. Looked up through globals(), here and by its two callers,
+    so a function lifted out of this file without it (the envelope tests)
+    reads False, the safe direction."""
+    check = globals().get("_strategy_lab_paper_live_cfg")
+    try:
+        return callable(check) and check(cached_strategies) is not None
+    except Exception:
+        return False
 
 
 def _strategy_eb_single_position_pct(cached_strategies):
@@ -4475,6 +4497,11 @@ def _strategy_eb_single_position_pct(cached_strategies):
             flag = _LANE_ENABLE_FLAGS.get(name)
             if flag is None:
                 continue
+            if name in ("strategy_lab", "strategylab"):
+                # Counts only for a verified Strategy Lab paper forward test.
+                _lab_ok = globals().get("_strategy_lab_paper_live_verified")
+                if not (callable(_lab_ok) and _lab_ok(cached_strategies)):
+                    continue
             cfg = _merged_strategy_settings(spec)
             if not _truthy(cfg.get(flag, False)):
                 continue
@@ -4553,6 +4580,10 @@ def _strategy_eb_risk_limits(cached_strategies):
         from strategy_ht import DEFAULTS as _HT_DEFAULTS
     except Exception:
         _HT_DEFAULTS = {}
+    try:
+        from strategy_lab import DEFAULTS as _LAB_DEFAULTS
+    except Exception:
+        _LAB_DEFAULTS = {}
     # D5 (2026-09-11): `.get(name, {})`, not a bare subscript. This lookup sits
     # OUTSIDE the per-lane except, so a lane registered in `_LANE_ENABLE_FLAGS`
     # without a row here used to KeyError into the outer handler and return
@@ -4577,6 +4608,7 @@ def _strategy_eb_risk_limits(cached_strategies):
                         "strategy_hx": _HX_DEFAULTS, "strategyhx": _HX_DEFAULTS,
                         "strategy_swing": _SW_DEFAULTS, "strategyswing": _SW_DEFAULTS,
                         "strategy_ht": _HT_DEFAULTS, "strategyht": _HT_DEFAULTS,
+                        "strategy_lab": _LAB_DEFAULTS, "strategylab": _LAB_DEFAULTS,
                         "strategy_wheel": {}, "strategywheel": {}}
     # The WIDEST envelope across the enabled lanes: a document that carries
     # the outlier sleeve beside strategy_eb must let a sleeve winner grow.
@@ -4592,6 +4624,13 @@ def _strategy_eb_risk_limits(cached_strategies):
             if flag is None:
                 reasons.append(f"{name or '(unnamed)'} declares no live envelope")
                 continue
+            if name in ("strategy_lab", "strategylab"):
+                # Counts only for a verified Strategy Lab paper forward test.
+                _lab_ok = globals().get("_strategy_lab_paper_live_verified")
+                if not (callable(_lab_ok) and _lab_ok(cached_strategies)):
+                    reasons.append(f"{name}: not a Strategy Lab paper forward test "
+                                   "on a paper account")
+                    continue
             # D3 (2026-09-11): `conditions` UNION `config`, the merge the
             # dispatcher performs before it hands settings to the strategy.
             # Reading `config` alone meant a document that enabled the lane in
@@ -7507,6 +7546,120 @@ def _eb_decision_outside_rth(strategy_name, current_time):
             "yellow",
         )
         return False
+
+
+def _strategy_lab_live_schedule(cached_strategies):
+    """The live tick grid a Strategy Lab paper forward test needs, or None.
+
+    The equity scheduler wakes every 20 minutes from 05:00 PT (:00/:20/:40 ET).
+    The lane decides on 15-minute bar closes, and its 15:45 decisions (the IBS
+    signal, the intraday flatten) fall between the 15:40 and 16:00 ticks: on
+    that grid they never run before the close and TQQQ/SQQQ is held
+    overnight. For a document whose ENABLED strategy_lab lane sets
+    strategy_lab_paper_live_enabled, on an Alpaca PAPER account only, this
+    returns strategy_lab_live.scheduler_config: every 5 minutes, one minute
+    after each bar close, from 09:26 ET. Every other instance gets None and
+    keeps the default grid; any failure also answers None (the lane then
+    refuses every decision off its grid, and says so).
+    """
+    if globals().get("mode") != MODE_LIVE:
+        return None
+    if str(globals().get("live_broker_type") or "").strip().lower() != "alpaca":
+        return None
+    if globals().get("live_broker_paper") is not True:
+        return None
+    try:
+        from strategy_lab_live import scheduler_config_for_specs
+        return scheduler_config_for_specs(cached_strategies)
+    except Exception as _lab_sched_exc:
+        try:
+            _log(f"[strategy-lab] live tick grid unavailable "
+                 f"({type(_lab_sched_exc).__name__}: {_lab_sched_exc}); keeping the "
+                 "default grid, and the lane will refuse its decisions.", "yellow")
+        except Exception:
+            pass
+        return None
+
+
+def _strategy_lab_paper_live_cfg(cached_strategies):
+    """The merged config of a Strategy Lab paper forward-test lane, or None.
+
+    Non-None only live, on an Alpaca PAPER account (the broker's own
+    live_broker_paper), for a document whose ENABLED strategy_lab lane sets
+    strategy_lab_paper_live_enabled. The two exemptions below key off this, so
+    no other document, lane or account can reach them."""
+    if globals().get("mode") != MODE_LIVE:
+        return None
+    if str(globals().get("live_broker_type") or "").strip().lower() != "alpaca":
+        return None
+    if globals().get("live_broker_paper") is not True:
+        return None
+    try:
+        from strategy_lab_live import paper_live_config
+        return paper_live_config(cached_strategies)
+    except Exception:
+        return None
+
+
+def _strategy_lab_same_day_gate(symbol, side, adapter, cached_strategies, now):
+    """None (the restart guard as is) for every order but a Strategy Lab paper
+    lane's intraday leg (TQQQ/SQQQ). For those: (allowed, entry_sequence, why)
+    from strategy_lab_live.same_day_order_gate: a sell is always allowed, and
+    a buy is allowed while the adapter's count of today's ACCEPTED orders in
+    the symbol leaves room for it and its exit. The noise sleeve exits and
+    re-enters several times a session; the guard dropped every one of those
+    trades on paper. `now` is unused (the adapter keys its counts on the NY
+    session date) and kept for the call site's shape."""
+    cfg = _strategy_lab_paper_live_cfg(cached_strategies)
+    if cfg is None or adapter is None or not callable(getattr(adapter, "orders_today_count", None)):
+        return None
+    from strategy_lab_live import same_day_order_gate
+
+    return same_day_order_gate(cfg, symbol, side, counts=adapter)
+
+
+def _same_day_order_guard(symbol, side_word, adapter, cached_strategies, now):
+    """(skip, entry_sequence, note) for one live order at the restart guard.
+
+    skip is the guard exactly as it always was (a non-rejected order of this
+    side in this symbol today, live only), except for a Strategy Lab paper
+    lane's TQQQ/SQQQ, where _strategy_lab_same_day_gate decides and a re-entry
+    buy gets the entry_sequence its order identity needs (OrderIntent.
+    entry_sequence). entry_sequence is 0 and note "" for everything else."""
+    live_mode = globals().get("mode") == MODE_LIVE
+    try:
+        already = bool(live_mode and hasattr(adapter, "ordered_today")
+                       and adapter.ordered_today(symbol, side_word))
+    except Exception:
+        already = False
+    if not live_mode:
+        return already, 0, ""
+    try:
+        gate = _strategy_lab_same_day_gate(symbol, side_word, adapter, cached_strategies, now)
+    except Exception:
+        gate = None
+    if gate is None:
+        return already, 0, ""
+    allowed, sequence, note = gate
+    return (not allowed), int(sequence or 0), str(note or "")
+
+
+def _strategy_lab_paper_exemptions(cached_strategies):
+    """Per tick: tell the live adapter whether this is a Strategy Lab paper
+    forward test, which skips the adapter's PDT pre-submit block (FINRA retired
+    the pattern-day-trader rule on 2026-06-04). False for everything else,
+    so the block is unchanged for every other document and account."""
+    adapter = globals().get("live_adapter")
+    if adapter is None:
+        return
+    try:
+        exempt = _strategy_lab_paper_live_cfg(cached_strategies) is not None
+    except Exception:
+        exempt = False
+    try:
+        adapter._pdt_preflight_exempt = bool(exempt)
+    except Exception:
+        pass
 
 
 def run_run_once_strategies(specs, symbols, prices, current_time, data=None, portfolio_emulator=None, time_increment=None, alpaca_key=None, alpaca_secret=None, strategy_caches=None, alpaca_data_feed=None, mode=None):
@@ -11763,8 +11916,12 @@ def _live_order_dependency_snapshot(adapter, intent):
 def _build_strategy_stock_intent(
         order_service, portfolio, *, symbol, decision, price, current_time,
         cash_to_use, sell_fraction, action_intents, is_risk_exit,
-        risk_snapshot_id, quote_at, bracket=None, next_open_sell=False):
+        risk_snapshot_id, quote_at, bracket=None, next_open_sell=False,
+        entry_sequence=0):
     """Create the immutable intent for one normal/risk strategy emission.
+
+    ``entry_sequence`` (2026-12-02) is non-zero only for a Strategy Lab paper
+    re-entry buy (_strategy_lab_same_day_gate); see OrderIntent.entry_sequence.
 
     ``next_open_sell`` (swing-port fix wave, FW-str-I1): a swing exit is a
     plain MARKET DAY sell, which Alpaca queues for the open (ST's exit), never
@@ -11893,6 +12050,7 @@ def _build_strategy_stock_intent(
         tif="day",
         extended_hours=bool(style.get("extended_hours")),
         reference_price=Decimal(str(price)),
+        entry_sequence=int(entry_sequence or 0) if decision == 1 else 0,
     )
 
 
@@ -16353,6 +16511,12 @@ while not shutdown_requested:
                         )
                 except Exception:
                     _sched_cfg = None
+                # 2026-12-01: a Strategy Lab paper forward test runs on its own
+                # 5-minute grid; None (the default grid) for every other
+                # instance. See _strategy_lab_live_schedule.
+                if _sched_cfg is None:
+                    _sched_cfg = _strategy_lab_live_schedule(_cached_strategies)
+                _strategy_lab_paper_exemptions(_cached_strategies)
                 _next_wake_utc, _tick_mode = _scheduler_get_next_wake(
                     _now_utc_for_sched, _tick_marker, config=_sched_cfg,
                 )
@@ -21100,14 +21264,16 @@ while not shutdown_requested:
                                         "yellow",
                                     )
 
-                            try:
-                                _already = (
-                                    mode == MODE_LIVE
-                                    and hasattr(portfolio_emulator, "ordered_today")
-                                    and portfolio_emulator.ordered_today(symbol, _side_word)
-                                )
-                            except Exception:
-                                _already = False
+                            # 2026-12-02: the restart guard, now in
+                            # _same_day_order_guard: unchanged for everything
+                            # but a Strategy Lab paper lane's TQQQ/SQQQ, whose
+                            # re-entries it allows under a daily ceiling.
+                            _already, _lab_entry_seq, _lab_note = _same_day_order_guard(
+                                symbol, _side_word, portfolio_emulator,
+                                _cached_strategies, current_time)
+                            if _lab_note:
+                                _log(f"[strategy-lab] {_lab_note}",
+                                     "red" if _already else "cyan")
                             if _already:
                                 _log(
                                     f"SKIP {_side_word.upper()} {symbol} — already ordered "
@@ -21375,6 +21541,7 @@ while not shutdown_requested:
                                                     and _swing_next_open_exit(
                                                         nexus_hint, _z21_intents)
                                                 ),
+                                                entry_sequence=_lab_entry_seq if decision == 1 else 0,
                                             )
                                         )
                                         if _swing_sell:

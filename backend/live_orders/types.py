@@ -65,6 +65,9 @@ _SWING_IDENTITY_DEFAULTS = (
     ("expiry", None),
     ("parent_client_order_id", None),
     ("broker_client_order_id", None),
+    # 2026-12-02: Strategy Lab paper forward test only. 0 everywhere else, so
+    # no existing key or row changes. See OrderIntent.entry_sequence.
+    ("entry_sequence", 0),
 )
 #: The stored row carries the identity fields plus the two leg prices. The leg
 #: prices are row-only: they are sizing, like limit_price, and must never
@@ -266,6 +269,14 @@ def _swing_fields(
         raise ValueError(
             "broker_client_order_id is reserved for bracket legs and option activity"
         )
+    raw_sequence = getattr(intent, "entry_sequence", 0)
+    if isinstance(raw_sequence, bool) or not isinstance(raw_sequence, int):
+        raise TypeError("entry_sequence must be an integer")
+    if raw_sequence < 0:
+        raise ValueError("entry_sequence must be a non-negative integer")
+    if raw_sequence and (side is not OrderSide.BUY or asset_class != "us_equity"
+                         or order_class is not None):
+        raise ValueError("entry_sequence is for plain equity BUYs only")
     if source is OrderSource.BRACKET_LEG:
         # L1 review: the broker mints a leg's client order id, so the leg's
         # key carries no instance prefix. What makes the row ours is its
@@ -293,6 +304,7 @@ def _swing_fields(
         "expiry": expiry,
         "parent_client_order_id": parent,
         "broker_client_order_id": broker_key,
+        "entry_sequence": raw_sequence,
     }
 
 
@@ -332,6 +344,15 @@ class OrderIntent:
     expiry: Optional[str] = None
     parent_client_order_id: Optional[str] = None
     broker_client_order_id: Optional[str] = None
+    # 2026-12-02, Strategy Lab paper forward test only (broker.py
+    # _strategy_lab_same_day_gate). A BUY is keyed on the session date, so a
+    # same-day re-entry collides with the morning's filled buy and is denied
+    # (the KNOWN LIMITATION below). For that lane's intraday legs the broker
+    # sets this to the number of SELLS already sent today in the symbol: a
+    # replayed buy with no exit in between keeps its identity and dedupes, a
+    # re-entry after an exit gets a fresh one. 0 for every other order, and
+    # at 0 it joins neither the identity nor the stored row.
+    entry_sequence: int = 0
     identity_payload: str = field(init=False)
     idempotency_key: str = field(init=False)
 
