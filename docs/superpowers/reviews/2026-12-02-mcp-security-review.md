@@ -189,11 +189,11 @@ Checked and sound: the key is created in the Secure Enclave with `.privateKeyUsa
 | feat/mcp-api-gate (#193) | full `backend/tests` at the final code | 27 failed, 10985 passed, 436 skipped |
 | | `backend/tests/test_mcp_*.py` | 615 passed, 3 skipped |
 | | approvals, decision, devices, internal, audit, tables on a local Postgres 17 (before cec476ce) | 296 passed |
-| feat/mcp-server (#192) | `backend/mcp_server/tests`, Python 3.11, hash-locked deps | 679 passed |
+| feat/mcp-server (#192) | `backend/mcp_server/tests`, Python 3.11, hash-locked deps | 678 passed |
 | feat/ios-mcp-approvals (#190) | `xcodebuild test`, full IntelliStockTests on the simulator | 1634 passed; device build compiles |
 
 The 27 failures are the same test ids on every branch and on origin/main (c6df8df2), where the same 27 fail: `test_adv_exit_discipline_findings` (11), `test_clean_room_adapter_init` (3), `test_clean_room_scenarios` (4), `test_core_sleeve_adversarial` (7), `test_swing_alpaca_option_orders` (1), `test_zz_adversarial_sweep` (1). The 28th on #189 is `test_app_updates::test_the_manifest_and_ipa_are_served_for_a_valid_token_only`, the known flaky signature test; it passed on the other runs. This is why the "backend" check is red on every open PR.
 
-All five branches merged into origin/main in the order #189, #191, #193, #192, #190 without a conflict (tried in a scratch worktree).
+All five branches merged into origin/main in the order #189, #191, #193, #192, #190 without a conflict (tried in a scratch worktree). On that merged tree the MCP, chatbot, Codex, login, loopback and compose test files gave 1110 passed, 4 skipped, and the MCP server suite 678 passed. The first try showed one cross-PR break: four of #189's new tests called a chatbot internal route with no client address, which #191 makes loopback-only; fixed in 100cdd07 on #189.
 
 GitNexus: impact analysis was run before each edit. Symbols that exist only on these branches are not in the index ("not found", risk unknown); no HIGH or CRITICAL result came back for any indexed symbol. `detect_changes` reported low risk before each commit. Note that `_call_claude_cli_plain` (C-2, C-3) is on the live strategy path, and the gate middleware sees every request (its only work on a human request is one scope check).
