@@ -582,11 +582,19 @@ class McpGateMiddleware:
             return
 
         if idempotent:
-            claimed = await self._store_step(scope, started, principal, operation_id, audit_fields,
-                                             mcp_idempotency.claim, idem_client, idempotency_key,
-                                             method=scope["method"], path=scope["path"],
-                                             request_sha256=args_sha256)
+            try:
+                claimed = await self._store_step(scope, started, principal, operation_id, audit_fields,
+                                                 mcp_idempotency.claim, idem_client, idempotency_key,
+                                                 method=scope["method"], path=scope["path"],
+                                                 request_sha256=args_sha256)
+            except Exception:
+                if backtest_slot:
+                    mcp_caps.caps.release_backtest_slot()
+                raise
             if not claimed:
+                # This start never reaches its route: hand the slot back.
+                if backtest_slot:
+                    mcp_caps.caps.release_backtest_slot()
                 # Another call with this key claimed it after our lookup.
                 found = await self._store_step(scope, started, principal, operation_id, audit_fields,
                                                mcp_idempotency.lookup, idem_client, idempotency_key,
@@ -603,6 +611,10 @@ class McpGateMiddleware:
         audit_fields["money_state"] = reason or money_state
 
         if reason is not None:
+            if backtest_slot:
+                # A held start does not run now; its slot is not needed.
+                mcp_caps.caps.release_backtest_slot()
+                backtest_slot = False
             # The daily approval-request cap. The key is claimed by now, so a
             # refusal releases it: a 429 is never stored as the key's response.
             try:

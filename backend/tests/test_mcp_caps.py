@@ -500,6 +500,40 @@ def test_a_later_refusal_releases_the_slot(monkeypatch, probe):
     assert calls["count"]["create_backtest"] == 1
 
 
+def test_a_lost_idempotency_claim_releases_the_slot(monkeypatch, probe):
+    """A start that is granted the slot and then loses its key's claim to a
+    concurrent duplicate never reaches the route: it must hand the slot back,
+    not block every backtest for BACKTEST_HOLD_S."""
+    import mcp_idempotency
+
+    _, c, calls = probe
+    real_lookup = mcp_idempotency.lookup
+    seen: list = []
+
+    def racing_lookup(client, key, request_sha256, **kwargs):
+        seen.append(key)
+        if len(seen) == 1:
+            assert mcp_idempotency.claim(client, key, method="POST", path="/probe/backtests",
+                                         request_sha256=request_sha256)
+            return mcp_idempotency.IdemLookup("absent", None)
+        return real_lookup(client, key, request_sha256, **kwargs)
+
+    monkeypatch.setattr(mcp_idempotency, "lookup", racing_lookup)
+    assert c.post("/probe/backtests", json={}, headers=IDEM()).status_code == 409
+    assert c.post("/probe/backtests", json={}, headers=IDEM()).status_code == 200
+    assert calls["count"]["create_backtest"] == 1
+
+
+def test_a_failed_idempotency_claim_releases_the_slot(monkeypatch, probe):
+    import mcp_idempotency
+
+    app, c, calls = probe
+    monkeypatch.setattr(mcp_idempotency, "claim", Mock(side_effect=RuntimeError("store down")))
+    assert mcp_client(app, raise_server_exceptions=False).post(
+        "/probe/backtests", json={}, headers=IDEM()).status_code == 500
+    assert mcp_caps.caps._backtest_hold_until is None
+
+
 def test_running_backtest_count_counts_queue_rows_once(store, monkeypatch):
     """A backtest is in BacktestInstances (the queue) from create until the
     engine deletes the row, and in BacktestProgress once it runs."""
