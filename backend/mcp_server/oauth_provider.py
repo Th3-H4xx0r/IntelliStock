@@ -116,7 +116,8 @@ def jarvis_client(settings: Settings) -> OAuthClientInformationFull:
 
 
 def _is_token(value: object, prefix: str) -> bool:
-    return isinstance(value, str) and value.startswith(prefix)
+    # ASCII only: a JSON body can carry a lone surrogate, which hash_token cannot encode.
+    return isinstance(value, str) and value.startswith(prefix) and value.isascii()
 
 
 def _login_txn(row: sqlite3.Row) -> LoginTxn:

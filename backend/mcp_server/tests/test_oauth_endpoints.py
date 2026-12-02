@@ -586,3 +586,13 @@ async def test_purge_drops_expired_txns_and_codes(client, provider, settings, db
     assert {row["txn_hash"] for row in db.query("SELECT txn_hash FROM auth_txns")} == {hash_token(live_txn)}
     assert {row["code_hash"] for row in db.query("SELECT code_hash FROM auth_codes")} == {hash_token(live_code)}
     assert stale_txn and stale_code
+
+
+def test_token_with_a_lone_surrogate_is_unknown(provider):
+    # Such a string cannot be UTF-8 encoded to be hashed; it is no token, not a crash.
+    bad = "mcptx_\ud800"
+    assert provider.get_txn(bad) is None
+    assert provider.bind_txn_cookie(bad) is None
+    assert provider.reserve_attempt(bad) is False
+    with pytest.raises(LookupError):
+        provider.complete_login(bad, USER)

@@ -800,3 +800,12 @@ async def test_username_is_escaped(browser, deps, settings):
     assert page.status_code == 200
     assert "<script>alert(1)</script>" not in page.text
     assert 'value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"' in page.text
+
+
+@pytest.mark.parametrize("path", ["/enroll/passkey/options", "/enroll/passkey"])
+async def test_json_nested_too_deeply_is_a_bad_request(browser, settings, path):
+    # json.loads raises RecursionError, not ValueError, for this body; it must not become a 500.
+    response = await browser.post(path, content=b"[" * 5000,
+                                  headers={**_origin(settings), "Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert response.json() == {"error": "The request was not understood."}

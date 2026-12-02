@@ -345,7 +345,7 @@ class _LoginPages:
             raise _Refused(403, FOREIGN_ORIGIN)
         try:
             body = await request.json()
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: a body nested too deeply for json.loads
             raise _Refused(400, BAD_REQUEST) from None
         if not isinstance(body, dict):
             raise _Refused(400, BAD_REQUEST)

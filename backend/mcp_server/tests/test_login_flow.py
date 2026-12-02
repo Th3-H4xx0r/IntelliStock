@@ -762,3 +762,24 @@ async def test_user_locks_serialise_one_name_and_forget_it():
     with pytest.raises(asyncio.CancelledError):
         await waiter
     assert len(locks) == 0
+
+
+JSON_ENDPOINTS = ["/login/passkey/options", "/login/passkey"]
+
+
+@pytest.mark.parametrize("path", JSON_ENDPOINTS)
+async def test_json_nested_too_deeply_is_a_bad_request(browser, settings, path):
+    # json.loads raises RecursionError, not ValueError, for this body; it must not become a 500.
+    response = await browser.post(path, content=b"[" * 5000,
+                                  headers={**_origin(settings), "Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert response.json() == {"error": "The request was not understood."}
+
+
+@pytest.mark.parametrize("path", JSON_ENDPOINTS)
+async def test_txn_with_a_lone_surrogate_is_an_unknown_txn(browser, settings, path):
+    # JSON can carry a lone surrogate, which cannot be UTF-8 encoded to be hashed; it must not become a 500.
+    response = await browser.post(path, content=b'{"txn": "mcptx_\\ud800", "credential": {}}',
+                                  headers={**_origin(settings), "Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert response.json() == {"error": EXPIRED}
