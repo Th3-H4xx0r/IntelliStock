@@ -22,6 +22,7 @@ from starlette.applications import Starlette
 
 from mcp_server.authdb import AuthDB
 from mcp_server.config import ACCESS_TOKEN_TTL_S, AUTH_CODE_TTL_S, LOGIN_TXN_TTL_S, SCOPE
+from mcp_server import oauth_provider
 from mcp_server.crypto import hash_token
 from mcp_server.oauth_provider import (
     IntelliStockOAuthProvider,
@@ -596,3 +597,32 @@ def test_token_with_a_lone_surrogate_is_unknown(provider):
     assert provider.reserve_attempt(bad) is False
     with pytest.raises(LookupError):
         provider.complete_login(bad, USER)
+
+
+async def test_authorize_refuses_an_oversized_state(client, settings, db):
+    # /authorize is unauthenticated and stores the state: its size must not be the caller's choice.
+    _, challenge = _pkce()
+    longest = "s" * oauth_provider.MAX_STATE_CHARS
+    response = await client.get("/authorize", params=_authorize_params(settings, challenge, state=longest))
+    assert response.status_code == 302 and response.headers["location"].startswith(settings.public_base + "/login?")
+
+    response = await client.get("/authorize", params=_authorize_params(settings, challenge, state=longest + "s"))
+    assert response.status_code == 302
+    assert response.headers["location"].startswith(settings.jarvis_redirect_uri + "?")
+    assert _query(response.headers["location"])["error"] == "invalid_request"
+    assert _txn_count(db) == 1
+
+
+async def test_authorize_caps_live_login_transactions(client, settings, db, clock, monkeypatch):
+    # Nor may the number of stored transactions be: past the cap /authorize stores nothing more until some expire.
+    monkeypatch.setattr(oauth_provider, "MAX_LIVE_TXNS", 3)
+    _, challenge = _pkce()
+    for _ in range(3):
+        await _start_login(client, settings)
+
+    response = await client.get("/authorize", params=_authorize_params(settings, challenge))
+    assert _authorize_error(response, settings) == "temporarily_unavailable"
+    assert _txn_count(db) == 3
+
+    clock.advance(LOGIN_TXN_TTL_S)  # expired rows no longer count, purged or not
+    await _start_login(client, settings)
