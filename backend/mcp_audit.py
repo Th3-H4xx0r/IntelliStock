@@ -98,6 +98,19 @@ def redact_secrets(value: object) -> object:
     return copy.deepcopy(value)
 
 
+def replace_nul(value: object) -> object:
+    """A deep copy of ``value`` with U+0000 in any string or dict key replaced by
+    U+FFFD. Postgres jsonb cannot hold U+0000 and db.json.dumps refuses a
+    document carrying one, so a row with one would not be written at all."""
+    if isinstance(value, str):
+        return value.replace("\x00", "\ufffd")
+    if isinstance(value, Mapping):
+        return {replace_nul(k): replace_nul(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [replace_nul(v) for v in value]
+    return value
+
+
 def summarize_args(query: Mapping, body: object, limit: int = 500) -> str:
     """The canonical JSON of {"query", "body"} after redaction, cut to ``limit``
     characters with "…" appended when cut."""
@@ -110,8 +123,9 @@ def write_audit(row: dict) -> None:
     """Insert one McpAudit row; never raises.
 
     Fills ``id`` (uuid4 hex) and ``ts`` when absent, refuses an outcome outside
-    OUTCOMES and drops any key named authorization (in any case). The caller's
-    dict is not modified.
+    OUTCOMES, drops any key named authorization (in any case) and replaces
+    U+0000, which the store cannot hold, by U+FFFD. The caller's dict is not
+    modified.
     """
     try:
         doc = {k: v for k, v in row.items()
@@ -122,7 +136,8 @@ def write_audit(row: dict) -> None:
             doc["id"] = uuid.uuid4().hex
         if not doc.get("ts"):
             doc["ts"] = iso_utc(utc_now())
-        result = store.insert(AUDIT_TABLE, doc)
+        # A NUL anywhere (GET /x%00 puts one in the path) must not cost the row.
+        result = store.insert(AUDIT_TABLE, replace_nul(doc))
         if getattr(result, "errors", 0):
             raise _InsertRejected()
     except Exception as e:

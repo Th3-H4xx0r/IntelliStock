@@ -178,6 +178,25 @@ def test_write_audit_drops_authorization_in_any_case(store, monkeypatch):
     assert row == {"outcome": "unauthenticated", "authorization": "Bearer one", "Authorization": "Bearer two"}
 
 
+def test_write_audit_keeps_the_row_of_a_call_with_a_nul_in_it(store, monkeypatch):
+    # jsonb cannot hold U+0000 and db.json.dumps refuses it, so GET /x%00 on :8012
+    # (path "/x\x00") used to lose its audit row.
+    from db import json as dbjson
+
+    use_store(monkeypatch, store)
+    real_insert = store.insert
+
+    def strict_insert(table, doc, **kwargs):
+        dbjson.dumps(doc)             # what the Postgres store does with every document
+        return real_insert(table, doc, **kwargs)
+
+    monkeypatch.setattr(store, "insert", strict_insert)
+    write_audit({"outcome": "ok", "path": "/x\x00y", "args_summary": "a\x00", "nested": {"k\x00": ["\x00"]}})
+    (row,) = store.run("McpAudit")
+    assert row["path"] == "/x\ufffdy" and row["args_summary"] == "a\ufffd"
+    assert row["nested"] == {"k\ufffd": ["\ufffd"]}
+
+
 def test_write_audit_refuses_an_unknown_outcome(store, monkeypatch, caplog):
     use_store(monkeypatch, store)
     with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
