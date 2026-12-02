@@ -11,8 +11,9 @@ An operation that cannot be offered safely is left out and named in
 Catalog.skipped as "<METHOD> <path>: <reason>": an operationId that is missing,
 malformed or shared (every copy is skipped), no x-mcp or a class outside
 CLASSES (the API already drops "never"; this is the second check), a method
-other than GET, POST, PUT, PATCH or DELETE, a $ref that points outside the
-document or names nothing in it, or parameters that do not map onto one flat
+other than GET, POST, PUT, PATCH or DELETE, a $ref (or $dynamicRef) that points outside the
+document or names nothing in it, a schema that would pass MAX_SCHEMA_NODES
+lists and objects once its $refs are inlined, or parameters that do not map onto one flat
 argument object (a path template that disagrees with the path parameters, two
 arguments with one name, or a non-JSON request body).
 
@@ -39,6 +40,7 @@ PAGING_PARAM_RE = re.compile(
     r"|lines|tail)")
 OPERATION_ID_RE = re.compile(r"[A-Za-z0-9_]{1,64}")
 MAX_REF_DEPTH = 32
+MAX_SCHEMA_NODES = 50_000
 MAX_SUMMARY_CHARS = 200
 MAX_DESCRIPTION_CHARS = 2000
 
@@ -148,15 +150,21 @@ def _ref_name(ref: str) -> str:
     return ref.rsplit("/", 1)[-1].replace("~1", "/").replace("~0", "~")
 
 
-def _resolve(node: Any, components: Mapping[str, Any], stack: tuple[str, ...]) -> Any:
-    if isinstance(node, list):
-        return [_resolve(item, components, stack) for item in node]
-    if not isinstance(node, dict):
+def _resolve(node: Any, components: Mapping[str, Any], stack: tuple[str, ...], budget: list[int]) -> Any:
+    """node with its $refs inlined; budget[0] is how many more lists and objects may be built."""
+    if not isinstance(node, (list, dict)):
         return node
+    budget[0] -= 1
+    if budget[0] < 0:
+        # A model graph that shares sub-models doubles at each level once inlined: a document of a few
+        # kilobytes can ask for gigabytes.
+        raise ValueError(f"schema expands past {MAX_SCHEMA_NODES} nodes once its $refs are inlined")
+    if isinstance(node, list):
+        return [_resolve(item, components, stack, budget) for item in node]
     ref = node.get("$ref")
     if not isinstance(ref, str):  # a property that happens to be named "$ref" is not a reference
-        return {key: _resolve(value, components, stack) for key, value in node.items()}
-    siblings = {key: _resolve(value, components, stack) for key, value in node.items() if key != "$ref"}
+        return {key: _resolve(value, components, stack, budget) for key, value in node.items()}
+    siblings = {key: _resolve(value, components, stack, budget) for key, value in node.items() if key != "$ref"}
     if ref in stack:
         name = _ref_name(ref)
         return {**siblings, "type": "object", "description": f"Recursive reference to {name}; send a JSON object."}
@@ -164,7 +172,7 @@ def _resolve(node: Any, components: Mapping[str, Any], stack: tuple[str, ...]) -
         name = _ref_name(ref)
         return {**siblings,
                 "description": f"Schema {name} not expanded: references nest more than {MAX_REF_DEPTH} deep."}
-    target = _resolve(_lookup(ref, components), components, stack + (ref,))
+    target = _resolve(_lookup(ref, components), components, stack + (ref,), budget)
     if not siblings:
         return target
     if isinstance(target, dict):
@@ -176,22 +184,28 @@ def resolve_refs(schema: Any, components: Mapping[str, Any]) -> Any:
     """A fresh copy of schema with every #/components/... $ref inlined.
 
     components is the document's "components" object. ValueError for a $ref
-    that points anywhere else or names nothing.
+    that points anywhere else or names nothing, and for a schema that would
+    pass MAX_SCHEMA_NODES lists and objects once inlined.
     """
-    return _resolve(schema, components, ())
+    return _resolve(schema, components, (), [MAX_SCHEMA_NODES])
 
 
 def _nonlocal_ref(node: Any) -> Optional[str]:
-    """The first $ref anywhere in node that points outside the document, or None."""
+    """The first $ref or $dynamicRef anywhere in node that points outside the document, or None.
+
+    A remote $dynamicRef is never inlined, and jsonschema would fetch it over the
+    network when the tool's arguments are checked.
+    """
     if isinstance(node, list):
         for item in node:
             found = _nonlocal_ref(item)
             if found is not None:
                 return found
     elif isinstance(node, dict):
-        ref = node.get("$ref")
-        if isinstance(ref, str) and not ref.startswith("#"):
-            return ref
+        for keyword in ("$ref", "$dynamicRef"):
+            ref = node.get(keyword)
+            if isinstance(ref, str) and not ref.startswith("#"):
+                return ref
         for value in node.values():
             found = _nonlocal_ref(value)
             if found is not None:

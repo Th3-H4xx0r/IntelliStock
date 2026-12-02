@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from fake_api import schema_hash
 from mcp_server.catalog import (
     CLASSES,
     MAX_REF_DEPTH,
+    MAX_SCHEMA_NODES,
     PAGING_PARAM_RE,
     build_catalog,
     canonical_schema_hash,
@@ -432,3 +434,39 @@ def test_invalid_document_raises():
             build_catalog(doc)
     empty = build_catalog({"paths": {}})
     assert (empty.operations, empty.skipped) == ({}, ())
+
+
+# --- security review 2026-12-01 --------------------------------------------
+
+def _doubling_schemas(depth):
+    """S0 -> two S1 -> four S2 ...: 2**depth copies once inlined, from a document of a few kilobytes."""
+    schemas = {f"S{i}": {"type": "object", "properties": {"a": {"$ref": f"#/components/schemas/S{i + 1}"},
+                                                          "b": {"$ref": f"#/components/schemas/S{i + 1}"}}}
+               for i in range(depth)}
+    schemas[f"S{depth}"] = {"type": "string"}
+    return schemas
+
+
+def test_schema_that_expands_exponentially_is_skipped_not_inlined():
+    body = {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/S0"}}}}
+    paths = {"/bomb": {"post": _op("bomb", "write", requestBody=body)}, "/fine": {"get": _op("fine")}}
+    started = time.monotonic()
+    catalog = build_catalog(_doc(paths, schemas=_doubling_schemas(30)))  # 2**30 nodes if inlined
+    assert time.monotonic() - started < 2.0
+    assert set(catalog.operations) == {"fine"}
+    assert catalog.skipped == (f"POST /bomb: schema expands past {MAX_SCHEMA_NODES} nodes once its $refs are inlined",)
+    with pytest.raises(ValueError, match="expands past"):
+        resolve_refs({"$ref": "#/components/schemas/S0"}, {"schemas": _doubling_schemas(30)})
+
+
+def test_remote_dynamic_ref_skips_the_operation():
+    # jsonschema would fetch a remote $dynamicRef over the network when the tool is called.
+    remote = {"type": "object", "properties": {"x": {"$dynamicRef": "http://169.254.169.254/latest"}}}
+    paths = {
+        "/dyn": {"post": _op("dyn", "write", requestBody={"content": {"application/json": {"schema": remote}}})},
+        "/local": {"post": _op("local", "write", requestBody={"content": {"application/json": {"schema": {
+            "type": "object", "properties": {"x": {"$dynamicRef": "#node"}}}}}})},
+    }
+    catalog = build_catalog(_doc(paths))
+    assert set(catalog.operations) == {"local"}
+    assert catalog.skipped == ("POST /dyn: non-local $ref 'http://169.254.169.254/latest'",)
