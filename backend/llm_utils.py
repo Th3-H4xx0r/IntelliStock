@@ -1915,6 +1915,12 @@ def _call_claude_cli_plain(
     cfg = provider_config or {}
     cli_path = (cfg.get("cli_path") or "claude") or "claude"
     raw_extra = cfg.get("extra_args")
+    # A list reaches here from free-form strategy config. It goes through the
+    # same allowlist as a string: unvalidated, it put --mcp-config / --settings
+    # (an arbitrary command) into the claude argv.
+    if isinstance(raw_extra, (list, tuple)):
+        import shlex as _shlex
+        raw_extra = _shlex.join(str(x) for x in raw_extra)
     extra_args: list[str]
     # Validate cli_path + extra_args BEFORE spawning. Both go through the
     # same allowlist gates as the chatbot path so an authenticated user
@@ -1922,6 +1928,7 @@ def _call_claude_cli_plain(
     try:
         from chatbot.claude_cli_provider import (
             validate_extra_args, _resolve_cli_path, _classify_error_text,
+            _claude_child_env,
             ClaudeCliNotInstalledError, ClaudeCliError,
         )
     except Exception as e:
@@ -1939,8 +1946,6 @@ def _call_claude_cli_plain(
             except Exception:
                 pass
             return ""
-    elif isinstance(raw_extra, (list, tuple)):
-        extra_args = [str(x) for x in raw_extra]
     else:
         extra_args = []
     try:
@@ -1991,6 +1996,8 @@ def _call_claude_cli_plain(
                 timeout=timeout,
                 encoding="utf-8",
                 errors="replace",
+                # Allowlisted env: no server secret reaches the child.
+                env=_claude_child_env(),
                 **kwargs,
             )
         except FileNotFoundError:
@@ -2492,6 +2499,12 @@ def _call_claude_cli_structured_from_strategy(
     cfg = provider_config or {}
     cli_path = (cfg.get("cli_path") or "claude") or "claude"
     raw_extra = cfg.get("extra_args")
+    # A list reaches here from free-form strategy config. It goes through the
+    # same allowlist as a string: unvalidated, it put --mcp-config / --settings
+    # (an arbitrary command) into the claude argv.
+    if isinstance(raw_extra, (list, tuple)):
+        import shlex as _shlex
+        raw_extra = _shlex.join(str(x) for x in raw_extra)
     if isinstance(raw_extra, str):
         try:
             from chatbot.claude_cli_provider import validate_extra_args
@@ -2522,8 +2535,6 @@ def _call_claude_cli_structured_from_strategy(
                 model_id=cfg.get("id") if isinstance(cfg, dict) else None,
             )
             return None
-    elif isinstance(raw_extra, (list, tuple)):
-        extra_args = [str(x) for x in raw_extra]
     else:
         extra_args = []
 
