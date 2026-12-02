@@ -247,7 +247,9 @@ def test_bar_snapshot_lever_defaults_on_and_gates_both_capture_sites():
     """2026-08-22 profiling: per-bar rewind capture = ~2.4s/bar on a warm
     cache (~19min of a 52min run). `backtest_bar_snapshot_enabled` must
     default True (behaviour unchanged) and gate BOTH capture call sites."""
-    assert _SRC.count('cfg.get("backtest_bar_snapshot_enabled", True)') == 1
+    # The decision (default True unless every lane is a no-LLM lane) lives
+    # in backtest_bar_snapshot.snapshot_enabled; see test_backtest_bar_snapshot.
+    assert _SRC.count("return snapshot_enabled(cached_strategies)") == 1
     assert _SRC.count("if _bar_snapshot_enabled(_cached_strategies):") == 2, (
         "both _bs_capture sites must be gated")
     # anti-vacuity: the ungated call pattern must no longer exist

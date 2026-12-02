@@ -3327,10 +3327,12 @@ def _bar_snapshot_enabled(cached_strategies) -> bool:
     unreachable, and a crashed run can be relaunched byte-identically for $0 —
     so the paired-experiment runner turns this OFF for its arms.
     `backtest_bar_snapshot_enabled=false` => an LLMCriticalFailure kills the
-    run instead of rewinding; that is the accepted trade."""
+    run instead of rewinding; that is the accepted trade.
+    2026-12-01: decided by backtest_bar_snapshot.snapshot_enabled (the flag
+    on any spec; OFF by default only for a document of no-LLM lanes)."""
     try:
-        cfg = _core_sleeve_cfg_raw(cached_strategies) or {}
-        return bool(cfg.get("backtest_bar_snapshot_enabled", True))
+        from backtest_bar_snapshot import snapshot_enabled
+        return snapshot_enabled(cached_strategies)
     except (TypeError, ValueError, AttributeError):
         return True
 
