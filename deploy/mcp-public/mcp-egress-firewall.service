@@ -1,0 +1,17 @@
+# Re-apply the MCP egress rules after Docker (re)starts: Docker recreates DOCKER-USER on start.
+# Install: copy to /etc/systemd/system/, set the path, then
+#   systemctl daemon-reload && systemctl enable --now mcp-egress-firewall.service
+[Unit]
+Description=Confine the IntelliStock MCP container's outbound connections
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/intellistock/scripts/mcp_egress_firewall.sh --apply
+ExecStop=/opt/intellistock/scripts/mcp_egress_firewall.sh --remove
+
+[Install]
+WantedBy=multi-user.target

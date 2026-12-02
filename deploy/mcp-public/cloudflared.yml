@@ -1,0 +1,23 @@
+# cloudflared tunnel for the MCP server on a public hostname (docs/runbooks/mcp-public-exposure.md).
+# Runs on the Docker host beside the stack; the origin is the mcp container's loopback port, so
+# nothing is published to the internet but the tunnel itself. Fill in the tunnel id and hostname.
+#
+#   cloudflared tunnel create intellistock-mcp
+#   cloudflared tunnel route dns intellistock-mcp mcp.example.com
+#   sudo cloudflared --config /etc/cloudflared/mcp.yml service install
+tunnel: <TUNNEL-UUID>
+credentials-file: /etc/cloudflared/<TUNNEL-UUID>.json
+
+ingress:
+  - hostname: mcp.example.com
+    service: http://127.0.0.1:8090
+    originRequest:
+      # The container serves plain http behind the tunnel; TLS ends at Cloudflare.
+      connectTimeout: 10s
+      keepAliveTimeout: 30s
+      # cloudflared sets Cf-Connecting-Ip from the real client; the MCP server reads it only
+      # from its trusted proxy (the docker gateway, 172.31.250.1, that loopback traffic
+      # arrives from) once the app's MCP settings say client_ip_header=cf-connecting-ip.
+      httpHostHeader: mcp.example.com
+  # Anything else (another hostname pointed at this tunnel) gets nothing.
+  - service: http_status:404

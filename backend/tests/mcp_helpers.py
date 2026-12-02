@@ -112,6 +112,22 @@ def seed_money_fixture(store) -> None:
                                 for sid in (200, 201, 202, 204, 205, 207, 299)])
 
 
+def seed_client(store, client_id: str, *, tier: str | None = "full", enabled: bool = True,
+                status: str = "approved") -> None:
+    """Add an OAuth client to the MCP client registry (McpSettings "clients"); tier None leaves it unset."""
+    import mcp_settings
+
+    doc = store.get(mcp_settings.SETTINGS_TABLE, mcp_settings.CLIENTS_ID) or {"id": mcp_settings.CLIENTS_ID,
+                                                                              "clients": []}
+    entry = {"client_id": client_id, "name": client_id, "redirect_uris": ["http://127.0.0.1/callback"],
+             "enabled": enabled, "status": status, "origin": "operator"}
+    if tier is not None:
+        entry["tier"] = tier
+    clients = [item for item in doc.get("clients") or [] if item.get("client_id") != client_id] + [entry]
+    store.insert(mcp_settings.SETTINGS_TABLE, {**doc, "clients": clients}, conflict="replace")
+    _forget_settings()
+
+
 def seed_operator(store) -> None:
     """The one human account the MCP tests act as."""
     store.insert("Users", {"id": "u-op", "username": "operator", "password_hash": "x", "token_version": 0})

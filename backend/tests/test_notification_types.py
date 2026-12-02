@@ -57,8 +57,41 @@ def test_default_routing_discord_on_push_off_except_critical():
     assert _PUSH_ON_BY_DEFAULT == {
         "instance_crash", "swing_entry", "swing_pending_review", "swing_exit",
         "wheel_put_placed", "wheel_pending_review", "wheel_position_alert",
-        "wheel_assignment", "swing_approval_failed"}
+        "wheel_assignment", "swing_approval_failed", "mcp_security"}
     assert r["instance_crash"]["push"] is True
+
+
+def test_mcp_security_types_are_locked_and_cannot_be_routed_away():
+    """Finding G-17: a stolen app session must not be able to silence the alerts that would reveal it."""
+    from interactive_utils import _merge_notification_categories, _validate_provided_categories
+    from notification_types import LOCKED_ROUTES, classify, locked_route, public_types
+
+    assert LOCKED_ROUTES == {"mcp_security": {"discord": True, "push": True},
+                             "mcp_session": {"discord": True, "push": False}}
+    off = {"discord": False, "push": False}
+    assert _validate_provided_categories({"mcp_security": off, "order_fill": off}) == {
+        "mcp_security": {"discord": True, "push": True}, "order_fill": off}
+    merged = _merge_notification_categories({"mcp_security": off, "mcp_session": off})
+    assert merged["mcp_security"] == {"discord": True, "push": True}
+    assert merged["mcp_session"] == {"discord": True, "push": False}
+    assert locked_route("order_fill") is None
+    # Only an explicit key reaches a locked type: no text inside another message classifies as one.
+    assert classify("notifications", "MCP SECURITY [lockout] x") == "other"
+    assert classify("notifications", "x", notif_key="mcp_security") == "mcp_security"
+    shown = {t["key"]: t for t in public_types()}
+    assert shown["mcp_security"]["locked"] is True and "locked" not in shown["order_fill"]
+
+
+def test_resolve_routing_ignores_a_stored_preference_for_a_locked_type(monkeypatch):
+    import notifications
+
+    monkeypatch.setattr(notifications, "_operator_prefs",
+                        lambda conn: ("u-op", {"mcp_security": {"discord": False, "push": False},
+                                               "order_fill": {"discord": False, "push": False}}))
+    route = notifications.resolve_routing(None, "notifications", "MCP SECURITY [x]", notif_key="mcp_security")
+    assert (route["discord"], route["push"], route["push_user_id"]) == (True, True, "u-op")
+    route = notifications.resolve_routing(None, "trades", "ORDER FILL [x]", notif_key="order_fill")
+    assert (route["discord"], route["push"]) == (False, False)
 
 
 def test_instance_crash_type_present_and_classifies():

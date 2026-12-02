@@ -1,0 +1,43 @@
+# Traefik labels for the MCP server (Dokploy's Traefik), as a compose override:
+#   docker compose -f docker-compose.yml -f deploy/mcp-public/docker-compose.traefik.yml up -d mcp
+# docs/runbooks/mcp-public-exposure.md explains the choices. Prefer cloudflared, Caddy or nginx on
+# the host: joining dokploy-network gives the mcp container a second, dynamic address that
+# scripts/mcp_egress_firewall.sh must also cover (MCP_IP=<that address> ... --apply), and lets every
+# container on dokploy-network reach mcp:8090 directly (and forge X-Forwarded-For from inside the
+# trusted network). Set the app's MCP settings to
+#   trusted_proxies [<dokploy-network subnet>], client_ip_header "x-forwarded-for"
+# (docker network inspect dokploy-network -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}').
+services:
+  mcp:
+    networks:
+      mcp_net:
+        ipv4_address: 172.31.250.10
+      dokploy-network: {}
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=dokploy-network
+      - traefik.http.services.mcp.loadbalancer.server.port=8090
+      # Everything on the host
+      - traefik.http.routers.mcp.rule=Host(`${MCP_PUBLIC_HOST}`)
+      - traefik.http.routers.mcp.entrypoints=websecure
+      - traefik.http.routers.mcp.tls.certresolver=letsencrypt
+      - traefik.http.routers.mcp.service=mcp
+      - traefik.http.routers.mcp.middlewares=mcp-body,mcp-api-rate
+      # The sign-in paths, tighter
+      - traefik.http.routers.mcp-signin.rule=Host(`${MCP_PUBLIC_HOST}`) && (PathPrefix(`/login`) || PathPrefix(`/enroll`) || Path(`/token`) || Path(`/authorize`) || Path(`/register`))
+      - traefik.http.routers.mcp-signin.priority=100
+      - traefik.http.routers.mcp-signin.entrypoints=websecure
+      - traefik.http.routers.mcp-signin.tls.certresolver=letsencrypt
+      - traefik.http.routers.mcp-signin.service=mcp
+      - traefik.http.routers.mcp-signin.middlewares=mcp-body,mcp-signin-rate
+      - traefik.http.middlewares.mcp-body.buffering.maxRequestBodyBytes=1048576
+      - traefik.http.middlewares.mcp-api-rate.ratelimit.average=300
+      - traefik.http.middlewares.mcp-api-rate.ratelimit.period=1m
+      - traefik.http.middlewares.mcp-api-rate.ratelimit.burst=60
+      - traefik.http.middlewares.mcp-signin-rate.ratelimit.average=20
+      - traefik.http.middlewares.mcp-signin-rate.ratelimit.period=1m
+      - traefik.http.middlewares.mcp-signin-rate.ratelimit.burst=10
+
+networks:
+  dokploy-network:
+    external: true

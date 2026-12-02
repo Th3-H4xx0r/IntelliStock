@@ -185,6 +185,21 @@ NOTIFICATION_TYPES = [
      "channel": "trades", "discord": True, "push": True,
      "prefixes": ["SWING APPROVAL FAILED ["]},
 
+    # --- Security (locked) — review finding G-17 ---
+    # A locked type's routing is fixed here: resolve_routing ignores the stored
+    # preference and a preferences save cannot change it, so a stolen app
+    # session cannot silence the alerts that would reveal it. Sent with an
+    # explicit key only (no prefixes): a value inside another message never
+    # classifies as one.
+    {"key": "mcp_security", "group": "Security", "label": "MCP security alerts",
+     "desc": ("Sign-in lockouts, refresh-token reuse, the kill switch, enrolments, "
+              "approval devices and MCP settings changes; always on"),
+     "channel": "notifications", "discord": True, "push": True, "locked": True, "prefixes": []},
+    {"key": "mcp_session", "group": "Security", "label": "New MCP sign-in",
+     "desc": ("A new MCP session started; the phone gets its own push with a "
+              "revoke action; always on"),
+     "channel": "notifications", "discord": True, "push": False, "locked": True, "prefixes": []},
+
     # --- Fallback (hidden default) — never dropped ---
     {"key": "other", "group": "Other", "label": "Other notifications",
      "desc": "Anything not otherwise categorized", "channel": "notifications",
@@ -193,6 +208,15 @@ NOTIFICATION_TYPES = [
 
 NOTIFICATION_TYPE_KEYS = tuple(t["key"] for t in NOTIFICATION_TYPES)
 _TYPE_BY_KEY = {t["key"]: t for t in NOTIFICATION_TYPES}
+# The fixed routing of each locked type (see "Security" above).
+LOCKED_ROUTES = {t["key"]: {"discord": bool(t["discord"]), "push": bool(t["push"])}
+                 for t in NOTIFICATION_TYPES if t.get("locked")}
+
+
+def locked_route(key):
+    """The fixed route of a locked type, or None for a type the operator may route."""
+    route = LOCKED_ROUTES.get(key)
+    return None if route is None else dict(route)
 
 
 def type_for_key(key):
@@ -209,14 +233,16 @@ _PUSH_ON_BY_DEFAULT = {
     "swing_entry", "swing_pending_review", "swing_exit",
     "wheel_put_placed", "wheel_pending_review", "wheel_position_alert",
     "wheel_assignment", "swing_approval_failed",
+    # MCP security alerts (locked: LOCKED_ROUTES fixes this route whatever is saved)
+    "mcp_security",
 }
 
 
 def default_routing():
     """The default routing matrix: every type's Discord ON, push OFF except the
     curated ``_PUSH_ON_BY_DEFAULT`` set (push on out of the box)."""
-    return {t["key"]: {"discord": bool(t["discord"]),
-                       "push": t["key"] in _PUSH_ON_BY_DEFAULT}
+    return {t["key"]: (locked_route(t["key"]) or
+                       {"discord": bool(t["discord"]), "push": t["key"] in _PUSH_ON_BY_DEFAULT})
             for t in NOTIFICATION_TYPES}
 
 
@@ -224,7 +250,8 @@ def public_types():
     """Ordered taxonomy metadata for the settings UIs (key/group/label/desc),
     excluding the hidden ``other`` fallback. Order = display order."""
     return [
-        {"key": t["key"], "group": t["group"], "label": t["label"], "desc": t["desc"]}
+        {"key": t["key"], "group": t["group"], "label": t["label"], "desc": t["desc"],
+         **({"locked": True} if t.get("locked") else {})}
         for t in NOTIFICATION_TYPES if t["key"] != "other"
     ]
 

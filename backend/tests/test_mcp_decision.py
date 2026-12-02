@@ -32,7 +32,7 @@ from mcp_approvals import (
 )
 from mcp_helpers import (
     CFG, IDEM, MCP_TOKEN, PRINCIPAL, T0, human_headers, human_token, make_probe_app, mcp_client, mcp_env,
-    p256_keypair, public_client, seed_money_fixture, seed_operator, sign_decision, use_store,
+    p256_keypair, public_client, seed_client, seed_money_fixture, seed_operator, sign_decision, use_store,
 )
 from mcp_policy import McpConfig, iso_utc
 
@@ -142,6 +142,7 @@ def test_replay_runs_under_the_approvers_mcp_principal(store, probe, device, hum
 
 def test_replay_keeps_the_client_that_asked(store, probe, device, human):
     app, calls = probe
+    seed_client(store, "other-agent", tier="full")      # only a full client may ask for a phone approval
     row = _hold(app, store, client="other-agent")
     assert _post(app, row, decide_json(row, device), human).json()["status"] == "executed"
     assert calls["principal"]["client"] == "other-agent"

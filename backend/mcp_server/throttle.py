@@ -1,42 +1,60 @@
-"""Login throttling: per-username lockouts with doubling backoff, and a global lockout on bursts.
+"""Login throttling (review finding S-1): layered, soft limits that no attacker can turn into a hard lockout.
 
-Every failed sign-in step (password, passkey or TOTP) is one login_failures row
-under the normalised username, strip().lower()[:128], so " Operator" and
-"operator" share one count. Five failures for one username inside 15 minutes lock
-that username; twenty failures across all usernames inside 10 minutes lock
-everyone, which catches a guesser who spreads attempts over many names.
+Every failed sign-in step (password, passkey or TOTP; an enrolment's password or step-up) is one login_failures
+row, counted four ways: the client's address, its network (the /24 of an IPv4 address, the /64 of an IPv6 one),
+the normalised username (strip().lower()[:128], so " Operator" and "operator" share one count), and everyone
+(global). A scope locks when its failures inside its window reach its limit:
 
-A user lockout's level is the previous level + 1 when that username's previous
-lockout is still running or ended no more than 24 h ago, else 1, and it lasts
-min(base * 2 ** (level - 1), max): 900 s, 1800 s, 3600 s ... capped at 86,400 s.
-The 24 h memory runs from the end of the previous lockout, not its start, so a
-guesser who waits out a capped lockout and resumes stays capped; only a full quiet
-day after a lockout ends brings the next one back to 900 s. The global lockout is
-a fixed 600 s and never
-escalates: it locks the operator out too, so a longer one would only hand a
-guesser a longer denial of service.
+    scope    limit / window      first lockout   doubling, capped at
+    ip       5 / 15 min          60 s            1 h
+    net      20 / 15 min         300 s           1 h
+    user     10 / 15 min         60 s            15 min
+    global   50 / 10 min         600 s           600 s (fixed)
 
-A lockout spends the failures that set it: only failures after a scope's last
-lockout count toward its next one, so the first attempt after a lockout ends
-never re-locks at once. record_success deletes that username's failures and
-keeps its lockout row, so a success does not reset the backoff level.
+A lockout's level is the previous level + 1 when that scope's previous lockout is still running or ended no more
+than 24 h ago, else 1, and it lasts min(first * 2 ** (level - 1), cap). The user cap is 15 minutes, not a day: a
+guesser spread over many networks can only ever delay the operator, never lock them out (the old 24 h username
+lockout was finding S-1). A request without an address (no socket peer) is counted under user and global only.
 
-record_failure is one BEGIN IMMEDIATE transaction, so two processes on the file
-never both set the same lockout. on_lockout(scope, username, seconds) runs once
-per lockout set, after the transaction commits and outside it: scope "user" with
-the normalised username, or "global" with None.
+A known device skips all four. KnownDevices issues the mcp_device cookie (HttpOnly, Secure, SameSite=Strict,
+Path=/login, 90 days, stored hashed and bound to the user) to a browser that completes a full sign-in. That
+browser's password attempt for the same username is checked against the device alone: its failures count only
+there, and DEVICE_MAX_FAILURES of them in a row forget the device. So a stolen cookie is worth ten guesses, and
+the operator's own browser signs in through any lockout an attacker sets. The API's own password limiter has a
+separate bucket for it too (contract section 4: trusted_device).
+
+A lockout spends the failures that set it: only failures after a scope's last lockout count toward its next one,
+so the first attempt after a lockout ends never re-locks at once. record_success deletes that username's failures
+(and the device's) and keeps its lockout row, so a success does not reset the backoff level.
+
+record_failure is one BEGIN IMMEDIATE transaction, so two processes on the file never both set the same lockout.
+on_lockout(scope, key, seconds) runs once per lockout set, after the transaction commits and outside it: scope
+"ip", "net", "user" or "global", with the address, the network, the normalised username, or None.
 """
+import hmac
 import math
 import sqlite3
-from typing import Callable, Optional
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple
 
 from mcp_server.authdb import AuthDB
+from mcp_server.crypto import hash_token, new_token
+from mcp_server.exposure import network_of
 
 USERNAME_MAX_CHARS = 128
 LEVEL_MEMORY_S = 86_400
 FAILURE_RETENTION_S = 86_400
 GLOBAL_SCOPE = "global"
+SCOPES = ("ip", "net", "user", "global")
 _USER_SCOPE_PREFIX = "user:"  # keeps a username "global" off the global row
+_IP_SCOPE_PREFIX = "ip:"
+_NET_SCOPE_PREFIX = "net:"
+
+DEVICE_COOKIE = "mcp_device"
+DEVICE_COOKIE_PREFIX = "mcpdv_"
+DEVICE_TTL_S = 90 * 86_400
+DEVICE_MAX_FAILURES = 10
+MAX_DEVICES_PER_USER = 10
 
 
 def normalize_username(username: str) -> str:
@@ -48,73 +66,163 @@ def _user_scope(name: str) -> str:
     return _USER_SCOPE_PREFIX + name
 
 
+@dataclass(frozen=True)
+class ScopeLimit:
+    limit: int
+    window_s: int
+    first_s: int
+    cap_s: int
+
+
+DEFAULT_LIMITS = {
+    "ip": ScopeLimit(limit=5, window_s=900, first_s=60, cap_s=3_600),
+    "net": ScopeLimit(limit=20, window_s=900, first_s=300, cap_s=3_600),
+    "user": ScopeLimit(limit=10, window_s=900, first_s=60, cap_s=900),
+    "global": ScopeLimit(limit=50, window_s=600, first_s=600, cap_s=600),
+}
+
+
+class KnownDevices:
+    """The mcp_device cookie: a browser that finished a full sign-in, bound to the user it signed in."""
+
+    def __init__(self, db: AuthDB, *, clock, ttl_s: int = DEVICE_TTL_S) -> None:
+        self._db = db
+        self._clock = clock
+        self._ttl_s = ttl_s
+
+    def issue(self, user_id: str, username: str) -> str:
+        """A new device token for the user; the user's oldest devices beyond MAX_DEVICES_PER_USER go."""
+        token = new_token(DEVICE_COOKIE_PREFIX)
+        with self._db.tx() as conn:
+            now = self._clock()
+            conn.execute("INSERT INTO known_devices (token_hash, user_id, username, created_at, expires_at, "
+                         "last_used_at) VALUES (?, ?, ?, ?, ?, ?)",
+                         (hash_token(token), user_id, normalize_username(username), now, now + self._ttl_s, now))
+            conn.execute("DELETE FROM known_devices WHERE user_id = ? AND token_hash NOT IN (SELECT token_hash FROM "
+                         "known_devices WHERE user_id = ? ORDER BY created_at DESC LIMIT ?)",
+                         (user_id, user_id, MAX_DEVICES_PER_USER))
+        return token
+
+    def match(self, token: Optional[str], username: str) -> Optional[str]:
+        """The device's token hash when token is a live device of this username; else None."""
+        if not isinstance(token, str) or not token.startswith(DEVICE_COOKIE_PREFIX) or len(token) > 128:
+            return None
+        row = self._db.query_one("SELECT token_hash, username, expires_at FROM known_devices WHERE token_hash = ?",
+                                 (hash_token(token),))
+        if row is None or row["expires_at"] <= self._clock():
+            return None
+        if not hmac.compare_digest(row["username"].encode("utf-8"), normalize_username(username).encode("utf-8")):
+            return None
+        return row["token_hash"]
+
+    def touch(self, token_hash: str) -> None:
+        self._db.query("UPDATE known_devices SET last_used_at = ? WHERE token_hash = ?", (self._clock(), token_hash))
+
+    def forget(self, token_hash: str) -> None:
+        self._db.query("DELETE FROM known_devices WHERE token_hash = ?", (token_hash,))
+
+    def forget_user(self, user_id: str) -> int:
+        """Forget every device of the user (a re-enrolment); how many."""
+        with self._db.tx() as conn:
+            return conn.execute("DELETE FROM known_devices WHERE user_id = ?", (user_id,)).rowcount
+
+    def purge(self) -> None:
+        self._db.query("DELETE FROM known_devices WHERE expires_at < ?", (self._clock(),))
+
+
 class LoginThrottle:
     """Failure counts and lockouts on the auth store; see the module docstring for the rules."""
 
     def __init__(self, db: AuthDB, *, clock, on_lockout: Callable[[str, Optional[str], int], None],
-                 max_failures: int = 5, window_s: int = 900, base_lockout_s: int = 900, max_lockout_s: int = 86_400,
-                 global_max_failures: int = 20, global_window_s: int = 600, global_lockout_s: int = 600) -> None:
+                 limits: Optional[dict] = None, device_max_failures: int = DEVICE_MAX_FAILURES) -> None:
         self._db = db
         self._clock = clock
         self._on_lockout = on_lockout
-        self._max_failures = max_failures
-        self._window_s = window_s
-        self._base_lockout_s = base_lockout_s
-        self._max_lockout_s = max_lockout_s
-        self._global_max_failures = global_max_failures
-        self._global_window_s = global_window_s
-        self._global_lockout_s = global_lockout_s
+        self._limits = {**DEFAULT_LIMITS, **(limits or {})}
+        self._device_max_failures = device_max_failures
 
-    def check(self, username: str) -> Optional[int]:
-        """Whole seconds left on the username's lockout or the global one, whichever ends later; None if neither."""
+    def _scopes(self, name: str, ip: Optional[str]) -> List[Tuple[str, str, Optional[str], str, tuple]]:
+        """(kind, lockout row key, reported key, failure filter, its parameters) for every scope that applies."""
+        out = []
+        net = network_of(ip)
+        if ip is not None and net is not None:
+            out.append(("ip", _IP_SCOPE_PREFIX + ip, ip, " AND ip = ?", (ip,)))
+            out.append(("net", _NET_SCOPE_PREFIX + net, net, " AND net = ?", (net,)))
+        out.append(("user", _user_scope(name), name, " AND username = ?", (name,)))
+        out.append(("global", GLOBAL_SCOPE, None, "", ()))
+        return out
+
+    def check(self, username: str, *, ip: Optional[str] = None, device: Optional[str] = None) -> Optional[int]:
+        """Whole seconds left on the longest lockout that applies; None if none does, or for a known device."""
+        if device is not None:
+            return None
         now = self._clock()
-        rows = self._db.query("SELECT until FROM lockouts WHERE scope IN (?, ?)",
-                              (_user_scope(normalize_username(username)), GLOBAL_SCOPE))
+        keys = [key for _, key, _, _, _ in self._scopes(normalize_username(username), ip)]
+        rows = self._db.query(f"SELECT until FROM lockouts WHERE scope IN ({', '.join('?' * len(keys))})", keys)
         left = max((row["until"] - now for row in rows), default=0)
         return math.ceil(left) if left > 0 else None  # rounded up: never 0 while still locked
 
-    def record_failure(self, username: str, kind: str) -> Optional[int]:
-        """Count one failed step; the lockout seconds if it set a lockout (the longer, if it set both)."""
+    def record_failure(self, username: str, kind: str, *, ip: Optional[str] = None,
+                       device: Optional[str] = None) -> Optional[int]:
+        """Count one failed step; the longest lockout it set, in seconds, or None.
+
+        A known device's failure counts against the device alone; DEVICE_MAX_FAILURES in a row forget it.
+        """
         name = normalize_username(username)
+        if device is not None:
+            with self._db.tx() as conn:
+                now = self._clock()
+                conn.execute("INSERT INTO login_failures (username, kind, at, device) VALUES (?, ?, ?, ?)",
+                             (name, kind, now, device))
+                count = conn.execute("SELECT COUNT(*) FROM login_failures WHERE device = ?", (device,)).fetchone()[0]
+                if count >= self._device_max_failures:
+                    conn.execute("DELETE FROM known_devices WHERE token_hash = ?", (device,))
+                    conn.execute("DELETE FROM login_failures WHERE device = ?", (device,))
+            return None
         triggered = []
         with self._db.tx() as conn:
             now = self._clock()
-            conn.execute("INSERT INTO login_failures (username, kind, at) VALUES (?, ?, ?)", (name, kind, now))
-            seconds = self._maybe_lock(conn, now, _user_scope(name), " AND username = ?", (name,),
-                                       self._window_s, self._max_failures, self._user_lockout_s)
-            if seconds is not None:
-                triggered.append(("user", name, seconds))
-            seconds = self._maybe_lock(conn, now, GLOBAL_SCOPE, "", (), self._global_window_s,
-                                       self._global_max_failures, lambda level: self._global_lockout_s)
-            if seconds is not None:
-                triggered.append(("global", None, seconds))
-        for scope, who, seconds in triggered:
-            self._on_lockout(scope, who, seconds)
+            conn.execute("INSERT INTO login_failures (username, kind, at, ip, net) VALUES (?, ?, ?, ?, ?)",
+                         (name, kind, now, ip, network_of(ip)))
+            for scope, key, shown, where, params in self._scopes(name, ip):
+                seconds = self._maybe_lock(conn, now, key, where + " AND device IS NULL", params,
+                                           self._limits[scope])
+                if seconds is not None:
+                    triggered.append((scope, shown, seconds))
+        for scope, shown, seconds in triggered:
+            self._on_lockout(scope, shown, seconds)
         return max((seconds for _, _, seconds in triggered), default=None)
 
-    def record_success(self, username: str) -> None:
-        """Delete the username's failures; its lockout row, and so its backoff level, stays."""
+    def record_success(self, username: str, *, device: Optional[str] = None) -> None:
+        """Delete the username's failures (and the device's); its lockout row, and so its backoff level, stays."""
         with self._db.tx() as conn:
-            conn.execute("DELETE FROM login_failures WHERE username = ?", (normalize_username(username),))
+            conn.execute("DELETE FROM login_failures WHERE username = ? AND device IS NULL",
+                         (normalize_username(username),))
+            if device is not None:
+                conn.execute("DELETE FROM login_failures WHERE device = ?", (device,))
 
-    def active_lockouts(self) -> list[tuple[str, Optional[str], float]]:
-        """(scope "user" or "global", the normalised username or None, until) for each lockout still running."""
+    def active_lockouts(self) -> list:
+        """(scope, key, until) for each lockout still running: key the address, network, username or None."""
         rows = self._db.query("SELECT scope, until FROM lockouts WHERE until > ? ORDER BY until DESC",
                               (self._clock(),))
         out = []
         for row in rows:
-            if row["scope"] == GLOBAL_SCOPE:
+            scope = row["scope"]
+            if scope == GLOBAL_SCOPE:
                 out.append(("global", None, row["until"]))
-            elif row["scope"].startswith(_USER_SCOPE_PREFIX):
-                out.append(("user", row["scope"][len(_USER_SCOPE_PREFIX):], row["until"]))
+            else:
+                for kind, prefix in (("user", _USER_SCOPE_PREFIX), ("ip", _IP_SCOPE_PREFIX),
+                                     ("net", _NET_SCOPE_PREFIX)):
+                    if scope.startswith(prefix):
+                        out.append((kind, scope[len(prefix):], row["until"]))
+                        break
         return out
 
     def clear(self, username: Optional[str] = None) -> int:
         """Lift lockouts: one username's (its lockout and failures), or with None every lockout and failure.
 
-        The lockout rows go too, so the next lockout starts again at level 1.
-        Returns how many running lockouts were lifted. The operator's unlock
-        (review finding S-1): from the app's MCP settings or the admin CLI.
+        The lockout rows go too, so the next lockout starts again at level 1. Returns how many running lockouts
+        were lifted. The operator's unlock: from the app's MCP settings or the admin CLI.
         """
         with self._db.tx() as conn:
             now = self._clock()
@@ -131,6 +239,11 @@ class LoginThrottle:
             conn.execute("DELETE FROM login_failures WHERE username = ?", (name,))
             return lifted
 
+    def recent_failures(self, since_s: float = 3_600) -> int:
+        """How many failures were counted in the last since_s seconds (the app's sign-in feed)."""
+        row = self._db.query_one("SELECT COUNT(*) AS n FROM login_failures WHERE at > ?", (self._clock() - since_s,))
+        return row["n"]
+
     def purge(self) -> None:
         """Delete failures older than a day, and lockouts that ended over a day ago (they no longer raise a level)."""
         with self._db.tx() as conn:
@@ -138,25 +251,22 @@ class LoginThrottle:
             conn.execute("DELETE FROM login_failures WHERE at < ?", (now - FAILURE_RETENTION_S,))
             conn.execute("DELETE FROM lockouts WHERE until < ?", (now - LEVEL_MEMORY_S,))
 
-    def _user_lockout_s(self, level: int) -> int:
-        return min(self._base_lockout_s * 2 ** (level - 1), self._max_lockout_s)
-
-    def _maybe_lock(self, conn: sqlite3.Connection, now: float, scope: str, where: str, params: tuple,
-                    window_s: int, limit: int, duration: Callable[[int], int]) -> Optional[int]:
-        """Lock scope if limit failures matching where (a fixed clause, never caller text) fall in its window."""
-        prev = conn.execute("SELECT level, set_at, until FROM lockouts WHERE scope = ?", (scope,)).fetchone()
-        since = now - window_s if prev is None else max(now - window_s, prev["set_at"])
+    def _maybe_lock(self, conn: sqlite3.Connection, now: float, key: str, where: str, params: tuple,
+                    rule: ScopeLimit) -> Optional[int]:
+        """Lock key if rule.limit failures matching where (a fixed clause, never caller text) fall in its window."""
+        prev = conn.execute("SELECT level, set_at, until FROM lockouts WHERE scope = ?", (key,)).fetchone()
+        since = now - rule.window_s if prev is None else max(now - rule.window_s, prev["set_at"])
         count = conn.execute(f"SELECT COUNT(*) FROM login_failures WHERE at > ?{where}",
                              (since,) + params).fetchone()[0]
-        if count < limit:
+        if count < rule.limit:
             return None
         # Remembered from the previous lockout's end (negative while it still runs), so the cap holds.
         level = prev["level"] + 1 if prev is not None and now - prev["until"] <= LEVEL_MEMORY_S else 1
-        seconds = duration(level)
+        seconds = min(rule.first_s * 2 ** min(level - 1, 30), rule.cap_s)
         conn.execute(
             "INSERT INTO lockouts (scope, until, level, set_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT (scope) DO UPDATE SET "
             "until = excluded.until, level = excluded.level, set_at = excluded.set_at",
-            (scope, now + seconds, level, now),
+            (key, now + seconds, level, now),
         )
         return seconds

@@ -35,6 +35,7 @@ missing MCP_SERVICE_TOKEN or MCP_TOTP_ENC_KEY from the files the api generated
 in the shared secrets volume (MCP_SECRETS_DIR), read-only here.
 """
 import asyncio
+import json
 import logging
 import os
 import re
@@ -50,10 +51,17 @@ from mcp_server.audit import AuditSink
 from mcp_server.authdb import AuthDB
 from mcp_server.clients import ClientRegistry
 from mcp_server.config import Settings, SettingsError, load_settings, public_base_host, valid_registry_client_id
+from mcp_server.exposure import ExposurePolicy
+from mcp_server.passkeys import PasskeyService
 from mcp_server.sessions import SessionService
 from mcp_server.throttle import LoginThrottle, normalize_username
 
 POLL_S = 5.0
+# The app's sign-in feed: these events, newest first, with only these detail fields.
+FEED_EVENTS = ("login_ok", "login_failed", "passkey_failed", "totp_failed", "lockout", "session_started",
+               "enrolled", "refresh_reuse_revoked", "session_revoked")
+FEED_FIELDS = ("username", "ip", "client_id", "method", "reason", "scope", "seconds", "known_device", "public",
+               "user_agent", "session_id", "via")
 MIN_POLL_S = 1.0
 MAX_POLL_S = 60.0
 STALE_S = 15.0
@@ -184,8 +192,12 @@ class SettingsSync:
                  schema_hash: Callable[[], Optional[str]] = lambda: None, problems: Optional[List[str]] = None,
                  initial: Optional[Mapping[str, Any]] = None, monotonic: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-                 registry: Optional[ClientRegistry] = None) -> None:
+                 registry: Optional[ClientRegistry] = None, policy: Optional[ExposurePolicy] = None,
+                 passkeys: Optional[PasskeyService] = None) -> None:
         self._api = api
+        self._policy = policy
+        self._passkeys = passkeys
+        self._policy_problems: List[str] = []
         self._registry = registry
         # None: the environment this server was built from is unknown (a test's build_deps), so the
         # sign-in settings are not compared and nothing restarts.
@@ -255,6 +267,31 @@ class SettingsSync:
             out["client_last_used"] = self._sessions.last_used_by_client(MAX_REPORTED * 2)
         if self._registry is not None:
             out["registrations"] = self._registry.registrations()
+        if self._policy is not None:
+            out["exposure"] = self._policy.report()
+        if self._passkeys is not None:
+            out["rp_id"] = self._passkeys.rp_id
+            out["passkeys_by_rp_id"] = self._passkeys.count_by_rp_id()
+        if self._throttle is not None:
+            out["failures_last_hour"] = self._throttle.recent_failures()
+        out["recent_auth"] = self._recent_auth()
+        return out
+
+    def _recent_auth(self) -> List[dict]:
+        """The latest sign-in events, newest first, for the app's feed: who, from where, how; never a secret."""
+        rows = self._db.query(
+            f"SELECT at, event, detail FROM auth_events WHERE event IN ({', '.join('?' * len(FEED_EVENTS))}) "
+            "ORDER BY id DESC LIMIT ?", (*FEED_EVENTS, MAX_REPORTED))
+        out = []
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"]) if row["detail"] else {}
+            except ValueError:
+                detail = {}
+            if not isinstance(detail, dict):
+                detail = {}
+            out.append({"at": row["at"], "event": row["event"],
+                        **{key: detail.get(key) for key in FEED_FIELDS if detail.get(key) is not None}})
         return out
 
     async def tick(self) -> bool:
@@ -311,6 +348,12 @@ class SettingsSync:
                 self._restart_requested = True
                 logger.warning("The sign-in settings saved in the app differ from the ones this server runs; "
                                "restarting to apply them.")
+        if self._policy is not None:
+            problems = self._policy.update(body.get("policy"))
+            if problems != self._policy_problems and problems:
+                logger.warning("The app's MCP exposure settings have values this server cannot use (%s); their "
+                               "fallbacks apply.", ", ".join(problems))
+            self._policy_problems = problems
         if enabled != self._enabled:
             logger.info("MCP turned %s in the app's settings.", "on" if enabled else "off")
         self._enabled = enabled
@@ -350,8 +393,22 @@ class SettingsSync:
                     or not isinstance(token_hash, str) or not _SHA256.fullmatch(token_hash)
                     or isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))):
                 return False, "Malformed enrollment"
-            add_enrollment(self._db, username.strip(), token_hash, clock=self._clock, expires_at=expires_at)
+            add_enrollment(self._db, username.strip(), token_hash, clock=self._clock, expires_at=expires_at,
+                           phone_approval=args.get("approval") is True)
             return True, "Enrollment link ready"
+        if kind == "approve_enrollment":
+            # The operator approved this link's re-enrolment on the phone (Face ID, signed by an approval device).
+            token_hash = args.get("token_hash")
+            if not isinstance(token_hash, str) or not _SHA256.fullmatch(token_hash):
+                return False, "Malformed enrollment"
+            now = self._clock()
+            with self._db.tx() as conn:
+                updated = conn.execute(
+                    "UPDATE enrollments SET stepped_up_at = ?, stepup_via = 'phone' WHERE token_hash = ? "
+                    "AND completed_at IS NULL AND expires_at > ? AND stepped_up_at IS NULL "
+                    "AND stepup_via = 'phone_offered'",
+                    (now, token_hash, now)).rowcount
+            return (True, "Enrollment approved") if updated else (False, "No open enrollment has that link")
         if kind == "revoke_session":
             prefix = args.get("session_id")
             if not isinstance(prefix, str) or not _HEX.fullmatch(prefix):

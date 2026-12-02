@@ -147,7 +147,7 @@ def test_register_sends_discord_alert(store, human, notify_mock):
     kwargs = notify_mock.call_args.kwargs
     assert "iPhone" in kwargs["body"] and "operator" in kwargs["body"]
     assert kwargs == {
-        "category": "other", "instance_id": "mcp", "title": "MCP approval device registered",
+        "category": "mcp_security", "instance_id": "mcp", "title": "MCP approval device registered",
         "discord_channel": "notifications",
         "body": (f"MCP APPROVAL DEVICE registered: 'iPhone' for operator; it can approve from "
                  f"{iso_utc(T0 + timedelta(seconds=600))}. If this was not you, revoke it in Settings now."),

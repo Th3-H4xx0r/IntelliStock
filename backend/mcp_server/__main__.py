@@ -73,6 +73,11 @@ def fetch_startup_answer(env) -> "dict | None":
         return None
 
 
+LIMIT_CONCURRENCY = 64          # connections and tasks at once; beyond it uvicorn answers 503
+KEEP_ALIVE_S = 5
+MAX_REQUEST_HEAD_BYTES = 16_384
+
+
 def main() -> None:
     _quiet_http_client_logs()
     base_env = with_secret_files(os.environ)
@@ -96,8 +101,14 @@ def main() -> None:
         logging.basicConfig(level=_LEVELS[settings.log_level], format=LOG_FORMAT)
         app = build_app(build_deps(settings, base_env=base_env, initial_sync=answer, on_restart=on_restart))
         log_level = settings.log_level
+    # proxy_headers stays off: the client's address comes from exposure.client_ip, which reads a forwarding
+    # header only from a trusted proxy. The limits bound what one client can hold: connections at once,
+    # an idle keep-alive, and the size of an unfinished request head (slow headers are the proxy's to cut).
     server = uvicorn.Server(uvicorn.Config(app, host=LISTEN_HOST, port=PORT, proxy_headers=False,
-                                           server_header=False, access_log=False, log_level=log_level))
+                                           server_header=False, date_header=False, access_log=False,
+                                           log_level=log_level, limit_concurrency=LIMIT_CONCURRENCY,
+                                           timeout_keep_alive=KEEP_ALIVE_S,
+                                           h11_max_incomplete_event_size=MAX_REQUEST_HEAD_BYTES))
     server_box["server"] = server
     server.run()
     if restart["asked"]:

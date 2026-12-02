@@ -301,7 +301,12 @@ async def test_password_then_passkey_returns_code_redirect(browser, deps, settin
     assert token.status_code == 200, token.text
     assert token.json()["refresh_token"].startswith("mcprt_")
     assert _events(db)[-1] == ("login_ok", {"method": "passkey", "tailnet_user": "operator@github", "user_id": USER,
-                                            "username": "operator"})
+                                            "username": "operator", "client_id": "jarvis", "ip": "127.0.0.1",
+                                            "known_device": False, "public": False,
+                                            "user_agent": response.request.headers["user-agent"]})
+    # A full sign-in makes this browser a known device of the user (throttle.KnownDevices).
+    assert "mcp_device=mcpdv_" in response.headers["set-cookie"]
+    assert "Path=/login" in response.headers["set-cookie"] and "HttpOnly" in response.headers["set-cookie"]
     assert _failures(db) == []  # a completed sign-in clears the failed password before it
 
 
@@ -317,8 +322,9 @@ async def test_password_then_totp(browser, deps, settings, enrolled, clock, db):
     assert query["state"] == STATE
     assert query["code"].startswith("mcpac_")
     assert (await _exchange(browser, settings, query["code"], verifier)).status_code == 200
-    assert _events(db)[-1] == ("login_ok", {"method": "totp", "tailnet_user": None, "user_id": USER,
-                                            "username": "operator"})
+    event, detail = _events(db)[-1]
+    assert (event, detail["method"], detail["tailnet_user"], detail["user_id"], detail["username"]) == (
+        "login_ok", "totp", None, USER, "operator")
 
     # The code's step is spent: the same code does not sign in again.
     txn_id, _ = await _past_password(browser, settings)
@@ -326,7 +332,7 @@ async def test_password_then_totp(browser, deps, settings, enrolled, clock, db):
     assert again.status_code == 401
     assert FAILED in again.text
     assert 'name="code"' in again.text  # the second-factor page again, for another try
-    assert _events(db)[-1] == ("totp_failed", {"user_id": USER, "username": "operator"})
+    assert _events(db)[-1] == ("totp_failed", {"ip": "127.0.0.1", "user_id": USER, "username": "operator"})
     assert _failures(db) == [("operator", "totp")]
     assert deps.provider.get_txn(txn_id).attempts == 1
 
@@ -340,7 +346,8 @@ async def test_wrong_password_generic_message_and_audit(browser, deps, settings,
     assert 'value="operator"' in response.text and 'name="password"' in response.text  # the form again
     txn = deps.provider.get_txn(txn_id)
     assert (txn.stage, txn.attempts, txn.user_id) == ("password", 1, None)
-    assert _events(db) == [("login_failed", {"reason": "invalid", "username": "operator"})]
+    assert _events(db) == [("login_failed", {"ip": "127.0.0.1", "known_device": False, "reason": "invalid",
+                                              "username": "operator"})]
     assert _failures(db) == [("operator", "password")]
 
 
@@ -355,8 +362,10 @@ async def test_unenrolled_user_same_generic_message(browser, deps, settings, enr
             == unenrolled.text.replace(second_txn, "TXN").replace("newbie", "NAME"))
     assert FAILED in unenrolled.text
     assert deps.provider.get_txn(second_txn).stage == "password"
-    assert _events(db) == [("login_failed", {"reason": "invalid", "username": "operator"}),
-                           ("login_failed", {"reason": "not_enrolled", "username": "newbie"})]
+    assert _events(db) == [("login_failed", {"ip": "127.0.0.1", "known_device": False, "reason": "invalid",
+                                              "username": "operator"}),
+                           ("login_failed", {"ip": "127.0.0.1", "known_device": False, "reason": "not_enrolled",
+                                             "username": "newbie"})]
     assert _failures(db) == [("operator", "password"), ("newbie", "password")]
 
 
@@ -430,8 +439,9 @@ async def test_txn_dies_after_5_failures(browser, deps, settings, enrolled, cloc
     assert fifth.status_code == 401
     assert fifth.json() == {"error": FAILED}
     assert deps.provider.get_txn(txn_id) is None
+    # The fifth failure from one address also locks that address (throttle: ip scope).
     assert [event for event, _ in _events(db)] == ["login_failed", "login_failed", "totp_failed", "totp_failed",
-                                                   "passkey_failed"]
+                                                   "lockout", "passkey_failed"]
 
     response = await _totp(browser, settings, txn_id, _code(secret, clock))
     assert response.status_code == 400
@@ -445,7 +455,8 @@ async def test_lockout_after_5_password_failures(browser, deps, settings, enroll
     for _ in range(5):
         assert (await _password(browser, settings, txn_id, password="guess")).status_code == 401
     lockouts = [detail for event, detail in _events(db) if event == "lockout"]
-    assert lockouts == [{"scope": "user", "seconds": 900, "username": "operator"}]
+    # Five from one address lock the address for a minute (finding S-1: no long lockout of the user).
+    assert lockouts == [{"scope": "ip", "seconds": 60, "username": "127.0.0.1"}]
     alerts = [record.getMessage() for record in caplog.records
               if record.name == "mcp_server.audit" and record.levelno == logging.WARNING]
     assert alerts == ["mcp auth alert: lockout " + json.dumps(lockouts[0], sort_keys=True)]
@@ -454,7 +465,7 @@ async def test_lockout_after_5_password_failures(browser, deps, settings, enroll
     txn_id, _ = await _open(browser, settings)
     response = await _password(browser, settings, txn_id)
     assert response.status_code == 429
-    assert "Too many attempts. Try again in 15 min." in response.text
+    assert "Too many attempts. Try again in 1 min." in response.text
     assert _verify_calls(fake) == 5
     txn = deps.provider.get_txn(txn_id)
     assert (txn.stage, txn.attempts) == ("password", 0)
@@ -469,7 +480,7 @@ async def test_right_password_does_not_reset_failures(browser, deps, settings, e
     txn_id, _ = await _past_password(browser, settings)
     assert (await _totp(browser, settings, txn_id, _wrong_code(secret, clock))).status_code == 401
     assert [detail for event, detail in _events(db) if event == "lockout"] == [
-        {"scope": "user", "seconds": 900, "username": "operator"}]
+        {"scope": "ip", "seconds": 60, "username": "127.0.0.1"}]
     assert (await _totp(browser, settings, txn_id, _code(secret, clock))).status_code == 429
     assert _last_step(db) == 0
 
@@ -477,14 +488,14 @@ async def test_right_password_does_not_reset_failures(browser, deps, settings, e
 async def test_throttle_checked_before_second_factor(browser, deps, settings, enrolled, clock, db):
     _, secret = enrolled
     txn_id, _ = await _past_password(browser, settings)
-    for _ in range(5):  # guesses at operator's password from elsewhere lock the user
+    for _ in range(10):  # guesses at operator's password from elsewhere lock the user (softly)
         deps.throttle.record_failure("operator", "password")
     response = await _totp(browser, settings, txn_id, _code(secret, clock))
     assert response.status_code == 429
-    assert "Too many attempts. Try again in 15 min." in response.text
+    assert "Too many attempts. Try again in 1 min." in response.text
     options = await _options(browser, settings, txn_id)
     assert options.status_code == 429
-    assert options.json() == {"error": "Too many attempts. Try again in 15 min."}
+    assert options.json() == {"error": "Too many attempts. Try again in 1 min."}
     assert _last_step(db) == 0
     txn = deps.provider.get_txn(txn_id)
     assert (txn.attempts, txn.webauthn_challenge) == (0, None)
@@ -705,13 +716,13 @@ async def test_concurrent_password_guesses_cannot_outrun_the_lockout(app, browse
     assert slow.max_in_flight == 1  # one username's attempts run one at a time
     assert _failures(db) == [("operator", "password")] * 5
     assert [detail for event, detail in _events(db) if event == "lockout"] == [
-        {"scope": "user", "seconds": 900, "username": "operator"}]
+        {"scope": "ip", "seconds": 60, "username": "127.0.0.1"}]
 
     # The right password after the lockout gets the lockout answer, and the API never sees it.
     txn_id, _ = await _open(browser, settings)
     response = await _password(browser, settings, txn_id)
     assert response.status_code == 429
-    assert "Too many attempts. Try again in 15 min." in response.text
+    assert "Too many attempts. Try again in 1 min." in response.text
     assert len(slow.calls) == 5
 
 

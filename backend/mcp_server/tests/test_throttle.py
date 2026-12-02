@@ -1,9 +1,15 @@
-"""Login throttling: per-username lockouts with doubling backoff, the global burst lockout, expiry, purge."""
+"""Login throttling (finding S-1): layered ip / net / user / global limits, soft caps, known devices."""
 import pytest
 
 from conftest import FakeClock
 from mcp_server.authdb import AuthDB
-from mcp_server.throttle import LoginThrottle, normalize_username
+from mcp_server.throttle import (
+    DEFAULT_LIMITS,
+    DEVICE_MAX_FAILURES,
+    KnownDevices,
+    LoginThrottle,
+    normalize_username,
+)
 
 START = 1_800_000_000.0
 DAY = 86_400
@@ -23,7 +29,7 @@ def db(settings):
 
 @pytest.fixture
 def lockouts():
-    """Every (scope, username, seconds) the throttle reported, in order."""
+    """Every (scope, key, seconds) the throttle reported, in order."""
     return []
 
 
@@ -36,179 +42,200 @@ def throttle(db, clock, lockouts):
     return _throttle(db, clock, lockouts)
 
 
-def _fail(throttle, username, times, kind="password"):
-    """record_failure `times` times; what each call returned."""
-    return [throttle.record_failure(username, kind) for _ in range(times)]
+@pytest.fixture
+def devices(db, clock):
+    return KnownDevices(db, clock=clock)
 
 
 def _rows(db, table):
     return db.query_one(f"SELECT COUNT(*) AS n FROM {table}")["n"]
 
 
-def test_five_failures_lock_user_for_900s(throttle, clock, lockouts):
-    # Every kind of failed step counts toward the same five.
+def test_five_failures_from_one_address_lock_that_address_for_60s(throttle, clock, lockouts):
     for kind in ("password", "password", "passkey", "totp"):
-        assert throttle.record_failure("operator", kind) is None
+        assert throttle.record_failure("operator", kind, ip="203.0.113.9") is None
+    assert throttle.check("operator", ip="203.0.113.9") is None
+    assert throttle.record_failure("operator", "password", ip="203.0.113.9") == 60
+    assert lockouts == [("ip", "203.0.113.9", 60)]
+    assert throttle.check("operator", ip="203.0.113.9") == 60
+    # Another address in another network is not locked, and neither is the user.
+    assert throttle.check("operator", ip="198.51.100.7") is None
     assert throttle.check("operator") is None
-    assert lockouts == []
-    assert throttle.record_failure("operator", "password") == 900
-    assert lockouts == [("user", "operator", 900)]
-    assert throttle.check("operator") == 900
-    assert throttle.check("someone-else") is None  # a user lockout locks that user only
-    clock.advance(899.5)
-    assert throttle.check("operator") == 1  # rounded up: never 0 while still locked
+    clock.advance(59.5)
+    assert throttle.check("operator", ip="203.0.113.9") == 1  # rounded up: never 0 while still locked
     clock.advance(0.5)
-    assert throttle.check("operator") is None
+    assert throttle.check("operator", ip="203.0.113.9") is None
 
 
-def test_lockout_escalates_doubling_capped_86400(throttle, clock, lockouts):
-    # A month of real timing: the guesser waits each lockout out, comes back three minutes after it
-    # ends and spaces five guesses 20 s apart. The level climbs to the cap and then stays there.
+def test_address_lockout_doubles_and_caps_at_an_hour(throttle, clock, lockouts):
     seen = []
-    while clock() < START + 30 * DAY:
-        for _ in range(4):
-            assert throttle.record_failure("operator", "password") is None
-            clock.advance(20)
-        seconds = throttle.record_failure("operator", "password")
-        assert throttle.check("operator") == seconds
-        seen.append(seconds)
-        clock.advance(seconds + 180)
-    assert seen[:8] == [900, 1800, 3600, 7200, 14400, 28800, 57600, 86400]
-    assert seen[8:] == [86400] * (len(seen) - 8)
-    assert len(seen) == 36  # 180 guesses in 30 days
-    assert lockouts == [("user", "operator", seconds) for seconds in seen]
+    for _ in range(12):
+        for _ in range(5):
+            throttle.record_failure("x", "password", ip="203.0.113.9")
+        seen.append(throttle.check("x", ip="203.0.113.9"))
+        clock.advance(seen[-1] + 1)
+    ip_seconds = [seconds for scope, _, seconds in lockouts if scope == "ip"]
+    assert ip_seconds[:7] == [60, 120, 240, 480, 960, 1920, 3600]
+    assert max(ip_seconds) == 3600
 
 
-def test_level_memory_runs_from_the_end_of_the_last_lockout(throttle, clock):
-    assert _fail(throttle, "operator", 5)[-1] == 900
-    clock.advance(900 + DAY - 60)  # quiet for just under 24 h after it ended: remembered
-    assert _fail(throttle, "operator", 5)[-1] == 1800
-    clock.advance(1800 + DAY + 60)  # quiet for just over 24 h after it ended: forgotten
-    assert _fail(throttle, "operator", 5)[-1] == 900
+def test_a_network_locks_after_twenty_failures_across_its_addresses(throttle, lockouts):
+    for i in range(20):
+        throttle.record_failure("operator", "password", ip=f"203.0.113.{10 + (i % 4) * 10 + i // 4}")
+    nets = [event for event in lockouts if event[0] == "net"]
+    assert nets == [("net", "203.0.113.0/24", 300)]
+    assert throttle.check("someone", ip="203.0.113.250") == 300   # a fresh address in the same /24
+    assert throttle.check("someone", ip="203.0.114.1") is None
 
 
-def test_failures_during_a_lockout_escalate_it(throttle, clock, lockouts):
-    # The second-factor page records failures without checking first, so they can land mid-lockout.
-    assert _fail(throttle, "operator", 5)[-1] == 900
-    clock.advance(100)
-    assert _fail(throttle, "operator", 5)[-1] == 1800
-    assert throttle.check("operator") == 1800
+def test_ipv6_networks_are_64s(throttle, lockouts):
+    for i in range(20):
+        throttle.record_failure("operator", "password", ip=f"2001:db8:1:2::{i + 1:x}")
+    assert ("net", "2001:db8:1:2::/64", 300) in lockouts
+    assert throttle.check("x", ip="2001:db8:1:2:ffff::1") is not None
+    assert throttle.check("x", ip="2001:db8:1:3::1") is None
 
 
-def test_failures_before_a_lockout_do_not_count_again(db, clock, lockouts):
-    # A window longer than the lockout, so the five that set it are still inside it afterwards.
-    throttle = _throttle(db, clock, lockouts, window_s=3600)
-    assert _fail(throttle, "operator", 5)[-1] == 900
-    clock.advance(900)
-    assert _fail(throttle, "operator", 4) == [None] * 4  # the user gets a fresh five, not one
-    assert throttle.record_failure("operator", "password") == 1800
-    assert lockouts == [("user", "operator", 900), ("user", "operator", 1800)]
+def test_user_lockout_is_soft_and_capped_at_15_minutes(throttle, clock, lockouts):
+    """S-1: an attacker spread over many networks can delay the operator, never lock them out for long."""
+    worst = 0
+    for round_ in range(40):
+        for i in range(10):
+            throttle.record_failure("operator", "password", ip=f"10.{round_}.{i}.1")
+        left = throttle.check("operator", ip="192.0.2.1")
+        worst = max(worst, left or 0)
+        clock.advance((left or 0) + 1)
+    user_seconds = [seconds for scope, _, seconds in lockouts if scope == "user"]
+    assert user_seconds[:5] == [60, 120, 240, 480, 900]
+    assert worst == DEFAULT_LIMITS["user"].cap_s == 900
 
 
-def test_global_burst_locks_everyone_and_fires_callback(throttle, clock, lockouts):
-    for n in range(19):
-        assert throttle.record_failure(f"guess-{n}", "password") is None
-        clock.advance(30)  # 20 failures across 570 s: inside the 600 s window
-    assert throttle.check("anyone") is None
-    assert throttle.record_failure("guess-19", "password") == 600
-    assert lockouts == [("global", None, 600)]
-    assert throttle.check("anyone") == 600
-    assert throttle.check("operator") == 600
-    clock.advance(600)
-    assert throttle.check("anyone") is None
-    # The global lockout does not escalate: the next burst locks for 600 s again.
-    assert _fail(throttle, "guess-20", 1) == [None]
-    for n in range(21, 40):
-        throttle.record_failure(f"guess-{n}", "password")
-    assert lockouts == [("global", None, 600), ("global", None, 600)]
+def test_global_burst_locks_everyone_but_never_escalates(throttle, clock, lockouts):
+    for i in range(50):
+        throttle.record_failure(f"user{i}", "password", ip=f"10.{i}.0.1")
+    assert ("global", None, 600) in lockouts
+    assert throttle.check("anyone", ip="192.0.2.1") == 600
+    clock.advance(601)
+    for i in range(50):
+        throttle.record_failure(f"user{i}", "password", ip=f"10.{i}.1.1")
+    assert [event for event in lockouts if event[0] == "global"] == [("global", None, 600)] * 2
 
 
-def test_slow_failures_do_not_trip_the_global_lockout(throttle, clock, lockouts):
-    for n in range(20):
-        assert throttle.record_failure(f"guess-{n}", "password") is None
-        clock.advance(32)  # 20 failures across 608 s: never 20 inside one 600 s window
-    assert throttle.check("anyone") is None
-    assert lockouts == []
+def test_without_an_address_only_user_and_global_count(throttle, lockouts):
+    for _ in range(10):
+        throttle.record_failure("operator", "password")
+    assert lockouts == [("user", "operator", 60)]
 
 
-def test_one_failure_can_set_both_lockouts(throttle, clock, lockouts):
-    for n in range(15):
-        throttle.record_failure(f"guess-{n}", "password")
-    assert _fail(throttle, "operator", 4) == [None] * 4
-    assert throttle.record_failure("operator", "password") == 900  # the 20th overall and the user's 5th
-    assert lockouts == [("user", "operator", 900), ("global", None, 600)]
-    assert throttle.check("operator") == 900  # the longer of the two
-    assert throttle.check("anyone") == 600
+def test_a_known_device_skips_every_lockout(throttle, devices, lockouts):
+    token = devices.issue("u-1", "Operator")
+    device = devices.match(token, " operator ")
+    assert device is not None
+    for i in range(60):
+        throttle.record_failure(f"x{i}", "password", ip="203.0.113.9")
+    assert throttle.check("operator", ip="203.0.113.9") is not None
+    assert throttle.check("operator", ip="203.0.113.9", device=device) is None
 
 
-def test_success_clears_failures(throttle, clock, lockouts):
-    _fail(throttle, "operator", 4)
-    _fail(throttle, "other", 4)
-    throttle.record_success(" Operator ")
-    assert _fail(throttle, "operator", 4) == [None] * 4  # the count started over
-    assert throttle.record_failure("other", "password") == 900  # another user's count is untouched
-    assert throttle.record_failure("operator", "password") == 900
-    # A success keeps the lockout history: the next lockout is still the next level.
-    clock.advance(900)
+def test_a_device_cookie_is_bound_to_its_user(devices):
+    token = devices.issue("u-1", "operator")
+    assert devices.match(token, "operator") is not None
+    assert devices.match(token, "someone-else") is None
+    assert devices.match("mcpdv_" + "x" * 40, "operator") is None
+    assert devices.match(None, "operator") is None
+
+
+def test_device_expires(devices, clock):
+    token = devices.issue("u-1", "operator")
+    clock.advance(91 * DAY)
+    assert devices.match(token, "operator") is None
+
+
+def test_ten_device_failures_forget_the_device(throttle, devices, db, lockouts):
+    token = devices.issue("u-1", "operator")
+    device = devices.match(token, "operator")
+    for _ in range(DEVICE_MAX_FAILURES - 1):
+        assert throttle.record_failure("operator", "password", ip="203.0.113.9", device=device) is None
+    assert devices.match(token, "operator") is not None
+    throttle.record_failure("operator", "password", ip="203.0.113.9", device=device)
+    assert devices.match(token, "operator") is None
+    assert lockouts == []   # a device's failures never lock anyone else
+
+
+def test_device_success_resets_its_count(throttle, devices):
+    token = devices.issue("u-1", "operator")
+    device = devices.match(token, "operator")
+    for _ in range(DEVICE_MAX_FAILURES - 1):
+        throttle.record_failure("operator", "password", device=device)
+    throttle.record_success("operator", device=device)
+    for _ in range(DEVICE_MAX_FAILURES - 1):
+        throttle.record_failure("operator", "password", device=device)
+    assert devices.match(token, "operator") is not None
+
+
+def test_a_user_keeps_at_most_ten_devices(devices, db, clock):
+    tokens = []
+    for _ in range(12):
+        tokens.append(devices.issue("u-1", "operator"))
+        clock.advance(1)
+    assert _rows(db, "known_devices") == 10
+    assert devices.match(tokens[0], "operator") is None
+    assert devices.match(tokens[-1], "operator") is not None
+
+
+def test_failures_before_a_lockout_do_not_count_again(throttle, clock, lockouts):
+    for _ in range(5):
+        throttle.record_failure("operator", "password", ip="203.0.113.9")
+    clock.advance(61)
+    assert throttle.record_failure("operator", "password", ip="203.0.113.9") is None
+
+
+def test_success_clears_the_users_failures_but_keeps_the_level(throttle, clock, lockouts):
+    for _ in range(9):
+        throttle.record_failure("operator", "password")
     throttle.record_success("operator")
-    assert _fail(throttle, "operator", 5)[-1] == 1800
+    assert throttle.record_failure("operator", "password") is None
 
 
-def test_failures_expire_after_window(throttle, clock, lockouts):
-    _fail(throttle, "alice", 4)
-    _fail(throttle, "bob", 4)
-    clock.advance(899)
-    assert throttle.record_failure("alice", "password") == 900  # 899 s old: still counted
-    clock.advance(2)  # bob's four are now 901 s old
-    assert throttle.record_failure("bob", "password") is None
-    assert throttle.check("bob") is None
-    assert lockouts == [("user", "alice", 900)]
+def test_failures_expire_after_window(throttle, clock):
+    for _ in range(4):
+        throttle.record_failure("operator", "password", ip="203.0.113.9")
+    clock.advance(901)
+    assert throttle.record_failure("operator", "password", ip="203.0.113.9") is None
 
 
 def test_username_normalized(throttle, lockouts):
-    for typed in (" Operator", "OPERATOR ", "\toperator\n", "OpErAtOr", "operator"):
-        throttle.record_failure(typed, "password")
-    assert lockouts == [("user", "operator", 900)]
-    assert throttle.check("  OPERATOR  ") == 900
-    assert normalize_username("  Ab C ") == "ab c"
-    # Cut to 128 characters after stripping and lower-casing.
-    stem = "x" * 128
-    assert normalize_username("  " + stem.upper() + "TAIL") == stem
-    _fail(throttle, stem + "a", 4)
-    assert throttle.record_failure(stem.upper() + "b", "password") == 900
-    assert throttle.check(stem) == 900
+    for name in (" Operator", "OPERATOR", "operator ") * 4:
+        throttle.record_failure(name, "password")
+    assert ("user", "operator", 60) in lockouts
+    assert normalize_username("  A" * 100) == ("  a" * 100).strip()[:128]
 
 
 def test_user_named_global_does_not_lock_everyone(throttle, lockouts):
-    assert _fail(throttle, "Global", 5)[-1] == 900
-    assert lockouts == [("user", "global", 900)]
-    assert throttle.check("global") == 900
-    assert throttle.check("anyone") is None
+    for _ in range(10):
+        throttle.record_failure("global", "password")
+    assert lockouts == [("user", "global", 60)]
+    assert throttle.check("operator") is None
 
 
-def test_purge_drops_day_old_failures(throttle, db, clock):
-    _fail(throttle, "operator", 4)
-    clock.advance(DAY - 1)
+def test_active_lockouts_and_clear(throttle):
+    for _ in range(5):
+        throttle.record_failure("operator", "password", ip="203.0.113.9")
+    for _ in range(5):
+        throttle.record_failure("operator", "password")
+    kinds = sorted(scope for scope, _, _ in throttle.active_lockouts())
+    assert kinds == ["ip", "user"]
+    assert throttle.clear() == 2
+    assert throttle.active_lockouts() == []
+
+
+def test_purge_keeps_lockouts_that_still_matter(throttle, clock, db):
+    for _ in range(5):
+        throttle.record_failure("operator", "password", ip="203.0.113.9")
+    clock.advance(DAY - 100)
     throttle.purge()
-    assert _rows(db, "login_failures") == 4
-    clock.advance(2)
+    assert _rows(db, "lockouts") == 1   # it ended under a day ago: it still raises the next level
+    clock.advance(200 + 60)
     throttle.purge()
-    assert _rows(db, "login_failures") == 0
-
-
-def test_purge_keeps_lockouts_that_still_matter(db, clock, lockouts):
-    throttle = _throttle(db, clock, lockouts)
-    _fail(throttle, "operator", 5)
-    clock.advance(900 + DAY - 1)
-    throttle.purge()  # ended just under a day ago: still raises the next level
-    assert _rows(db, "lockouts") == 1
-    assert _fail(throttle, "operator", 5)[-1] == 1800
-    clock.advance(1800 + DAY + 1)
-    throttle.purge()  # ended over a day ago: forgotten
     assert _rows(db, "lockouts") == 0
-    # A lockout longer than a day is kept while it runs, however old it is.
-    long_throttle = _throttle(db, clock, lockouts, base_lockout_s=2 * DAY, max_lockout_s=2 * DAY)
-    assert _fail(long_throttle, "operator", 5)[-1] == 2 * DAY
-    clock.advance(DAY + 1)
-    long_throttle.purge()
-    assert long_throttle.check("operator") == DAY - 1
+    assert _rows(db, "login_failures") == 0

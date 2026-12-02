@@ -80,12 +80,14 @@ def create_enrollment(db: AuthDB, settings: Settings, username: str, *, clock,
     if not username.strip():
         raise ValueError("username must not be empty")
     token = new_token(ENROLL_TOKEN_PREFIX)
-    expires_at = add_enrollment(db, username, hash_token(token), clock=clock, ttl_s=ttl_s)
+    # Whoever runs the CLI holds the host, so a re-enrolment from it needs no step-up (enroll.py).
+    expires_at = add_enrollment(db, username, hash_token(token), clock=clock, ttl_s=ttl_s, preapproved=True)
     return f"{settings.public_base}/enroll?t={token}", expires_at
 
 
 def add_enrollment(db: AuthDB, username: str, token_hash: str, *, clock, ttl_s: int = ENROLL_TTL_S,
-                   expires_at: Optional[float] = None) -> float:
+                   expires_at: Optional[float] = None, preapproved: bool = False,
+                   phone_approval: bool = False) -> float:
     """Store a single-use enrollment under token_hash; its expires_at.
 
     create_enrollment's store step, also used for a link the operator made in
@@ -93,7 +95,9 @@ def add_enrollment(db: AuthDB, username: str, token_hash: str, *, clock, ttl_s: 
     runs out at expires_at when given, never later than ttl_s from now. Every
     other enrollment of the same username that has not completed is deleted in
     the same transaction. A token_hash already stored is left as it is (the
-    same command delivered twice).
+    same command delivered twice). preapproved: no step-up on re-enrolment (the
+    CLI's links); phone_approval: the API sent a phone approval for this link,
+    which the step-up page then offers.
     """
     if not username.strip():
         raise ValueError("username must not be empty")
@@ -108,8 +112,10 @@ def add_enrollment(db: AuthDB, username: str, token_hash: str, *, clock, ttl_s: 
             if normalize_username(row["username"] or "") == name:
                 conn.execute("DELETE FROM enrollments WHERE token_hash = ?", (row["token_hash"],))
         conn.execute(
-            "INSERT INTO enrollments (token_hash, username, created_at, expires_at, stage) VALUES (?, ?, ?, ?, ?)",
-            (token_hash, username, now, until, ENROLL_FIRST_STAGE),
+            "INSERT INTO enrollments (token_hash, username, created_at, expires_at, stage, preapproved, stepup_via) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (token_hash, username, now, until, ENROLL_FIRST_STAGE, 1 if preapproved else 0,
+             "phone_offered" if phone_approval else None),
         )
     return until
 

@@ -82,6 +82,20 @@ class PathParamError(ValueError):
     """A path parameter is missing or would not stay one path segment."""
 
 
+_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def current_client_id() -> Optional[str]:
+    """The client id of the access token the current /mcp request carries; None outside one."""
+    try:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+    except ImportError:  # pragma: no cover - the SDK always ships it
+        return None
+    token = get_access_token()
+    client_id = getattr(token, "client_id", None)
+    return client_id if isinstance(client_id, str) and _CLIENT_ID_RE.fullmatch(client_id) else None
+
+
 def build_path(template: str, values: Mapping[str, Any]) -> str:
     """Fill each {name} with its value percent-encoded as a single segment.
 
@@ -179,6 +193,11 @@ class ApiClient:
         headers = {"X-MCP-Correlation-Id": correlation_id}
         if acting_user is not None:
             headers["X-MCP-Acting-User"] = acting_user
+            # The OAuth client whose token this call runs under, so the gate applies that client's tier
+            # (read, paper or full). The fixed CLIENT_HEADER_VALUE stays for calls outside a request.
+            client_id = current_client_id()
+            if client_id is not None:
+                headers["X-MCP-Client"] = client_id
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
         extra = {} if json_body is None else {"json": json_body}
@@ -221,10 +240,14 @@ class ApiClient:
         value = resp.body.get("mcp_schema_hash") if resp.status == 200 and isinstance(resp.body, dict) else None
         return value if isinstance(value, str) else None
 
-    async def verify_password(self, username: str, password: str) -> PasswordCheck:
+    async def verify_password(self, username: str, password: str, *, trusted_device: bool = False) -> PasswordCheck:
+        """Check a password with the API. trusted_device: the browser is a known device of this username
+        (throttle.KnownDevices), so the API charges its separate limiter bucket (contract section 4)."""
+        body: dict = {"username": username, "password": password}
+        if trusted_device:
+            body["trusted_device"] = True
         try:
-            resp = await self.request("POST", VERIFY_PASSWORD_PATH, acting_user=None,
-                                      json_body={"username": username, "password": password})
+            resp = await self.request("POST", VERIFY_PASSWORD_PATH, acting_user=None, json_body=body)
         except ApiUnavailable:
             return PasswordCheck("unavailable")
         if resp.status == 200 and isinstance(resp.body, dict):

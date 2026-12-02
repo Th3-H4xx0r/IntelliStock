@@ -53,15 +53,17 @@ from mcp_server.audit import AuditSink
 from mcp_server.authdb import AuthDB
 from mcp_server.clients import ClientRegistry
 from mcp_server.config import SCOPE, Settings
+from mcp_server.edge import EdgeMiddleware, RateLimitedMcp, SecurityHeadersMiddleware
 from mcp_server.enroll import enroll_routes
+from mcp_server.exposure import ExposurePolicy
 from mcp_server.login import login_routes
-from mcp_server.oauth_provider import DISABLED_FLAG, IntelliStockOAuthProvider, build_auth_routes
+from mcp_server.oauth_provider import DISABLED_FLAG, IntelliStockOAuthProvider, SessionStarted, build_auth_routes
 from mcp_server.pages import WebDeps, static_routes
 from mcp_server.passkeys import PasskeyService
 from mcp_server.schema_watcher import SchemaWatcher
 from mcp_server.sessions import ReuseEvent, SessionService
 from mcp_server.settings_sync import SettingsSync
-from mcp_server.throttle import LoginThrottle
+from mcp_server.throttle import KnownDevices, LoginThrottle
 from mcp_server.tokens import AccessTokenIssuer, McpTokenVerifier, SigningKeyring
 from mcp_server.tools import ToolRegistry, make_server
 from mcp_server.totp import TotpService
@@ -73,6 +75,9 @@ HOUSEKEEPING_INTERVAL_S = 60.0
 SYNC_AT_START_TIMEOUT_S = 12.0
 ENROLLMENT_RETENTION_S = 86_400
 MAX_LOGGED_HOSTS = 256  # distinct rejected Host values logged; a scanner could send endless new ones
+# One per-address lockout alert at most this often: an attacker rotating addresses would otherwise flood the
+# operator's Discord. Every lockout still lands in the audit store's log line.
+IP_LOCKOUT_ALERT_EVERY_S = 600.0
 # The kill switch covers every path that signs in, issues a token or runs a tool.
 DISABLED_PATHS = (MCP_PATH, "/authorize", "/token", "/register", "/login", "/enroll")
 
@@ -98,6 +103,8 @@ class Deps:
     clock: Callable[[], float]
     sync: SettingsSync
     clients: Optional[ClientRegistry] = None
+    policy: Optional[ExposurePolicy] = None
+    devices: Optional[KnownDevices] = None
 
     def disabled(self) -> bool:
         """True while the CLI kill switch is set or the app's settings do not say MCP is on."""
@@ -124,13 +131,35 @@ def build_deps(settings: Settings, *, clock: Callable[[], float] = time.time,
         audit.record("refresh_reuse_revoked", session_id=event.family_id, user_id=event.user_id,
                      username=None if row is None else row["username"], client_id=event.client_id)
 
-    def on_lockout(scope: str, username: Optional[str], seconds: int) -> None:
-        audit.record("lockout", scope=scope, username=username, seconds=seconds)
+    last_ip_alert = [float("-inf")]
 
+    def on_lockout(scope: str, key: Optional[str], seconds: int) -> None:
+        if scope == "ip":
+            if clock() - last_ip_alert[0] < IP_LOCKOUT_ALERT_EVERY_S:
+                logger.info("Sign-in lockout for one address (%s s); alert already sent recently.", seconds)
+                return
+            last_ip_alert[0] = clock()
+        if scope == "user":
+            audit.record("lockout", scope=scope, username=key, seconds=seconds)
+        elif scope in ("ip", "net"):
+            audit.record("lockout", scope=scope, username=None, ip=key, seconds=seconds)
+        else:
+            audit.record("lockout", scope=scope, username=None, seconds=seconds)
+
+    policy = ExposurePolicy(settings, base_env)
     keyring = SigningKeyring(db, settings.master_key, clock=clock)
     issuer = AccessTokenIssuer(keyring, settings, clock=clock)
-    sessions = SessionService(db, issuer, settings.master_key, clock=clock, on_reuse=on_reuse)
+    sessions = SessionService(db, issuer, settings.master_key, clock=clock, on_reuse=on_reuse,
+                              lifetimes=policy.lifetimes)
     throttle = LoginThrottle(db, clock=clock, on_lockout=on_lockout)
+    passkeys = PasskeyService(db, rp_id=settings.rp_id, origin=settings.public_origin, clock=clock)
+    passkeys.backfill_rp_id()
+
+    def on_session(started: SessionStarted) -> None:
+        row = db.query_one("SELECT username FROM users WHERE user_id = ?", (started.user_id,))
+        audit.record("session_started", session_id=started.family_id, user_id=started.user_id,
+                     username=None if row is None else row["username"], client_id=started.client_id,
+                     ip=started.client_ip, user_agent=started.user_agent, public=policy.is_public())
     registry = ToolRegistry(api)
     watcher = SchemaWatcher(api, registry.load, poll_s=settings.schema_poll_s)
     clients = ClientRegistry(settings, db, clock=clock)
@@ -140,7 +169,8 @@ def build_deps(settings: Settings, *, clock: Callable[[], float] = time.time,
 
     sync = SettingsSync(api, base_env=base_env, settings=settings, clock=clock,
                         on_restart=on_restart, db=db, sessions=sessions, throttle=throttle, audit=audit,
-                        schema_hash=schema_hash, initial=initial_sync, registry=clients)
+                        schema_hash=schema_hash, initial=initial_sync, registry=clients, policy=policy,
+                        passkeys=passkeys)
 
     def disabled() -> bool:
         return db.get_flag(DISABLED_FLAG) or not sync.enabled_now()
@@ -156,20 +186,23 @@ def build_deps(settings: Settings, *, clock: Callable[[], float] = time.time,
         verifier=verifier,
         throttle=throttle,
         totp=TotpService(db, settings.master_key, clock=clock),
-        passkeys=PasskeyService(db, rp_id=settings.rp_id, origin=settings.public_origin, clock=clock),
+        passkeys=passkeys,
         audit=audit,
         api=api,
         registry=registry,
         watcher=watcher,
         provider=IntelliStockOAuthProvider(settings, db, sessions, verifier, clock=clock, disabled=disabled,
-                                           registry=clients),
+                                           registry=clients, on_session=on_session),
         clock=clock,
         sync=sync,
         clients=clients,
+        policy=policy,
+        devices=KnownDevices(db, clock=clock),
     )
 
 
 async def healthz(request: Request) -> Response:
+    """Liveness only: no version, no settings, no state."""
     return JSONResponse({"ok": True})
 
 
@@ -233,6 +266,7 @@ async def housekeeping(deps: Deps) -> None:
         ("enrollments", lambda: _purge_enrollments(deps)),
         ("audit events", deps.audit.purge),
         ("client registrations", deps.provider.registry.purge),
+        ("known devices", deps.devices.purge if deps.devices is not None else (lambda: None)),
     )
     for name, step in steps:
         try:
@@ -251,7 +285,8 @@ async def _housekeeping_loop(deps: Deps) -> None:
 def _web_deps(deps: Deps) -> WebDeps:
     return WebDeps(settings=deps.settings, db=deps.db, provider=deps.provider, api=deps.api, throttle=deps.throttle,
                    totp=deps.totp, passkeys=deps.passkeys, audit=deps.audit, sessions=deps.sessions,
-                   clock=deps.clock, refresh_enrollments=deps.sync.sync_soon)
+                   clock=deps.clock, refresh_enrollments=deps.sync.sync_soon, policy=deps.policy,
+                   devices=deps.devices)
 
 
 def build_app(deps: Deps) -> Starlette:
@@ -271,12 +306,22 @@ def build_app(deps: Deps) -> Starlette:
         auth=AuthSettings(issuer_url=settings.issuer, resource_server_url=settings.resource_url,
                           required_scopes=[SCOPE]),
         token_verifier=deps.verifier,
-        custom_starlette_routes=(build_auth_routes(deps.provider, settings) + login_routes(web) + enroll_routes(web)
+        custom_starlette_routes=(build_auth_routes(deps.provider, settings,
+                                                   is_public=lambda request: web.policy.is_public(request.scope))
+                                 + login_routes(web) + enroll_routes(web)
                                  + static_routes() + [Route(HEALTHZ_PATH, healthz, methods=["GET"])]),
     )
-    # add_middleware puts each one outside the last: the Host check runs first, before the kill switch.
+    # Per-session and per-client limits on /mcp, inside the SDK's authentication (it sets scope["user"]).
+    for route in app.router.routes:
+        if getattr(route, "path", None) == MCP_PATH and hasattr(route, "app"):
+            route.app = RateLimitedMcp(route.app)
+    # add_middleware puts each one outside the last: the baseline headers wrap everything; then the Host
+    # check; then the edge (browser and public-exposure refusals, the /mcp address limit, the body deadline);
+    # then the kill switch.
     app.add_middleware(DisabledMiddleware, disabled=deps.disabled)
+    app.add_middleware(EdgeMiddleware, policy=web.policy)
     app.add_middleware(HostGuardMiddleware, allowed_hosts=settings.allowed_hosts)
+    app.add_middleware(SecurityHeadersMiddleware)
 
     sdk_lifespan = app.router.lifespan_context
 

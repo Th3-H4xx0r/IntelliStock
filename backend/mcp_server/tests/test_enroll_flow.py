@@ -401,8 +401,8 @@ async def test_full_enrollment_then_login_works(browser, deps, settings, device,
     row = _row(db, path)
     assert row["completed_at"] == clock()
     assert (row["pending_passkey"], row["pending_totp_enc"], row["webauthn_challenge"]) == (None, None, None)
-    assert _events(db) == [("enrolled", {"reenrolled": False, "sessions_revoked": 0, "user_id": USER,
-                                         "username": "operator"})]
+    assert _events(db) == [("enrolled", {"ip": "127.0.0.1", "reenrolled": False, "rp_id": "s7.tail.ts.net", "sessions_revoked": 0, "stepup": None,
+         "user_id": USER, "username": "operator"})]
 
     # A Task 11 sign-in with the new passkey reaches /token.
     token = await _sign_in(browser, settings, authenticator=device)
@@ -558,7 +558,8 @@ async def test_wrong_password_does_not_advance(browser, deps, settings, fake, db
     row = _row(db, path)
     assert (row["stage"], row["user_id"]) == ("password", None)
     assert _failures(db) == [("operator", "enroll_password")]
-    assert _events(db) == [("login_failed", {"reason": "invalid", "username": "operator", "via": "enroll"})]
+    assert _events(db) == [("login_failed", {"ip": "127.0.0.1", "reason": "invalid", "username": "operator",
+                                             "via": "enroll"})]
     assert (await _password(browser, settings, password="")).status_code == 401  # blank: counted, never sent
     assert _verify_calls(fake) == 1
 
@@ -577,12 +578,12 @@ async def test_concurrent_password_guesses_stop_at_lockout(browser, deps, settin
     assert (len(slow.calls), slow.max_in_flight) == (5, 1)
     assert _failures(db) == [("operator", "enroll_password")] * 5
     assert [detail for event, detail in _events(db) if event == "lockout"] == [
-        {"scope": "user", "seconds": 900, "username": "operator"}]
+        {"scope": "ip", "seconds": 60, "username": "127.0.0.1"}]
 
-    # The right password is refused unchecked while operator is locked out, here and on the sign-in page alike.
+    # The right password is refused unchecked while the address is locked out, here and on the sign-in page.
     response = await _password(browser, settings)
     assert response.status_code == 429
-    assert "Too many attempts. Try again in 15 min." in response.text
+    assert "Too many attempts. Try again in 1 min." in response.text
     assert (len(slow.calls), _row(db, path)["stage"]) == (5, "password")
 
 
@@ -680,8 +681,10 @@ async def test_reenroll_replaces_factors_and_revokes_sessions(browser, deps, set
                         (family_id,))["revoked_reason"] == "re-enrolled"
     assert deps.sessions.lookup(bystander.refresh_token) is not None  # another user's session is untouched
     assert [detail for event, detail in _events(db) if event == "enrolled"] == [
-        {"reenrolled": False, "sessions_revoked": 0, "user_id": USER, "username": "operator"},
-        {"reenrolled": True, "sessions_revoked": 1, "user_id": USER, "username": "operator"}]
+        {"ip": "127.0.0.1", "reenrolled": False, "rp_id": "s7.tail.ts.net", "sessions_revoked": 0, "stepup": None,
+         "user_id": USER, "username": "operator"},
+        {"ip": "127.0.0.1", "reenrolled": True, "rp_id": "s7.tail.ts.net", "sessions_revoked": 1, "stepup": None,
+         "user_id": USER, "username": "operator"}]
 
     # The old passkey no longer signs in, even offered by the device that still holds it.
     txn_id, _ = await _past_login_password(browser, settings)
@@ -863,4 +866,5 @@ async def test_username_taken_by_a_stale_user_id_is_replaced(browser, deps, sett
     assert deps.sessions.lookup(stale.refresh_token) is None  # the stale account's session is revoked with it
     assert deps.sessions.lookup(bystander.refresh_token) is not None
     assert [detail for event, detail in _events(db) if event == "enrolled"] == [
-        {"reenrolled": False, "sessions_revoked": 1, "user_id": USER, "username": "operator"}]
+        {"ip": "127.0.0.1", "reenrolled": False, "rp_id": "s7.tail.ts.net", "sessions_revoked": 1, "stepup": None,
+         "user_id": USER, "username": "operator"}]

@@ -37,6 +37,7 @@ import hashlib
 import logging
 import re
 import secrets
+import threading
 from collections.abc import Callable
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request
@@ -45,6 +46,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
+import apns_sender
 import auth_utils
 import mcp_approvals
 import mcp_settings
@@ -72,13 +74,24 @@ DEVICE_NOT_FOUND_DETAIL = "device not found"
 # -- internal routes (contract §4) ------------------------------------------------
 
 AUTH_EVENTS = frozenset({"login_ok", "login_failed", "passkey_failed", "totp_failed", "lockout",
-                         "refresh_reuse_revoked", "session_revoked", "enrolled", "disabled", "enabled"})
-DISCORD_RELAYED_EVENTS = frozenset({"refresh_reuse_revoked", "lockout", "disabled"})
+                         "refresh_reuse_revoked", "session_revoked", "enrolled", "disabled", "enabled",
+                         "session_started"})
+DISCORD_RELAYED_EVENTS = frozenset({"refresh_reuse_revoked", "lockout", "disabled", "enrolled", "session_started"})
+# The locked notification types (notification_types.py, finding G-17): a session cannot route them away.
+SECURITY_CATEGORY = "mcp_security"
+SESSION_CATEGORY = "mcp_session"
+# A new sign-in's push: the iOS action revokes the session through POST /mcp/settings/sessions/revoke.
+SESSION_PUSH_TITLE = "New MCP sign-in"
+SESSION_PUSH_CATEGORY = "MCP_SESSION"
+SESSION_ID_SHOWN = 12
 SCHEMA_HASH_KEY = "x-mcp-schema-hash"
 INVALID_CREDENTIALS_DETAIL = "invalid credentials"
 TOO_MANY_ATTEMPTS_DETAIL = "mcp: too many attempts"
 # The limiter's "host": every MCP login arrives through the one MCP server.
 MCP_LIMITER_HOST = "mcp"
+# A browser the MCP server knows (its known-device cookie: mcp_server.throttle.KnownDevices) counts in its own
+# bucket, so guesses from elsewhere cannot lock the operator out of their own device (finding S-1).
+MCP_DEVICE_LIMITER_HOST = "mcp-device"
 AUTH_DETAIL_MAX = 2000
 # Far above any account's name. A longer one, or one UTF-8 cannot encode (a lone
 # surrogate), is refused before it reaches the limiter's memory, the Users
@@ -103,6 +116,8 @@ _DUMMY_BCRYPT_HASH: str | None = None
 class VerifyPasswordBody(BaseModel):
     username: str
     password: str
+    # The MCP server saw its known-device cookie for this username: the attempt counts in MCP_DEVICE_LIMITER_HOST.
+    trusted_device: bool = False
 
 
 def _schema_refs(node: object) -> set[str]:
@@ -241,18 +256,41 @@ def _auth_detail_summary(detail: dict) -> str:
     return text[:AUTH_DETAIL_MAX]
 
 
-def _relay_auth_event(event: str, summary: str) -> None:
-    """Send a security event to Discord through the API's outbox; best-effort."""
+def _relay_auth_event(event: str, summary: str, *, category: str = SECURITY_CATEGORY) -> None:
+    """Send a security event to Discord through the API's outbox; best-effort.
+
+    Its category is locked (finding G-17): no preference saved by a session turns it off.
+    """
     # The detail is whatever the MCP server saw, a stranger's username included.
     summary = mcp_approvals.discord_text(summary)
     if len(summary) > RELAY_SUMMARY_MAX:
         summary = summary[:RELAY_SUMMARY_MAX] + "…"
     try:
-        notifications.notify(category="other", instance_id="mcp", title=f"MCP security: {event}",
+        notifications.notify(category=category, instance_id="mcp", title=f"MCP security: {event}",
                              body=f"MCP SECURITY [{event}] {summary}", discord_channel="notifications")
     except Exception as exc:
         # The type only: a message can quote the event.
         _log.warning("mcp: auth-event relay failed (%s)", type(exc).__name__)
+
+
+def _push_new_session(detail: dict) -> None:
+    """Push a new MCP sign-in to the user's iPhones with a revoke action; best-effort, on a daemon thread."""
+    user_id = detail.get("user_id")
+    session_id = detail.get("session_id")
+    if not isinstance(user_id, str) or not isinstance(session_id, str) or not user_id:
+        return
+    client = mcp_approvals.discord_text(str(detail.get("client_id") or "an app"))[:64]
+    where = mcp_approvals.discord_text(str(detail.get("ip") or "an unknown address"))[:64]
+    body = f"{client} signed in from {where}. Not you? Revoke it now."
+
+    def send() -> None:
+        try:
+            apns_sender.send_to_user(user_id, title=SESSION_PUSH_TITLE, body=body, category=SESSION_PUSH_CATEGORY,
+                                     data={"session_id": session_id[:SESSION_ID_SHOWN]})
+        except Exception as exc:
+            _log.warning("mcp: new-session push failed (%s)", type(exc).__name__)
+
+    threading.Thread(target=send, name="mcp-session-push", daemon=True).start()
 
 
 def _utf8_encodable(text: str) -> bool:
@@ -261,6 +299,23 @@ def _utf8_encodable(text: str) -> bool:
     except UnicodeEncodeError:
         return False
     return True
+
+
+def _settle_enrollment_approval(row: dict, current_user: dict, cfg: McpConfig) -> dict:
+    """Queue approve_enrollment for an approved re-enrolment and record the row executed; its public form."""
+    body = row.get("body") if isinstance(row.get("body"), dict) else {}
+    token_hash = body.get("token_hash")
+    if isinstance(token_hash, str):
+        mcp_settings.queue_command("approve_enrollment", {"token_hash": token_hash,
+                                                          "username": body.get("username")}, user=current_user)
+        status_code, result = 200, {"enrollment": "approved"}
+    else:
+        status_code, result = None, {"error": "malformed enrolment approval"}
+    recorded = mcp_approvals.record_result(row["id"], status_code=status_code, result=result)
+    _relay_auth_event("enrollment_approved", f"MCP re-enrolment of {body.get('username')} approved on the phone")
+    if recorded is None:
+        recorded = mcp_approvals.get_visible(row["id"], viewer=current_user, cfg=cfg)
+    return mcp_approvals.approval_public(recorded or row)
 
 
 def _money_state_rose(app, row: dict, cfg: McpConfig) -> str | None:
@@ -334,6 +389,10 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
             row = await run_in_threadpool(mcp_approvals.decide, approval_id, payload, user=current_user, cfg=cfg)
         except mcp_approvals.DecisionError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+        if row["status"] == "approved" and row.get("operation_id") == mcp_approvals.ENROLLMENT_OPERATION:
+            # A re-enrolment approval replays nothing: the container lets that link's enrolment past its
+            # step-up (mcp_server/enroll.py), and the row settles here.
+            return await run_in_threadpool(_settle_enrollment_approval, row, current_user, cfg)
         if row["status"] == "approved":
             rose = await run_in_threadpool(_money_state_rose, request.app, row, cfg)
             if rose is not None:
@@ -400,7 +459,10 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
 
         Failures do not count per host across usernames (per_ip=False): every MCP
         login shares the one "host", so that count would let a spray of made-up
-        names lock out every real one.
+        names lock out every real one. An attempt from a browser the MCP server
+        knows (trusted_device) counts under MCP_DEVICE_LIMITER_HOST instead, so
+        guesses from elsewhere cannot lock the operator out of their own device;
+        the MCP server forgets a device after 10 failures of its own.
         """
         operation_id = "mcp_internal_verify_password"
         username = body.username.strip().lower()
@@ -418,14 +480,15 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
             return JSONResponse({"detail": TOO_MANY_ATTEMPTS_DETAIL, "retry_after_s": retry_after_s},
                                 status_code=429, headers={"Retry-After": str(retry_after_s)})
 
-        if auth_utils.login_is_rate_limited(username, MCP_LIMITER_HOST, per_ip=False):
+        limiter_host = MCP_DEVICE_LIMITER_HOST if body.trusted_device else MCP_LIMITER_HOST
+        if auth_utils.login_is_rate_limited(username, limiter_host, per_ip=False):
             return too_many_attempts()
         # The attempt is charged before the password is checked, and the charge
         # cleared on success. Checked first and recorded after, guesses sent
         # together all passed the check above while bcrypt ran for each; a
         # charge is taken under the limiter's lock, so they get one slot each.
         max_attempts = auth_utils.login_rate_limit_config()[0]
-        if auth_utils.record_failed_login(username, MCP_LIMITER_HOST, per_ip=False) > max_attempts:
+        if auth_utils.record_failed_login(username, limiter_host, per_ip=False) > max_attempts:
             return too_many_attempts()
         user = auth_utils.get_user_by_username(None, username)
         stored = user.get("password_hash") if isinstance(user, dict) else None
@@ -438,7 +501,7 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
             _internal_audit(request, outcome="verify_password_failed", status=401,
                             operation_id=operation_id, **audit)
             raise HTTPException(status_code=401, detail=INVALID_CREDENTIALS_DETAIL)
-        auth_utils.clear_login_attempts(username, MCP_LIMITER_HOST)
+        auth_utils.clear_login_attempts(username, limiter_host)
         _internal_audit(request, outcome="verify_password_ok", status=200, operation_id=operation_id,
                         user_id=user.get("id"), **audit)
         return {"user_id": user.get("id"), "username": user.get("username")}
@@ -459,6 +522,9 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         _internal_audit(request, outcome="auth_event", status=204, operation_id=f"auth_event:{event}",
                         args_summary=summary)
         if event in DISCORD_RELAYED_EVENTS:
-            _relay_auth_event(event, summary)
+            _relay_auth_event(event, summary,
+                              category=SESSION_CATEGORY if event == "session_started" else SECURITY_CATEGORY)
+        if event == "session_started":
+            _push_new_session(detail)
 
     return router

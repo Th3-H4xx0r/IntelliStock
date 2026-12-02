@@ -235,4 +235,4 @@ def test_outcomes_cover_the_gate_vocabulary():
             "admin_command_failed"} <= OUTCOMES
     # The OAuth client registry.
     assert {"client_created", "client_updated", "client_removed", "client_registered"} <= OUTCOMES
-    assert len(OUTCOMES) == 30
+    assert len(OUTCOMES) == 33

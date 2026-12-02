@@ -22,9 +22,10 @@ Detail is bounded when recorded: every string is cut to MAX_DETAIL_STRING_CHARS
 JSON passes MAX_DETAIL_BYTES is replaced by {"detail_bytes": n, "truncated": true}.
 
 Callers pass the detail the API needs to word its alerts: refresh_reuse_revoked
-takes session_id, user_id, username and client_id; lockout takes scope ("user"
-or "global"), username (None for global) and seconds; disabled and enabled take
-source ("admin_cli").
+takes session_id, user_id, username and client_id; lockout takes scope ("ip",
+"net", "user" or "global"), username (user only), ip (ip and net) and seconds;
+session_started takes session_id, user_id, username, client_id, ip and
+user_agent; disabled and enabled take source ("admin_cli").
 """
 import asyncio
 import json
@@ -35,9 +36,11 @@ from mcp_server.api_client import ApiClient
 from mcp_server.authdb import AuthDB
 
 AUTH_EVENTS = frozenset({"login_ok", "login_failed", "passkey_failed", "totp_failed", "lockout",
-                         "refresh_reuse_revoked", "session_revoked", "enrolled", "disabled", "enabled"})  # contract §4
+                         "refresh_reuse_revoked", "session_revoked", "enrolled", "disabled", "enabled",
+                         "session_started"})  # contract §4
 LOCAL_ONLY_EVENTS = frozenset({"signing_key_rotated"})  # never sent to the API (not in the contract enum)
-ALERT_EVENTS = frozenset({"refresh_reuse_revoked", "lockout", "disabled"})  # the API relays these to Discord
+# The API relays these to the operator (Discord, and session_started to the phone with a one-tap revoke).
+ALERT_EVENTS = frozenset({"refresh_reuse_revoked", "lockout", "disabled", "session_started", "enrolled"})
 FORBIDDEN_DETAIL_SUBSTRINGS = ("password", "token", "secret", "code", "credential", "assertion", "cookie", "otp")
 
 MAX_DETAIL_STRING_CHARS = 256

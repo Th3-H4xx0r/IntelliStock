@@ -396,7 +396,9 @@ def test_audit_event_relays_security_events(monkeypatch, store, notify_mock):
         assert res.status_code == 204
         notify_mock.assert_called_once()
         kwargs = notify_mock.call_args.kwargs
-        assert kwargs["category"] == "other" and kwargs["instance_id"] == "mcp"
+        # Locked categories (finding G-17); a new session has its own, with its push sent separately.
+        assert kwargs["category"] == ("mcp_session" if event == "session_started" else "mcp_security")
+        assert kwargs["instance_id"] == "mcp"
         assert kwargs["title"] == f"MCP security: {event}" and kwargs["discord_channel"] == "notifications"
         assert kwargs["body"] == f'MCP SECURITY [{event}] {{"password":"[redacted]","username":"operator"}}'
     assert len(_audit_rows(store, "auth_event")) == len(DISCORD_RELAYED_EVENTS)

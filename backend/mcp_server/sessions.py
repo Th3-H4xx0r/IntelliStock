@@ -31,7 +31,7 @@ PURGE_AFTER_EXPIRY_S = 86_400
 
 _TOKEN_SQL = (
     "SELECT t.token_hash, t.rotated_at, t.grace_blob, f.family_id, f.user_id, f.client_id, "
-    "f.abs_expires_at, f.revoked_at "
+    "f.abs_expires_at, f.revoked_at, f.created_at, f.last_used_at "
     "FROM refresh_tokens t JOIN refresh_families f ON f.family_id = t.family_id "
     "WHERE t.token_hash = ?"
 )
@@ -81,7 +81,8 @@ class SessionService:
 
     def __init__(self, db: AuthDB, issuer: AccessTokenIssuer, master_key: bytes, *, clock,
                  on_reuse: Callable[[ReuseEvent], None], abs_lifetime_s: int = REFRESH_ABS_LIFETIME_S,
-                 grace_s: int = REFRESH_REUSE_GRACE_S) -> None:
+                 grace_s: int = REFRESH_REUSE_GRACE_S,
+                 lifetimes: Optional[Callable[[], tuple]] = None) -> None:
         self._db = db
         self._issuer = issuer
         self._grace_key = derive_key(master_key, "refresh-grace")
@@ -89,6 +90,10 @@ class SessionService:
         self._on_reuse = on_reuse
         self._abs_lifetime_s = abs_lifetime_s
         self._grace_s = grace_s
+        # (idle_s, max_s) in force now (exposure.ExposurePolicy.lifetimes: the operator's session settings). A
+        # family ends when it goes idle_s without a refresh, or max_s after it began, whichever comes first,
+        # and never later than the abs_expires_at it was created with.
+        self._lifetimes = lifetimes or (lambda: (abs_lifetime_s, abs_lifetime_s))
 
     def start(self, *, user_id: str, client_id: str) -> tuple[str, IssuedPair]:
         """A new family and its first pair: (family_id, pair)."""
@@ -98,7 +103,7 @@ class SessionService:
             conn.execute(
                 "INSERT INTO refresh_families (family_id, user_id, client_id, created_at, abs_expires_at, "
                 "last_used_at, revoked_at, revoked_reason) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL)",
-                (family_id, user_id, client_id, now, now + self._abs_lifetime_s),
+                (family_id, user_id, client_id, now, now + min(self._abs_lifetime_s, self._lifetimes()[1])),
             )
             pair, _ = self._mint(conn, family_id, user_id, now, client_id)
         return family_id, pair
@@ -172,8 +177,8 @@ class SessionService:
 
     def is_active(self, family_id: str) -> bool:
         """True while the family exists, is not revoked and is short of its absolute expiry."""
-        row = self._db.query_one("SELECT abs_expires_at, revoked_at FROM refresh_families WHERE family_id = ?",
-                                 (family_id,))
+        row = self._db.query_one("SELECT abs_expires_at, revoked_at, created_at, last_used_at FROM refresh_families "
+                                 "WHERE family_id = ?", (family_id,))
         return row is not None and self._family_live(row, self._clock())
 
     def revoke(self, family_id: str, reason: str) -> bool:
@@ -210,7 +215,11 @@ class SessionService:
             sql += " WHERE f.revoked_at IS NULL AND f.abs_expires_at > ?"
             params = (self._clock(),)
         sql += " ORDER BY f.created_at DESC, f.family_id"
-        return [SessionInfo(**dict(row)) for row in self._db.query(sql, params)]
+        rows = self._db.query(sql, params)
+        if not include_inactive:
+            now = self._clock()
+            rows = [row for row in rows if self._family_live(row, now)]
+        return [SessionInfo(**dict(row)) for row in rows]
 
     def purge(self) -> None:
         """Drop sealed pairs whose window has closed; delete families a day past their absolute expiry."""
@@ -235,7 +244,14 @@ class SessionService:
                           expires_in=max(0, int(kept["exp"] - now)), scope=SCOPE)
 
     def _family_live(self, row: sqlite3.Row, now: float) -> bool:
-        return row["revoked_at"] is None and now < row["abs_expires_at"]
+        """Not revoked, short of its absolute expiry and of max_s from its start, and used within idle_s."""
+        if row["revoked_at"] is not None or now >= row["abs_expires_at"]:
+            return False
+        idle_s, max_s = self._lifetimes()
+        if now >= row["created_at"] + max_s:
+            return False
+        last = row["last_used_at"] if row["last_used_at"] is not None else row["created_at"]
+        return now - last < idle_s
 
     def _in_grace(self, row: sqlite3.Row, now: float) -> bool:
         return (row["rotated_at"] is not None and now - row["rotated_at"] <= self._grace_s

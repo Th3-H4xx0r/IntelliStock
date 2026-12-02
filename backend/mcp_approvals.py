@@ -640,10 +640,45 @@ def alert_device_registered(row: dict, username: str) -> None:
             f"for {discord_text(_text(username))}; "
             f"it can approve from {row.get('active_at')}. If this was not you, revoke it in Settings now.")
     try:
-        notifications.notify(category="other", instance_id="mcp", title=DEVICE_ALERT_TITLE, body=body,
+        # A locked category (finding G-17): a stolen app session cannot route it away.
+        notifications.notify(category="mcp_security", instance_id="mcp", title=DEVICE_ALERT_TITLE, body=body,
                              discord_channel="notifications")
     except Exception as exc:
         _log.warning("mcp: device registration alert failed (%s)", type(exc).__name__)
+
+
+# -- re-enrolment approvals (public exposure) -------------------------------------
+# An MCP re-enrolment needs the user's existing factor or a phone approval: with
+# an approval device, creating an enrolment link also holds one of these, and its
+# approval queues the container's approve_enrollment command (api/mcp_routes.py).
+# It never replays a request: the decision route settles it itself.
+ENROLLMENT_OPERATION = "approve_mcp_enrollment"
+ENROLLMENT_PATH = "/mcp/settings/enrollment-approval"
+ENROLLMENT_STATE = "irreversible"
+
+
+def has_active_device(user_id: str, *, now: datetime | None = None) -> bool:
+    """The user has an approval device that can sign now (registered, not revoked, past its delay)."""
+    now = now or utc_now()
+    return any(active_device(user_id=user_id, device_id=row.get("id"), now=now) is not None
+               for row in list_devices(user_id) if isinstance(row.get("id"), str))
+
+
+def create_enrollment_approval(*, user: dict, token_hash: str, created_by: str | None, cfg: McpConfig,
+                               now: datetime | None = None) -> dict | None:
+    """Hold an approval for a re-enrolment of user (pushed to their iPhone); None without an active device."""
+    if not user.get("id") or not has_active_device(user["id"], now=now):
+        return None
+    username = _text(user.get("username"))
+    summary = (f"Allow a new MCP sign-in (passkey) for {_field(username, _TARGET_MAX)}; "
+               f"link made by {_field(_text(created_by), _TARGET_MAX)}")[:SUMMARY_MAX_CHARS]
+    row = create_approval(principal={"id": user["id"], "username": user.get("username"), "client": "operator"},
+                          operation_id=ENROLLMENT_OPERATION, method="POST", path=ENROLLMENT_PATH, query={},
+                          body={"token_hash": token_hash, "username": user.get("username")},
+                          money_state=ENROLLMENT_STATE, summary=summary, idempotency_key=None,
+                          correlation_id=None, cfg=cfg, now=now)
+    notify_approval_async(row)
+    return row
 
 
 # -- decisions --------------------------------------------------------------------

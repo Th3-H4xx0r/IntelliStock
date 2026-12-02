@@ -47,7 +47,8 @@ from mcp_server.crypto import hash_token
 from mcp_server.oauth_provider import IntelliStockOAuthProvider
 from mcp_server.passkeys import PasskeyService
 from mcp_server.sessions import SessionService
-from mcp_server.throttle import LoginThrottle
+from mcp_server.exposure import ExposurePolicy
+from mcp_server.throttle import KnownDevices, LoginThrottle
 from mcp_server.totp import TotpService
 
 SCRIPT_PATH = "/static/mcp-auth.js"
@@ -73,6 +74,16 @@ class WebDeps:
     # Asks the api for pending work now (settings_sync.SettingsSync.sync_soon): a link the operator made in
     # the app a moment ago may not have reached this server's store yet.
     refresh_enrollments: Optional[Callable[[], Awaitable[None]]] = None
+    # The live public-exposure policy (exposure.ExposurePolicy) and the known-device cookies
+    # (throttle.KnownDevices); built from settings and db when not given.
+    policy: Optional[ExposurePolicy] = None
+    devices: Optional[KnownDevices] = None
+
+    def __post_init__(self) -> None:
+        if self.policy is None:
+            self.policy = ExposurePolicy(self.settings)
+        if self.devices is None:
+            self.devices = KnownDevices(self.db, clock=self.clock)
 
 
 def redirect_origin_of(redirect_uri: str) -> str:
@@ -180,17 +191,28 @@ def login_password_html(txn_id: str, *, username: str = "", error: Optional[str]
     )
 
 
-def login_second_factor_html(txn_id: str, username: str, *, error: Optional[str] = None, client: str = "") -> str:
-    """The passkey button (mcp-auth.js drives it) and the TOTP form, below the client_html they are for."""
+def login_second_factor_html(txn_id: str, username: str, *, error: Optional[str] = None, client: str = "",
+                             totp: bool = True) -> str:
+    """The passkey button (mcp-auth.js drives it) and, with totp, the TOTP form, below the client_html they are for.
+
+    On a public address without the operator's TOTP fallback (exposure.ExposurePolicy.totp_allowed) the page offers
+    the passkey alone, and /login/totp refuses a code.
+    """
     txn = escape(txn_id)
-    return (
+    passkey = (
         (client + "\n" if client else "")
         + (message_html(error, error=True) + "\n" if error else "")
         + '<p class="muted">Password accepted for <strong>' + escape(username) + "</strong>. "
-        + "Finish with your passkey, or with a code from your authenticator app.</p>\n"
+        + ("Finish with your passkey, or with a code from your authenticator app.</p>\n" if totp
+           else "Finish with your passkey.</p>\n")
         + '<button type="button" data-webauthn="get" data-options-url="/login/passkey/options" '
         + 'data-submit-url="/login/passkey" data-txn="' + txn + '" data-status="passkey-status">Use passkey</button>\n'
         + '<p id="passkey-status" class="error" role="alert" hidden></p>\n'
+    )
+    if not totp:
+        return passkey
+    return (
+        passkey
         + '<p class="divider">or</p>\n'
         + '<form method="post" action="/login/totp">\n'
         + '<input type="hidden" name="txn" value="' + txn + '">\n'
@@ -199,6 +221,32 @@ def login_second_factor_html(txn_id: str, username: str, *, error: Optional[str]
         + '<button type="submit" class="secondary">Sign in with code</button>\n'
         + "</form>"
     )
+
+
+def enroll_stepup_html(username: str, *, passkey: bool, totp: bool, phone: bool, error: Optional[str] = None) -> str:
+    """Re-enrolment's step-up: prove an existing factor (a passkey for this address, a TOTP code where codes are
+    allowed) or approve the enrolment on the phone, before a new factor replaces the old ones."""
+    parts = [message_html(error, error=True)] if error else []
+    parts.append('<p class="muted"><strong>' + escape(username) + "</strong> already has sign-in set up. Before a new "
+                 "passkey replaces it, confirm it's you with what you already have.</p>")
+    if passkey:
+        parts.append('<button type="button" data-webauthn="get" data-options-url="/enroll/stepup/passkey/options" '
+                     'data-submit-url="/enroll/stepup/passkey" data-status="passkey-status">Use your current '
+                     'passkey</button>\n<p id="passkey-status" class="error" role="alert" hidden></p>')
+    if totp:
+        parts.append('<p class="divider">or</p>\n<form method="post" action="/enroll/stepup/totp">\n'
+                     '<label for="code">Authenticator code</label>\n'
+                     '<input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" '
+                     'required>\n<button type="submit" class="secondary">Confirm with code</button>\n</form>')
+    if phone:
+        parts.append('<p class="divider">or</p>\n<p class="muted">Approve the request IntelliStock sent to your '
+                     "iPhone, then continue.</p>\n<form method=\"post\" action=\"/enroll/stepup/check\">\n"
+                     '<button type="submit" class="secondary">I approved it on my iPhone</button>\n</form>')
+    if not (passkey or totp or phone):
+        parts.append(message_html("No way to confirm is available at this address. Create the link again in the app "
+                                  "with an approval device registered, or turn on the TOTP fallback for this step.",
+                                  error=True))
+    return "\n".join(parts)
 
 
 def enroll_start_html(token: str, username: str) -> str:
