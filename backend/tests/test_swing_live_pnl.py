@@ -389,7 +389,8 @@ def test_an_alpaca_option_row_carries_contract_fields_and_alpaca_pnl():
     assert row == {
         "symbol": OCC, "qty": -1.0, "avg_entry_price": 1.23,
         "last_price": 1.10, "market_value": -110.0, "unrealized_pnl": 13.0,
-        "unrealized_pnl_pct": 10.57, "asset_class": "us_option",
+        "unrealized_pnl_pct": 10.57, "day_pnl": None, "day_pnl_pct": None,
+        "asset_class": "us_option",
         "side": "short", "multiplier": 100, "underlying": "APH",
         "option_type": "put", "strike": 130.0, "expiry": "2026-10-09"}
     fetch._alpaca_position_payload(client, SimpleNamespace(

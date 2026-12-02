@@ -37,12 +37,18 @@ nonisolated struct SearchQuote: Hashable, Sendable {
     }
 }
 
-nonisolated func searchQuoteFromHistory(_ values: [Double]) -> SearchQuote? {
+/// Today's change is measured from the previous close when the server sent
+/// one, else from the day's first bar.
+nonisolated func searchQuoteFromHistory(_ values: [Double], previousClose: Double? = nil) -> SearchQuote? {
     guard let price = values.last else { return nil }
-    if values.count < 2 || values[0] == 0 {
-        return SearchQuote(price: price)
+    var base: Double?
+    if let previousClose, previousClose > 0 {
+        base = previousClose
+    } else if values.count >= 2, values[0] != 0 {
+        base = values[0]
     }
-    return SearchQuote(price: price, changePct: (price - values[0]) / values[0] * 100)
+    guard let base else { return SearchQuote(price: price) }
+    return SearchQuote(price: price, changePct: (price - base) / base * 100)
 }
 
 /// Builds the single quote batch needed for the visible results: unique

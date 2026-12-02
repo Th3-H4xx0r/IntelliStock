@@ -175,6 +175,10 @@ struct LivePositionCardLogicTests {
         #expect(!LivePositionMath.isUp([], unrealizedPnl: -1))
         #expect(LivePositionMath.isUp([], unrealizedPnl: nil))
         #expect(LivePositionMath.rangePct([HistPoint(ts: 1, value: 0), HistPoint(ts: 2, value: 5)]) == 0)
+        // A day's move is measured from the previous close, not the open.
+        let day = [HistPoint(ts: 1, value: 731.60), HistPoint(ts: 2, value: 729.45)]
+        #expect(LivePositionMath.rangeText(day, range: "1D", unrealizedPnl: nil, previousClose: 728.28) == "+0.16%  1D")
+        #expect(LivePositionMath.rangeText(day, range: "1D", unrealizedPnl: nil) == "-0.29%  1D")
     }
 }
 

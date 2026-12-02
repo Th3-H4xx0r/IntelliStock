@@ -210,12 +210,16 @@ from interactive_utils import (
     action_list_push_devices,
     SwingBrokerUnavailableError,
     SwingDecisionRaceError,
+    SwingRegradeMismatchError,
     SwingResendConflictError,
     action_swing_list_signals,
     action_swing_decide_signal,
     action_swing_resend_signal,
     action_wheel_overview,
     action_swing_calibration,
+    action_swing_regrade_signal,
+    action_wheel_manual_scan,
+    action_wheel_manual_scan_status,
 )
 
 # OpenAPI / Swagger UI off in production unless API_DOCS_PUBLIC says otherwise.
@@ -1153,6 +1157,7 @@ _CODE_FINGERPRINT_FILES = (
     "swing_trader/notify.py",
     "swing_trader/refdata.py",
     "swing_trader/signals_store.py",
+    "swing_trader/wheel_manual.py",
     "swing_trader/refdata_build.py",
     "swing_trader/refdata_sync.py",
     "swing_trader/backtest_bars.py",
@@ -4148,6 +4153,9 @@ def api_get_live_command(command_id: str, conn=Depends(conn_dependency), current
 class SwingDecisionBody(BaseModel):
     decision: str = Field(pattern="^(approve|approve_half|reject)$")
     reason: Optional[str] = None      # both UIs omit it when blank
+    # The card's regrade.count (0 when never regraded) as the client rendered
+    # it. An approval that no longer matches is a 412. Absent: no check.
+    expect_regrade_count: Optional[int] = Field(default=None, ge=0)
 
 
 @app.get("/instances/{instance_id}/swing/signals", response_class=JSONResponse)
@@ -4172,6 +4180,9 @@ def api_swing_decide_signal(instance_id: str, signal_id: str, body: SwingDecisio
       {"uncertain": true, "detail"}; check the signal status and open orders.
     - 400: the signal is no longer pending. 404: unknown, or another
       instance's. 409: a concurrent click won. 422: a malformed body.
+    - 412: an approval sent `expect_regrade_count` and the card has been
+      regraded since (new strike, size and score): re-read it and approve
+      again. Never for a rejection, nor when the field is absent.
     - 503: the approval provably did not reach the broker (the instance is
       not running or has crashed, or the command was not queued and the
       signal was put back to pending): try again.
@@ -4180,7 +4191,10 @@ def api_swing_decide_signal(instance_id: str, signal_id: str, body: SwingDecisio
         out = _run(action_swing_decide_signal, conn, instance_id, signal_id,
                    body.decision, body.reason,
                    str(current_user.get("username") or current_user.get("id")
-                       or "operator"))
+                       or "operator"),
+                   expect_regrade_count=body.expect_regrade_count)
+    except SwingRegradeMismatchError as exc:
+        raise HTTPException(status_code=412, detail=str(exc))
     except SwingDecisionRaceError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except SwingBrokerUnavailableError as exc:
@@ -4229,6 +4243,57 @@ def api_wheel_overview(instance_id: str, conn=Depends(conn_dependency),
         return _run(action_wheel_overview, conn, instance_id)
     except SwingBrokerUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/instances/{instance_id}/swing/signals/{signal_id}/regrade",
+          response_class=JSONResponse)
+def api_swing_regrade_signal(instance_id: str, signal_id: str,
+                             conn=Depends(conn_dependency),
+                             current_user: dict = Depends(get_current_user)):
+    """Re-score one pending wheel signal at today's prices. Returns at once
+    with the signal's `regrade` block set to queued; the instance finishes in
+    about a minute and the signal list then carries the new score, strike and
+    `regrade.status` done or failed. The signal stays pending.
+
+    - 400: not a pending wheel signal, or the instance's strategy has no
+      enabled wheel lane. 404: unknown, or another instance's.
+    - 409: a regrade of this signal is already under way.
+    - 503: the instance is not running, or the request could not be queued.
+    """
+    try:
+        return _run(action_swing_regrade_signal, conn, instance_id, signal_id,
+                    str(current_user.get("username") or current_user.get("id")
+                        or "operator"))
+    except SwingDecisionRaceError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except SwingBrokerUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/instances/{instance_id}/wheel/scan", response_class=JSONResponse)
+def api_wheel_manual_scan(instance_id: str, conn=Depends(conn_dependency),
+                          current_user: dict = Depends(get_current_user)):
+    """Run the wheel scan now. Review only: it adds pending cards and never
+    places an order. 400 when the instance's strategy has no enabled wheel
+    lane; 409 while a run is under way; 503 when the instance is not running
+    or the request could not be queued. On the weekly scan's day (and its
+    fallback day) before that week's scan has completed, the instance refuses
+    the run: the run row reads failed with the reason."""
+    try:
+        return _run(action_wheel_manual_scan, conn, instance_id,
+                    str(current_user.get("username") or current_user.get("id")
+                        or "operator"))
+    except SwingDecisionRaceError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except SwingBrokerUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.get("/instances/{instance_id}/wheel/scan", response_class=JSONResponse)
+def api_wheel_manual_scan_status(instance_id: str, conn=Depends(conn_dependency),
+                                 current_user: dict = Depends(get_current_user)):
+    """The newest manual wheel run and whether it is still going."""
+    return _run(action_wheel_manual_scan_status, conn, instance_id)
 
 
 @app.get("/instances/{instance_id}/swing/calibration", response_class=JSONResponse)
@@ -4897,6 +4962,7 @@ def normalize_alpaca_positions(raw_positions) -> list[dict]:
         if not symbol:
             continue
         fraction = number(raw.get("unrealized_plpc"))
+        day_fraction = number(raw.get("unrealized_intraday_plpc"))
         positions.append({
             "symbol": symbol,
             "qty": number(raw.get("qty")) or 0.0,
@@ -4905,6 +4971,8 @@ def normalize_alpaca_positions(raw_positions) -> list[dict]:
             "marketValue": number(raw.get("market_value")) or 0.0,
             "unrealizedPnl": number(raw.get("unrealized_pl")) or 0.0,
             "unrealizedPnlPct": round(fraction * 100, 4) if fraction is not None else 0.0,
+            "dayPnl": number(raw.get("unrealized_intraday_pl")),
+            "dayPnlPct": round(day_fraction * 100, 4) if day_fraction is not None else None,
         })
     return sorted(positions, key=lambda position: position["marketValue"], reverse=True)
 
@@ -4996,6 +5064,9 @@ def api_brokerage_positions(
                 "marketValue": _f(p.get("market_value")) or 0.0,
                 "unrealizedPnl": _f(p.get("unrealized_pnl")) or 0.0,
                 "unrealizedPnlPct": _f(p.get("unrealized_pnl_pct")) or 0.0,
+                # Today's P&L from the broker; null when it does not report one.
+                "dayPnl": _f(p.get("day_pnl")),
+                "dayPnlPct": _f(p.get("day_pnl_pct")),
             })
     # A brokerage account may be linked but have no running strategy instance.
     # Fall back to Alpaca directly so the dashboard remains an account view.
@@ -6870,13 +6941,77 @@ def _yfinance_symbol_history(symbols: list[str], range_name: str) -> dict:
     return out
 
 
+# A session's previous close never changes, so it is kept per (symbol, session).
+_PREVIOUS_CLOSE_CACHE: dict = {}
+
+
+def _session_date(points) -> str | None:
+    """The exchange-local date (YYYY-MM-DD) of a series' first bar."""
+    if not points or not isinstance(points[0], dict):
+        return None
+    day = str(points[0].get("ts") or "")[:10]
+    return day if len(day) == 10 else None
+
+
+def _previous_close_before(daily_closes: list, session: str) -> float | None:
+    """The last daily close dated before ``session``: (YYYY-MM-DD, close) pairs."""
+    earlier = [(day, close) for day, close in daily_closes if day < session and close > 0]
+    return max(earlier)[1] if earlier else None
+
+
+def _yfinance_previous_closes(results: dict) -> dict:
+    """Each symbol's close on the session before the one its 1D bars cover."""
+    import yfinance as yf
+
+    out: dict[str, float] = {}
+    for symbol, points in results.items():
+        session = _session_date(points)
+        if not session:
+            continue
+        key = (symbol, session)
+        if key in _PREVIOUS_CLOSE_CACHE:
+            out[symbol] = _PREVIOUS_CLOSE_CACHE[key]
+            continue
+        try:
+            daily = yf.Ticker(symbol).history(period="5d", interval="1d", auto_adjust=False)
+            closes = []
+            if daily is not None and not daily.empty and "Close" in daily:
+                for timestamp, close in daily["Close"].items():
+                    if close is None or close != close:
+                        continue
+                    closes.append((timestamp.isoformat()[:10], float(close)))
+            previous = _previous_close_before(closes, session)
+        except Exception:
+            previous = None
+        if previous is None:
+            continue
+        if len(_PREVIOUS_CLOSE_CACHE) > 5000:
+            _PREVIOUS_CLOSE_CACHE.clear()
+        previous = round(previous, 4)
+        _PREVIOUS_CLOSE_CACHE[key] = previous
+        out[symbol] = previous
+    return out
+
+
+def _symbol_history_response(rng: str, results: dict, previous_close) -> dict:
+    response = {"range": rng, "results": results}
+    if previous_close is not None:
+        response["previous_close"] = previous_close
+    return response
+
+
 def fetch_symbol_historicals(
     symbols: str,
     range_str: str = "1D",
     *,
     history_provider=None,
+    previous_close_provider=None,
 ) -> dict:
-    """Return close-price history using an injectable market-data provider."""
+    """Return close-price history using an injectable market-data provider.
+
+    A 1D response also carries ``previous_close`` per symbol: a day's change is
+    measured from the prior session's close, not from the first bar (the open).
+    """
     import time as _time
 
     rng = (range_str or "1D").strip().upper()
@@ -6895,7 +7030,7 @@ def fetch_symbol_historicals(
     if history_provider is None:
         cached = _SYMBOL_HISTORICALS_CACHE.get(cache_key)
         if cached and (now - cached[0]) < _SYMBOL_HISTORICALS_TTL_SEC:
-            return {"range": rng, "results": cached[1]}
+            return _symbol_history_response(rng, cached[1], cached[2])
     provider = history_provider or _yfinance_symbol_history
     try:
         out = provider(syms, rng)
@@ -6908,9 +7043,17 @@ def fetch_symbol_historicals(
             "error": str(e),
         }
 
+    previous_close = None
+    if rng == "1D" and (previous_close_provider is not None or history_provider is None):
+        try:
+            previous_close = (previous_close_provider or _yfinance_previous_closes)(out)
+        except Exception:
+            # The series still draws; clients fall back to its first bar.
+            previous_close = {}
+
     if history_provider is None:
-        _SYMBOL_HISTORICALS_CACHE[cache_key] = (now, out)
-    return {"range": rng, "results": out}
+        _SYMBOL_HISTORICALS_CACHE[cache_key] = (now, out, previous_close)
+    return _symbol_history_response(rng, out, previous_close)
 
 
 _SEARCHABLE_QUOTE_TYPES = {
@@ -7002,6 +7145,7 @@ def api_symbol_historicals(
       range:   1D | 1W | 1M | 3M | YTD | 1Y | ALL
 
     Response: { range, results: { SYMBOL: [{ts, value}, ...], ... } }
+    1D adds previous_close: { SYMBOL: price } — the baseline for a day's change.
     """
     try:
         return fetch_symbol_historicals(symbols, range)

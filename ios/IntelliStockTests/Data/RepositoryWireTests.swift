@@ -229,6 +229,15 @@ struct LiveRepositoryWireTests {
         #expect(out["X"] == [])
     }
 
+    @Test func symbolHistoryCarriesThePreviousClose() async throws {
+        let stub = DataStub(json: #"{"results": {"SPY": [{"ts": 1, "value": 731.6}]}, "previous_close": {"SPY": 728.28, "BAD": "x"}}"#)
+        let out = try await LiveRepository(client: stub.client).symbolHistory(["SPY"], "1D")
+        #expect(out.points["SPY"] == [HistPoint(ts: 1, value: 731.6)])
+        #expect(out.previousClose == ["SPY": 728.28])
+        #expect(out.anchored("SPY", [731.6, 729.45]) == [728.28, 731.6, 729.45])
+        #expect(out.anchored("QQQ", [1, 2]) == [1, 2])
+    }
+
     @Test func holdingOpensDropsUnparseableDates() async throws {
         let stub = DataStub(json: #"{"opens": {"AAPL": "2026-01-01T00:00:00Z", "BAD": "soon", "N": null}}"#)
         let out = try await LiveRepository(client: stub.client).holdingOpens("b1")

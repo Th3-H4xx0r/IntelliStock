@@ -336,6 +336,10 @@ def _alpaca_position_payload(client, p) -> dict:
     unrealized = _num_or_none(getattr(p, "unrealized_pl", None))
     plpc = _num_or_none(getattr(p, "unrealized_plpc", None))
     unrealized_pct = plpc * 100.0 if plpc is not None else None
+    # Today's P&L as the broker counts it: from the previous close, or from
+    # cost for shares bought today. These sum to the account's day change.
+    day_pnl = _num_or_none(getattr(p, "unrealized_intraday_pl", None))
+    day_plpc = _num_or_none(getattr(p, "unrealized_intraday_plpc", None))
     if not is_option:
         if price is None and market_value is not None and qty:
             price = market_value / qty
@@ -351,6 +355,8 @@ def _alpaca_position_payload(client, p) -> dict:
         "market_value": market_value,
         "unrealized_pnl": unrealized,
         "unrealized_pnl_pct": unrealized_pct,
+        "day_pnl": day_pnl,
+        "day_pnl_pct": day_plpc * 100.0 if day_plpc is not None else None,
         "asset_class": asset_class,
         "side": _enum_text(getattr(p, "side", None), "short" if qty < 0 else "long"),
         "multiplier": 100 if is_option else 1,

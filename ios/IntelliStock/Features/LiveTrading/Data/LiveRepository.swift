@@ -26,6 +26,30 @@ nonisolated struct HistPoint: Hashable, Sendable {
     let value: Double
 }
 
+/// Price history for a batch of symbols. `previousClose` is each symbol's
+/// prior-session close, which the server sends for the 1D range only: a day's
+/// change is measured from it, not from the first bar (the open).
+nonisolated struct SymbolHistory: Hashable, Sendable, ExpressibleByDictionaryLiteral {
+    var points: [String: [HistPoint]]
+    var previousClose: [String: Double]
+
+    init(points: [String: [HistPoint]] = [:], previousClose: [String: Double] = [:]) {
+        self.points = points
+        self.previousClose = previousClose
+    }
+
+    init(dictionaryLiteral elements: (String, [HistPoint])...) {
+        self.init(points: Dictionary(elements, uniquingKeysWith: { _, last in last }))
+    }
+
+    /// `values` led by `symbol`'s previous close, so first-to-last is the
+    /// day's change; unchanged when the previous close is unknown.
+    func anchored(_ symbol: String, _ values: [Double]) -> [Double] {
+        guard let previous = previousClose[symbol], previous > 0 else { return values }
+        return [previous] + values
+    }
+}
+
 /// Accesses the live-trading REST endpoints for a single instance.
 nonisolated struct LiveRepository: Sendable {
     let client: ApiClient
@@ -44,18 +68,24 @@ nonisolated struct LiveRepository: Sendable {
         PortfolioHistory(json: try await client.get("/instances/\(id)/portfolio-history", query: ["range": .string(range)]))
     }
 
-    /// `GET /symbol-historicals?symbols=&range=` → symbol → list of
-    /// {ts, value} points.
-    func symbolHistoricals(_ symbols: [String], _ range: String) async throws -> [String: [HistPoint]] {
-        if symbols.isEmpty { return [:] }
+    /// `GET /symbol-historicals?symbols=&range=` → each symbol's {ts, value}
+    /// points, plus its previous close on the 1D range.
+    func symbolHistory(_ symbols: [String], _ range: String) async throws -> SymbolHistory {
+        if symbols.isEmpty { return SymbolHistory(points: [:]) }
         let data = try await client.get(
             "/symbol-historicals",
             query: ["symbols": .string(symbols.joined(separator: ",")), "range": .string(range)]
         )
-        guard let results = data["results"].object else { return [:] }
-        return results.mapValues { value in
+        let points = (data["results"].object ?? [:]).mapValues { value in
             value.objectElements.map { HistPoint(ts: $0["ts"], value: $0["value"].doubleOr(0)) }
         }
+        let previousClose = (data["previous_close"].object ?? [:]).compactMapValues { $0.double }
+        return SymbolHistory(points: points, previousClose: previousClose)
+    }
+
+    /// The points of `symbolHistory`: symbol → list of {ts, value}.
+    func symbolHistoricals(_ symbols: [String], _ range: String) async throws -> [String: [HistPoint]] {
+        try await symbolHistory(symbols, range).points
     }
 
     /// `GET /brokerages/{id}/holding-opens` → symbol → acquisition date (when

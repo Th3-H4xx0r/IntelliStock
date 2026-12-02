@@ -69,9 +69,9 @@
         <path :d="areaPath" :fill="`url(#${fadeId})`" />
         <path :d="linePath" fill="none" :stroke="lineColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
 
-        <!-- The range's opening price -->
+        <!-- The previous close on 1D, else the range's opening price -->
         <line
-          :x1="0" :x2="plotW" :y1="y(series.vals[0])" :y2="y(series.vals[0])"
+          :x1="0" :x2="plotW" :y1="y(baseline)" :y2="y(baseline)"
           stroke="rgba(237,237,237,0.28)" stroke-dasharray="2 3"
         />
 
@@ -137,7 +137,12 @@ async function fetchSeries() {
     const q = new URLSearchParams({ symbols: props.symbol, range: r })
     const body = await apiGet(`/symbol-historicals?${q}`)
     if (gen !== generation || !alive) return
-    series.value = seriesFromPoints(body?.results?.[props.symbol] || [], r)
+    // 1D carries the previous close: a day's change is measured from it.
+    const prev = Number(body?.previous_close?.[props.symbol])
+    series.value = {
+      ...seriesFromPoints(body?.results?.[props.symbol] || [], r),
+      previousClose: r === '1D' && prev > 0 ? prev : null,
+    }
     failed.value = false
     emit('series', { range: r, series: series.value })
   } catch {
@@ -198,7 +203,13 @@ onUnmounted(() => {
 
 // ── Geometry ──────────────────────────────────────────────────────────────────
 const plotW = computed(() => Math.max(10, width.value - AXIS_W))
-const bounds = computed(() => paddedBounds(series.value?.vals || []))
+// What the change is measured from: the previous close on 1D, as brokers
+// quote a day's move, else the range's first price.
+const baseline = computed(() => series.value?.previousClose ?? series.value?.vals?.[0] ?? null)
+const bounds = computed(() => {
+  const vals = series.value?.vals || []
+  return paddedBounds(series.value?.previousClose ? [...vals, series.value.previousClose] : vals)
+})
 const ticks = computed(() => niceTicks(bounds.value.min, bounds.value.max, 3))
 
 function x(i) {
@@ -223,7 +234,7 @@ const areaPath = computed(() => {
 
 const up = computed(() => {
   const v = series.value?.vals || []
-  return v.length < 2 || v[v.length - 1] >= v[0]
+  return v.length < 2 || v[v.length - 1] >= baseline.value
 })
 const lineColor = computed(() => (up.value ? '#4cc38a' : '#e5484d'))
 
@@ -232,8 +243,9 @@ const hero = computed(() => {
   if (!vals || vals.length < 2) return null
   const i = scrub.value != null && scrub.value >= 0 && scrub.value < vals.length ? scrub.value : vals.length - 1
   const shown = vals[i]
-  const change = shown - vals[0]
-  const pct = vals[0] ? (change / vals[0]) * 100 : 0
+  const base = baseline.value
+  const change = shown - base
+  const pct = base ? (change / base) * 100 : 0
   return {
     price: fmtPrice(shown),
     change: `${fmtSignedUsd(change)} (${fmtPct(pct)})`,

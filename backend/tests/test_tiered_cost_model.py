@@ -10,7 +10,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from backend.backtest_evidence_options import (
+    EQUITY_COST_TIER_PRESETS,
     EvidenceOptionError,
+    execution_cost_model_hash,
     resolve_execution_cost_model,
     resolve_execution_cost_tiers,
     validate_evidence_options,
@@ -18,8 +20,13 @@ from backend.backtest_evidence_options import (
 from backend.backtest_summary import assert_execution_provenance_promotable
 from backend.portfolio_emulator import PortfolioEmulator, create_backtest_emulator
 from backend.simulated_execution import (
+    COST_TIER_PRESETS,
     ETF_LIQUID_EQUITY_COST_MODEL,
     ETF_LIQUID_SYMBOLS,
+    ETF_MEASURED_TIER_A_COST_MODEL,
+    ETF_MEASURED_TIER_A_SYMBOLS,
+    ETF_MEASURED_TIER_B_COST_MODEL,
+    ETF_MEASURED_TIER_B_SYMBOLS,
     LIQUIDITY_ADJUSTED_EQUITY_COST_MODEL,
     ExecutionCostModel,
     NextEventExecutionSimulator,
@@ -383,3 +390,173 @@ def test_the_guards_name_both_accepted_types():
         with pytest.raises(ValueError) as excinfo:
             build()
         assert "TieredExecutionCostModel" in str(excinfo.value)
+
+
+# ── etf-measured: the measured retail cost (Alpaca Rule 605 + real fills) ───
+
+def _measured():
+    return tiered_cost_model("etf-measured", BASE)
+
+
+def _one_way(model):
+    return model.spread_bps / 2.0 + model.slippage_bps + model.fee_bps
+
+
+TIER_A = {"SPY", "QQQ", "IWM"}
+TIER_B = {"TQQQ", "SQQQ", "UPRO", "SSO", "QLD", "TMF", "TLT", "GLD", "BIL",
+          "IBIT"}
+
+
+def test_the_measured_preset_is_accepted():
+    assert validate_evidence_options(
+        {"equity_cost_tiers": "etf-measured"})["equity_cost_tiers"] == (
+        "etf-measured")
+    assert validate_evidence_options(
+        {"evidence_mode": "off",
+         "equity_cost_tiers": " etf-measured "})["equity_cost_tiers"] == (
+        "etf-measured")
+
+
+def test_near_miss_preset_names_are_still_refused():
+    for junk in ("ETF-MEASURED", "etf-measured-central", "etf_measured",
+                 "etf-measured,etf-liquid"):
+        with pytest.raises(EvidenceOptionError):
+            validate_evidence_options({"equity_cost_tiers": junk})
+
+
+def test_the_measured_preset_still_requires_evidence_mode_off():
+    payload = dict(_RECORD, equity_cost_tiers="etf-measured")
+    with pytest.raises(EvidenceOptionError) as excinfo:
+        validate_evidence_options(payload)
+    assert "evidence_mode off" in str(excinfo.value)
+
+
+def test_every_accepted_preset_has_a_cost_table_and_vice_versa():
+    """The validator's closed set and the table it resolves through must not
+    drift: an id in one but not the other either refuses a valid run or
+    accepts one that dies at broker start."""
+    assert EQUITY_COST_TIER_PRESETS == frozenset(COST_TIER_PRESETS)
+
+
+def test_the_measured_tiers_hold_exactly_the_specified_symbols():
+    assert ETF_MEASURED_TIER_A_SYMBOLS == TIER_A
+    assert ETF_MEASURED_TIER_B_SYMBOLS == TIER_B
+    assert not TIER_A & TIER_B
+
+
+def test_measured_one_way_costs_per_symbol_are_0_6_2_0_and_23_2():
+    model = _measured()
+    for symbol in TIER_A:
+        assert model.model_for(symbol) is ETF_MEASURED_TIER_A_COST_MODEL
+        assert _one_way(model.model_for(symbol)) == pytest.approx(0.6, abs=1e-9)
+    for symbol in TIER_B:
+        assert model.model_for(symbol.lower()) is ETF_MEASURED_TIER_B_COST_MODEL
+        assert _one_way(model.model_for(symbol)) == pytest.approx(2.0, abs=1e-9)
+    for symbol in ("SNDK", "XLE", "GDX", "PSQ", "ETHA", "VOO"):
+        assert model.model_for(symbol) is BASE
+        assert _one_way(model.model_for(symbol)) == pytest.approx(23.2, abs=1e-9)
+
+
+def test_measured_tiers_charge_the_measured_fee():
+    """0.19 bps all-in on 71 real fills, rounded up."""
+    for tier in (ETF_MEASURED_TIER_A_COST_MODEL, ETF_MEASURED_TIER_B_COST_MODEL):
+        assert tier.fee_bps == 0.2
+        assert tier.latency == timedelta(0)
+
+
+def test_the_measured_composite_version_names_the_preset():
+    assert _measured().version == "equity-tiered-v1[etf-measured]"
+
+
+def test_the_measured_breakdown_names_each_tier_by_its_own_version():
+    """One preset id cannot label two tiers; a collision would silently drop
+    one tier's cost from the breakdown."""
+    assert _measured().one_way_cost_bps_by_tier() == {
+        "default": pytest.approx(23.2),
+        "equity-etf-measured-a-v1": pytest.approx(0.6),
+        "equity-etf-measured-b-v1": pytest.approx(2.0),
+    }
+
+
+def test_the_measured_preset_wraps_a_stressed_default():
+    wrapped = resolve_execution_cost_tiers(
+        "etf-measured", resolve_execution_cost_model(50.0))
+    by_tier = wrapped.one_way_cost_bps_by_tier()
+    assert by_tier["default"] == pytest.approx(50.0)
+    assert by_tier["equity-etf-measured-a-v1"] == pytest.approx(0.6)
+
+
+def _charged_bps(fill, quantity=10.0, mid=100.0):
+    return ((fill["spread_cost"] + fill["slippage_cost"] + fill["fees"])
+            / (quantity * mid) * 10_000.0)
+
+
+def test_an_spy_fill_through_the_emulator_is_charged_0_6_bps():
+    fill = _next_event_fill(_measured(), "SPY")
+    assert fill["cost_model_version"] == "equity-tiered-v1[etf-measured]"
+    # (100 + 0.3 bps half-spread) x (1 + 0.1 bps slippage).
+    assert fill["price"] == pytest.approx(100.004, abs=1e-6)
+    assert _charged_bps(fill) == pytest.approx(0.6, abs=1e-4)
+
+
+def test_a_tier_b_fill_through_the_emulator_is_charged_2_0_bps():
+    assert _charged_bps(_next_event_fill(_measured(), "TQQQ")) == (
+        pytest.approx(2.0, abs=1e-3))
+
+
+def test_the_legacy_immediate_path_charges_spy_0_6_bps_too():
+    emu = PortfolioEmulator(100_000.0, equity_cost_model=_measured())
+    price, fees, spread_cost, slippage_cost = emu._equity_fill(
+        "buy", 10.0, 100.0, symbol="SPY")
+    assert price == pytest.approx(100.004, abs=1e-6)
+    assert ((spread_cost + slippage_cost + fees) / 1_000.0 * 10_000.0) == (
+        pytest.approx(0.6, abs=1e-4))
+
+
+def test_the_measured_preset_leaves_an_untiered_symbol_byte_identical():
+    tiered = _next_event_fill(_measured(), "SNDK")
+    flat = _next_event_fill(BASE, "SNDK")
+    for key in ("price", "fees", "spread_cost", "slippage_cost"):
+        assert tiered[key] == flat[key]
+
+
+def test_a_measured_run_is_promotion_eligible():
+    sim, _ = _fill_one(_measured(), "SPY")
+    assert_execution_provenance_promotable(sim.execution_summary())
+
+
+# ── etf-liquid is frozen: its version and hash are in existing receipts ─────
+
+#: execution_cost_model_hash(tiered_cost_model("etf-liquid", BASE)), computed
+#: on the code BEFORE presets became tuples of tiers (f27e888d).
+_ETF_LIQUID_RECEIPT_HASH = (
+    "cost-sha256-"
+    "3218693e53278d07c034a5e9c72e353d70da6f4d1877f0d16dd5ec35d77da7c9")
+
+
+def test_etf_liquid_model_is_unchanged():
+    m = ETF_LIQUID_EQUITY_COST_MODEL
+    assert (m.version, m.spread_bps, m.slippage_bps, m.fee_bps, m.latency) == (
+        "equity-etf-liquid-v1", 8.0, 0.1, 0.3, timedelta(0))
+    assert ETF_LIQUID_SYMBOLS == frozenset(
+        {"SPY", "QQQ", "TQQQ", "QLD", "SQQQ", "BIL", "GLD", "IWM"})
+
+
+def test_etf_liquid_receipt_hash_and_version_are_unchanged():
+    model = _tiered()
+    assert model.version == "equity-tiered-v1[etf-liquid]"
+    assert execution_cost_model_hash(model) == _ETF_LIQUID_RECEIPT_HASH
+    assert execution_cost_model_hash(resolve_execution_cost_tiers(
+        "etf-liquid", resolve_execution_cost_model(None))) == (
+        _ETF_LIQUID_RECEIPT_HASH)
+
+
+def test_etf_liquid_costs_per_symbol_are_unchanged():
+    model = _tiered()
+    for symbol in ETF_LIQUID_SYMBOLS:
+        assert _one_way(model.model_for(symbol)) == pytest.approx(4.4, abs=1e-9)
+    # UPRO, SSO, TMF, TLT, IBIT are measured-tier symbols but NOT etf-liquid.
+    for symbol in ("UPRO", "SSO", "TMF", "TLT", "IBIT", "SNDK"):
+        assert _one_way(model.model_for(symbol)) == pytest.approx(23.2, abs=1e-9)
+    assert model.one_way_cost_bps_by_tier() == {
+        "default": pytest.approx(23.2), "etf-liquid": pytest.approx(4.4)}

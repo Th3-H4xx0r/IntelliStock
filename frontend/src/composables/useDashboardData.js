@@ -6,7 +6,7 @@
 import { ref, watch, onUnmounted } from 'vue'
 import { getToken } from '../utils/auth.js'
 import {
-  INDEX_SYMBOLS, SECTOR_ETFS, pctChangeOf, rangeForHoldingAge, sliceSinceMidnight, totalSpark,
+  INDEX_SYMBOLS, SECTOR_ETFS, pctChangeOf, anchorAtPreviousClose, rangeForHoldingAge, sliceSinceMidnight, totalSpark,
   isOccOptionSymbol, aggregateBySector, riskMetrics,
 } from '../utils/dashboardAnalytics.js'
 
@@ -22,12 +22,15 @@ export async function apiGet(path, { signal } = {}) {
   return res.json()
 }
 
-/** GET /symbol-historicals → { SYMBOL: [{ts, value}] } */
+/**
+ * GET /symbol-historicals → { results: { SYMBOL: [{ts, value}] }, previousClose: { SYMBOL: price } }.
+ * The server sends previous closes for 1D only.
+ */
 async function historicals(symbols, range) {
-  if (!symbols.length) return {}
+  if (!symbols.length) return { results: {}, previousClose: {} }
   const q = new URLSearchParams({ symbols: symbols.join(','), range })
   const d = await apiGet(`/symbol-historicals?${q}`)
-  return d?.results || {}
+  return { results: d?.results || {}, previousClose: d?.previous_close || {} }
 }
 
 /** Run `fn` every `ms` while the page is visible; stops on unmount. */
@@ -65,6 +68,8 @@ export function useAccountHoldings(brokerageId) {
             unrealizedPnlPct: Number(p.unrealizedPnlPct) || 0,
             lastPrice: p.lastPrice == null ? null : Number(p.lastPrice),
             avgEntryPrice: p.avgEntryPrice == null ? null : Number(p.avgEntryPrice),
+            dayPnl: p.dayPnl == null ? null : Number(p.dayPnl),
+            dayPnlPct: p.dayPnlPct == null ? null : Number(p.dayPnlPct),
           })),
       }
     } catch {
@@ -80,9 +85,9 @@ export function useAccountHoldings(brokerageId) {
       const hist = await historicals(positions.map(p => p.symbol), '1D')
       if (gen !== generation) return
       const out = {}
-      for (const [sym, pts] of Object.entries(hist)) {
+      for (const [sym, pts] of Object.entries(hist.results)) {
         const vals = sliceSinceMidnight(pts)
-        if (vals) out[sym] = vals
+        if (vals) out[sym] = anchorAtPreviousClose(vals, hist.previousClose[sym])
       }
       sparks.value = { ...sparks.value, daily: out }
     } catch {
@@ -110,7 +115,7 @@ export function useAccountHoldings(brokerageId) {
       try {
         const hist = await historicals(items.map(i => i.p.symbol), range)
         for (const { p, opened } of items) {
-          const vals = totalSpark(hist[p.symbol], opened, p.avgEntryPrice, p.lastPrice)
+          const vals = totalSpark(hist.results[p.symbol], opened, p.avgEntryPrice, p.lastPrice)
           if (vals) out[p.symbol] = vals
         }
       } catch { /* those rows draw no line */ }
@@ -173,7 +178,8 @@ async function quotes(universe, sortByPct) {
   const hist = await historicals(universe.map(u => u.symbol), '1D')
   const out = []
   for (const u of universe) {
-    const vals = (hist[u.symbol] || []).map(p => Number(p.value))
+    const vals = anchorAtPreviousClose(
+      (hist.results[u.symbol] || []).map(p => Number(p.value)), hist.previousClose[u.symbol])
     const pct = pctChangeOf(vals)
     if (pct == null) continue
     out.push({ ...u, pct, price: vals[vals.length - 1], values: vals })

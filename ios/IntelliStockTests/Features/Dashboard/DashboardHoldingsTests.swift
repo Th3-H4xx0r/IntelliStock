@@ -90,6 +90,18 @@ struct DashboardHoldingsSparklineTests {
         #expect(out["OLD"] == [20, 21])
     }
 
+    @Test func dailyPnlPrefersTheBrokersDayFigure() {
+        // Half the shares were bought today: the chart says +20%, the broker +$3.25.
+        let p = AccountPosition(symbol: "X", qty: 2, marketValue: 120, unrealizedPnl: -5, unrealizedPnlPct: -4, dayPnl: 3.25, dayPnlPct: 0.4)
+        let daily = HoldingRowPnl(position: p, spark: [100, 120], mode: .daily)
+        #expect(daily.hasPnl && daily.abs == 3.25 && daily.pct == 0.4)
+        #expect(HoldingRowPnl(position: p, spark: nil, mode: .daily).abs == 3.25)
+        #expect(HoldingRowPnl(position: p, spark: [100, 120], mode: .total).abs == -5)
+        let parsed = AccountPosition(json: ["symbol": "X", "dayPnl": 3.25, "dayPnlPct": 0.4])
+        #expect(parsed.dayPnl == 3.25 && parsed.dayPnlPct == 0.4)
+        #expect(AccountPosition(json: ["symbol": "X"]).dayPnl == nil)
+    }
+
     @Test func dailyPnlComesFromTheSparkRatio() {
         let p = AccountPosition(symbol: "X", qty: 2, marketValue: 120, unrealizedPnl: -5, unrealizedPnlPct: -4)
         let daily = HoldingRowPnl(position: p, spark: [100, 120], mode: .daily)

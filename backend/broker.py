@@ -3327,10 +3327,12 @@ def _bar_snapshot_enabled(cached_strategies) -> bool:
     unreachable, and a crashed run can be relaunched byte-identically for $0 —
     so the paired-experiment runner turns this OFF for its arms.
     `backtest_bar_snapshot_enabled=false` => an LLMCriticalFailure kills the
-    run instead of rewinding; that is the accepted trade."""
+    run instead of rewinding; that is the accepted trade.
+    2026-12-01: decided by backtest_bar_snapshot.snapshot_enabled (the flag
+    on any spec; OFF by default only for a document of no-LLM lanes)."""
     try:
-        cfg = _core_sleeve_cfg_raw(cached_strategies) or {}
-        return bool(cfg.get("backtest_bar_snapshot_enabled", True))
+        from backtest_bar_snapshot import snapshot_enabled
+        return snapshot_enabled(cached_strategies)
     except (TypeError, ValueError, AttributeError):
         return True
 
@@ -12206,6 +12208,14 @@ def _execute_live_command(adapter, cmd: dict, order_service=None) -> tuple[bool,
     ctype = str(cmd.get("type") or "").lower()
     payload = dict(cmd.get("payload") or {})
     try:
+        if ctype in ("swing_regrade", "wheel_manual_scan"):
+            # Operator-triggered wheel work (regrade one card, run a scan
+            # now). It places NO order and returns at once: the scoring runs
+            # on its own thread inside swing_trader.wheel_manual, so a `halt`
+            # behind it in this queue is never kept waiting.
+            from swing_trader import wheel_manual as _wheel_manual
+            return _wheel_manual.execute_command(
+                ctype, payload, instance_id=str(instance_id))
         if ctype == "halt":
             # Halt = set runCommand=False on the instance so the supervisor
             # kills the broker subprocess. Does NOT liquidate. Also cancel
@@ -21948,15 +21958,16 @@ while not shutdown_requested:
                         # FULL uncapped sources: assemble() applies the legacy
                         # caps (trades tail-1000, pv downsample-3000, logs
                         # tail-500) on read, so the document is unchanged while
-                        # the write stops rewriting megabytes every 2%.
+                        # the write stops rewriting megabytes every 2%. The
+                        # ISO conversion runs on the unwritten tail only.
                         _appended = {}
                         try:
-                            _appended['trade'] = _convert_datetimes_to_iso(
+                            _appended['trade'] = (
                                 list(portfolio_emulator.get_trade_history() or []))
                         except Exception:
                             pass
                         try:
-                            _appended['pv'] = _convert_datetimes_to_iso(
+                            _appended['pv'] = (
                                 list(portfolio_emulator.get_portfolio_history() or []))
                         except Exception:
                             pass
@@ -21967,11 +21978,12 @@ while not shutdown_requested:
                         # owners keying off the same bounded list would either
                         # duplicate or drop lines.
                         if _backtest_decisions is not None:
-                            _appended['decision'] = _convert_datetimes_to_iso(list(_backtest_decisions))
-                            _appended['refusal'] = _convert_datetimes_to_iso(list(_backtest_refusals))
+                            _appended['decision'] = list(_backtest_decisions)
+                            _appended['refusal'] = list(_backtest_refusals)
                         _brs.write_progress_tick(
                             _backtest_result_id, hot=_hot, metadata=_meta,
-                            appended=_appended, seqs=_steps_written)
+                            appended=_appended, seqs=_steps_written,
+                            convert=_convert_datetimes_to_iso)
                         progress_update_ok = True
                         _backtest_progress_fail_count = 0
                         try:
