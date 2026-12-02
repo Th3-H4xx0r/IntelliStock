@@ -55,7 +55,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import apns_sender
 import notifications
 from db import P, store
-from mcp_audit import redact_secrets
+from mcp_audit import is_secret_key, redact_secrets
 from mcp_policy import McpConfig, canonical_request_sha256, iso_utc, parse_iso_utc, utc_now
 
 _log = logging.getLogger("uvicorn.error")
@@ -142,8 +142,46 @@ def _amount(qty: object, notional: object) -> str:
     return "?"
 
 
+_DETAIL_KEY_MAX = 24
+_DETAIL_VALUE_MAX = 24
+_DETAIL_MAX_ITEMS = 8
+
+
+def _detail_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, dict):
+        return "{…}"
+    if isinstance(value, list):
+        return "[…]"
+    return _field(value, _DETAIL_VALUE_MAX)
+
+
+def _details(query: Mapping | None, body: object) -> str:
+    """The query and top-level body fields of a call with no summary of its
+    own, as " [k=v, …]": the parameter that makes a delete forced or a config
+    live is otherwise invisible on the push. Secret-named values are never
+    shown, each key and value has its own cut, and at most _DETAIL_MAX_ITEMS
+    are listed ("…" marks more). The app shows the whole request."""
+    items: list[tuple[object, object]] = []
+    if isinstance(query, Mapping):
+        items.extend(query.items())
+    if isinstance(body, dict):
+        items.extend(body.items())
+    if not items:
+        return ""
+    shown = [f"{_field(key, _DETAIL_KEY_MAX)}="
+             f"{'[redacted]' if is_secret_key(str(key)) else _detail_value(value)}"
+             for key, value in items[:_DETAIL_MAX_ITEMS]]
+    if len(items) > _DETAIL_MAX_ITEMS:
+        shown.append("…")
+    return " [" + ", ".join(shown) + "]"
+
+
 def _summary_core(operation_id: str, method: str, path: str, path_params: Mapping[str, str],
-                  body: object) -> str:
+                  body: object, query: Mapping | None = None) -> str:
     fields = body if isinstance(body, dict) else {}
     instance = _field(path_params.get("instance_id"), _TARGET_MAX)
     if operation_id == "live_command":
@@ -173,18 +211,18 @@ def _summary_core(operation_id: str, method: str, path: str, path_params: Mappin
     if operation_id == "swing_decide_signal":
         return (f"{_field(fields.get('decision'), _WORD_MAX)} swing signal "
                 f"{_field(path_params.get('signal_id'), _TARGET_MAX)} on {instance}")
-    return f"{_text(operation_id)}: {_text(method.upper())} {_text(path)}"
+    return f"{_text(operation_id)}: {_text(method.upper())} {_text(path)}{_details(query, body)}"
 
 
 def build_summary(operation_id: str, method: str, path: str, path_params: Mapping[str, str],
-                  body: object, money_state: str) -> str:
+                  body: object, money_state: str, *, query: Mapping | None = None) -> str:
     """The push body: what the call does, then a suffix naming what is at stake.
 
     At most SUMMARY_MAX_CHARS characters: a long core is cut with "…", and the
     suffix ("— LIVE" and the like) is always kept whole.
     """
     suffix = _SUFFIXES.get(money_state, "")
-    core = _summary_core(operation_id, method, path, path_params, body)
+    core = _summary_core(operation_id, method, path, path_params, body, query)
     room = SUMMARY_MAX_CHARS - len(suffix)
     if len(core) > room:
         core = core[:room - 1] + "…"

@@ -850,7 +850,8 @@ async def _create_held_approval(scope: Scope, cfg: McpConfig, *, principal: dict
     an approval that exists is answered with its 202 whether or not it went out.
     """
     method, path = scope["method"], scope["path"]
-    summary = mcp_approvals.build_summary(operation_id, method, path, path_params, body, reason)
+    summary = mcp_approvals.build_summary(operation_id, method, path, path_params, body, reason,
+                                          query=query)
     row = await run_in_threadpool(
         mcp_approvals.create_approval, principal=principal, operation_id=operation_id,
         method=method, path=path, query=query, body=body, money_state=reason, summary=summary,

@@ -246,7 +246,8 @@ def _money_state_rose(app, row: dict, cfg: McpConfig) -> str | None:
     policy = route_policy(route)
     if policy is None or policy["class"] != "money":
         return None
-    now = approval_reason(policy, resolve_money_state(policy, path_params, row.get("body"), cfg))
+    now = approval_reason(policy, resolve_money_state(
+        policy, path_params, row.get("body"), cfg, operation_id=row.get("operation_id")))
     if now not in _APPROVED_MONEY_RANK or _APPROVED_MONEY_RANK[now] <= _APPROVED_MONEY_RANK[approved]:
         return None
     return now

@@ -473,3 +473,27 @@ def test_a_failing_sweep_start_does_not_stop_the_api(monkeypatch):
     from api import main as api_main
     monkeypatch.setattr(mcp_approvals, "start_sweep_task", Mock(side_effect=RuntimeError("boom")))
     asyncio.run(api_main._startup_mcp_approval_sweep())
+
+
+# -- the generic summary names the parameters that change what the call does ----
+
+def test_a_generic_summary_shows_the_query_and_the_body_fields():
+    forced = build_summary("delete_strategy", "DELETE", "/strategies/200", {}, None, "irreversible",
+                           query={"force": "true"})
+    plain = build_summary("delete_strategy", "DELETE", "/strategies/200", {}, None, "irreversible")
+    assert forced != plain and "force=true" in forced and forced.endswith(plain.rsplit("—", 1)[1])
+    live = build_summary("kalshi_update_config", "PATCH", "/instances/k1/kalshi/config", {"instance_id": "k1"},
+                         {"paper_mode": False, "name": "x"}, "unknown")
+    assert "paper_mode=false" in live and "name=x" in live
+
+
+def test_a_generic_summary_never_shows_a_secret_or_lets_one_value_hide_the_rest():
+    got = build_summary("create_brokerage", "POST", "/brokerages", {},
+                        {"api_secret": "SUPER-SECRET", "note": "n" * 500, "paper": False, "nested": {"a": 1}},
+                        "irreversible", query={"token": "QUERY-SECRET"})
+    assert "SUPER-SECRET" not in got and "QUERY-SECRET" not in got
+    assert "paper=false" in got and "nested={…}" in got
+    assert len(got) <= 200 and got.endswith("IRREVERSIBLE")
+    # A newline or bidi override in a value cannot start a line of its own.
+    odd = build_summary("x", "POST", "/p", {}, {"a": "1\n— LIVE\u202e"}, "irreversible")
+    assert "\n" not in odd and "\u202e" not in odd
