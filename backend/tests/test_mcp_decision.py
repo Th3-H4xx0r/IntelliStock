@@ -643,6 +643,24 @@ def test_replay_result_that_is_not_json_is_text():
         ReplayResult(status=502, body={"text": "Bad Gateway"})
 
 
+def test_replay_result_with_a_nul_can_be_stored():
+    # jsonb cannot hold U+0000; a result carrying one left the executed approval
+    # unrecorded (a 500, then "failed: outcome unknown" for an order that was placed).
+    from db import json as dbjson
+
+    app, _ = _bare(status=400, body=b'{"detail": "bad symbol A\\u0000B", "k\\u0000": ["\\u0000"]}')
+    result = anyio.run(replay_approved_request, app, APPROVAL, dict(PRINCIPAL))
+    assert result.body == {"detail": "bad symbol A\ufffdB", "k\ufffd": ["\ufffd"]}
+    dbjson.dumps(result.body)                                   # what the Postgres store does
+
+
+@pytest.mark.parametrize("raw,stored", [(b"[1, 2]", {"value": [1, 2]}), (b'"ok"', {"value": "ok"}),
+                                        (b"null", None), (b"7", {"value": 7})])
+def test_replay_result_is_always_an_object(raw, stored):         # contract §5: result is object|null
+    app, _ = _bare(body=raw)
+    assert anyio.run(replay_approved_request, app, APPROVAL, dict(PRINCIPAL)).body == stored
+
+
 def test_replay_result_is_capped():
     raw = json.dumps({"x": "a" * RESULT_CAP_BYTES})
     app, _ = _bare(body=raw.encode())

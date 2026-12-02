@@ -27,6 +27,7 @@ import anyio
 from starlette.types import ASGIApp, Message
 
 from api.mcp_gate import REPLAY_SCOPE_KEY
+from mcp_audit import replace_nul
 
 _log = logging.getLogger("uvicorn.error")
 
@@ -53,13 +54,19 @@ def _reject_constant(name: str) -> object:
 
 
 def _result_body(raw: bytes) -> object:
-    """The response body parsed as JSON, else {"text": ...}; past RESULT_CAP_BYTES
-    serialized, {"truncated": True, "partial": <the first RESULT_CAP_BYTES characters>}."""
-    text = raw.decode("utf-8", errors="replace")
+    """The response body as the object the approval stores: the parsed JSON object,
+    None for JSON null, {"value": ...} for any other JSON that is not an object
+    (contract §5 types result as object|null), else {"text": ...}; past RESULT_CAP_BYTES serialized, {"truncated":
+    True, "partial": <the first RESULT_CAP_BYTES characters>}. U+0000 becomes
+    U+FFFD throughout: the store cannot hold it, and an outcome that cannot be
+    recorded would read as unknown."""
+    text = raw.decode("utf-8", errors="replace").replace("\x00", "\ufffd")
     try:
-        body = json.loads(text, parse_constant=_reject_constant)
+        body = replace_nul(json.loads(text, parse_constant=_reject_constant))
     except (ValueError, RecursionError):
         body = {"text": text}
+    if body is not None and not isinstance(body, dict):
+        body = {"value": body}
     if len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > RESULT_CAP_BYTES:
         return {"truncated": True, "partial": text[:RESULT_CAP_BYTES]}
     return body
