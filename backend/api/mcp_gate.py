@@ -13,7 +13,11 @@ header:
   gate never gates the one listener there is.
 - On the MCP listener (MCP_API_PORT) it is the whole gate. The switch, the token,
   the raw socket peer and the acting user must all check out (anything else is a
-  401), then the route's x-mcp policy decides (no policy or "never" is a 403).
+  401), then the route's x-mcp policy decides (no policy or "never" is a 403,
+  and so is any path under DENIED_PATH_PREFIXES, the MCP settings, whatever its
+  policy says). The switch is the one the operator sets in the app
+  (mcp_settings.gate_config: MCP_ENABLED only until a value is saved; off
+  when the settings cannot be read).
   The body is then read whole (413 past MCP_MAX_BODY_BYTES; 415 unless it is
   JSON sent as application/json, and also for JSON the gate cannot hash, that
   nests deeper than MAX_JSON_DEPTH or holds a number too large for a float),
@@ -73,6 +77,7 @@ import auth_utils
 import mcp_approvals
 import mcp_caps
 import mcp_idempotency
+import mcp_settings
 from db import schema
 from mcp_audit import AUDIT_TABLE, summarize_args, write_audit
 from mcp_policy import (
@@ -93,7 +98,14 @@ SERVICE_LEVEL_ROUTES = frozenset({
     ("GET", "/internal/mcp/openapi.json"),
     ("POST", "/internal/mcp/verify-password"),
     ("POST", "/internal/mcp/audit-event"),
+    ("POST", "/internal/mcp/sync"),
 })
+
+# Paths no MCP caller reaches, whatever the route's x-mcp says: the MCP
+# settings (the switch, the sign-in settings, enrolment links, lockouts). An
+# annotation is one line that a later edit could get wrong; this list is the
+# second lock. Matched case-insensitively, on the path and everything under it.
+DENIED_PATH_PREFIXES = ("/mcp/settings",)
 
 DEFAULT_CLIENT = "jarvis"
 CLIENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
@@ -130,13 +142,14 @@ _BAD_JWT_DETAIL = "Invalid or expired token"
 _PUBLIC_PORT_DEFAULT = "8000"
 
 
-# The gate's four tables (contract §6).
+# The gate's four tables (contract §6), and the two the app's MCP settings live in.
 MCP_TABLES = (mcp_approvals.APPROVALS_TABLE, mcp_approvals.DEVICES_TABLE,
-              mcp_idempotency.IDEMPOTENCY_TABLE, AUDIT_TABLE)
+              mcp_idempotency.IDEMPOTENCY_TABLE, AUDIT_TABLE,
+              mcp_settings.SETTINGS_TABLE, mcp_settings.COMMANDS_TABLE)
 
 
 def ensure_mcp_tables() -> None:
-    """Create the gate's four tables; idempotent DDL, raises on a store error.
+    """Create the gate's tables and the MCP settings tables; idempotent DDL, raises on a store error.
 
     Registering a table in db.schema does not create it, nothing on deploy runs
     a bare ensure_schema(), and the Postgres store does not create a missing
@@ -161,6 +174,15 @@ def _replay_principal(value: object) -> dict | None:
         return None
     return {"id": value["id"], "username": value.get("username"), "via": "mcp",
             "client": value.get("client")}
+
+
+def denied_path(path: object) -> bool:
+    """True for a path under DENIED_PATH_PREFIXES (any case, with or without a trailing part)."""
+    if not isinstance(path, str):
+        return True
+    lowered = path.lower()
+    return any(lowered == prefix or lowered.startswith(prefix + "/") or lowered.startswith(prefix + "%")
+               for prefix in DENIED_PATH_PREFIXES)
 
 
 def match_route(app: object, scope: Scope) -> tuple[BaseRoute | None, dict]:
@@ -478,7 +500,7 @@ class McpGateMiddleware:
     """Pass the public listener through untouched; gate the MCP listener."""
 
     def __init__(self, app: ASGIApp, *,
-                 config_loader: Callable[[], McpConfig] = McpConfig.from_env) -> None:
+                 config_loader: Callable[[], McpConfig] = mcp_settings.gate_config) -> None:
         self.app = app
         self.config_loader = config_loader
 
@@ -490,6 +512,8 @@ class McpGateMiddleware:
             # Only api.mcp_replay sets this key, in-process; it has no listener.
             await self._replay(scope, receive, send)
             return
+        # Never waits on the store (mcp_settings.gate_config): the port and the
+        # service token are all the public listener needs.
         cfg = self.config_loader()
         server = scope.get("server")
         if not server or server[1] != cfg.port or cfg.port == _public_api_port():
@@ -501,6 +525,13 @@ class McpGateMiddleware:
                 return
             await self.app(scope, receive, send)
             return
+        # On the MCP listener a loader backed by the app's settings refreshes a
+        # stale copy off the event loop (one read however many requests wait),
+        # then the switch is read again.
+        prepare = getattr(self.config_loader, "prepare", None)
+        if prepare is not None:
+            await prepare()
+            cfg = self.config_loader()
         await self._gate(scope, receive, send, cfg)
 
     async def _gate(self, scope: Scope, receive: Receive, send: Send, cfg: McpConfig) -> None:
@@ -510,8 +541,16 @@ class McpGateMiddleware:
             await self._unauthenticated(scope, receive, send, started, failure)
             return
         if (scope.get("method"), scope.get("path")) in SERVICE_LEVEL_ROUTES:
+            # The same body cap as every other call on this listener.
+            try:
+                body = await _read_body(scope, receive, cfg.max_body_bytes)
+            except _BodyTooLarge:
+                await _respond(scope, receive, send, 413, TOO_LARGE_DETAIL)
+                return
+            except _ClientGone:
+                return
             scope[SERVICE_SCOPE_KEY] = True
-            await self.app(scope, receive, send)
+            await self.app(scope, _buffered_receive(body, receive), send)
             return
 
         client_ok, client = _client_header(scope)
@@ -528,7 +567,7 @@ class McpGateMiddleware:
         route, path_params = match_route(scope.get("app"), scope)
         policy = route_policy(route)
         operation_id = getattr(route, "operation_id", None)
-        if policy is None or policy["class"] == "never":
+        if denied_path(scope.get("path")) or policy is None or policy["class"] == "never":
             await self._refuse(scope, receive, send, started, principal, operation_id,
                                status=403, detail=NOT_AVAILABLE_DETAIL, outcome="forbidden")
             return
@@ -786,7 +825,7 @@ class McpGateMiddleware:
         route, _ = match_route(scope.get("app"), scope)
         policy = route_policy(route)
         operation_id = getattr(route, "operation_id", None)
-        if policy is None or policy["class"] == "never":
+        if denied_path(scope.get("path")) or policy is None or policy["class"] == "never":
             await self._refuse_replay(scope, receive, send, started, principal, approval_id, operation_id,
                                       NOT_AVAILABLE_DETAIL)
             return

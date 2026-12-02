@@ -1,0 +1,859 @@
+"""MCP settings the operator changes in the app (web and iOS), kept in Postgres.
+
+The switch and the sign-in settings used to be environment variables on two
+containers. They now live in the McpSettings table, saved through the
+human-only routes in api/mcp_settings_routes.py:
+
+- row "settings": what the operator saved. A key that is absent or null falls
+  back to the api's environment (MCP_ENABLED, MCP_PUBLIC_BASE, MCP_RP_ID,
+  MCP_JARVIS_CLIENT_ID, MCP_JARVIS_REDIRECT_URI, MCP_EXTRA_ALLOWED_HOSTS), so a
+  deployment configured by environment keeps working untouched until someone
+  saves a value in the app, which then wins.
+- row "status": the MCP container's last report (POST /internal/mcp/sync).
+
+McpAdminCommands holds what the operator asked the MCP container to do
+(enroll, revoke sessions, clear lockouts). The container owns that state in its
+own SQLite store and cannot be reached from the api, so it pulls pending
+commands on each sync and acknowledges them on the next one.
+
+Secrets never enter Postgres. The service token and the TOTP encryption key
+come from the environment when set there; otherwise ensure_secrets generates
+them into MCP_SECRETS_DIR, a named volume the api mounts read-write and the MCP
+container read-only. Nothing here returns a secret: the views say only where
+each one comes from.
+
+Fail closed: when the settings row cannot be read, MCP reads as off (the gate
+refuses every service call and the listener stops), never as the environment's
+value, which could turn back on something the operator turned off.
+
+The sign-in rules are imported from mcp_server.config, the module the MCP
+container validates its own settings with, so both apply the same code.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import dataclasses
+import hashlib
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+import unicodedata
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from db import store
+from db.store import P
+from mcp_policy import McpConfig, iso_utc, parse_iso_utc, utc_now
+from mcp_server import config as signin
+
+_log = logging.getLogger(__name__)
+
+SETTINGS_TABLE = "McpSettings"
+COMMANDS_TABLE = "McpAdminCommands"
+SETTINGS_ID = "settings"
+STATUS_ID = "status"
+
+# The four fields the MCP container is built from (a change restarts it), then the switch and the chatbot expiry.
+SIGNIN_FIELDS = ("public_base", "jarvis_client_id", "jarvis_callback_port", "extra_allowed_hosts")
+STORED_FIELDS = ("enabled",) + SIGNIN_FIELDS + ("chatbot_approval_ttl_min",)
+# Effective values whose change means a different sign-in server.
+_SIGNIN_EFFECTIVE = ("public_base", "rp_id", "jarvis_client_id", "jarvis_redirect_uri", "extra_allowed_hosts")
+
+DEFAULT_CLIENT_ID = "jarvis"
+TTL_MAX_MIN = 10_080          # a week
+MAX_EXTRA_HOSTS = 20
+CACHE_TTL_S = 2.0             # how stale a request may read the switch; a local write invalidates at once
+STALE_LIMIT_S = 10.0          # a copy the gate may still use for telling the listeners apart
+SYNC_POLL_S = 5               # how often the MCP container syncs
+REACHABLE_WITHIN_S = 30       # a report older than this: the container is not reachable
+COMMAND_TTL_S = 600           # a command the container has not picked up by then expires
+ENROLL_TTL_S = signin.ENROLL_TTL_S   # an enrolment link's life, as the MCP container enforces it
+RECENT_COMMANDS = 20
+RESULT_MAX_CHARS = 200
+ENROLL_TOKEN_PREFIX = "mcpen_"   # mcp_server.admin.ENROLL_TOKEN_PREFIX
+COMMAND_KINDS = ("enroll", "revoke_session", "revoke_all", "clear_lockout")
+
+SECRETS_DIR_ENV = "MCP_SECRETS_DIR"
+SERVICE_TOKEN_FILE = "service_token"
+TOTP_KEY_FILE = "totp_enc_key"
+# The MCP container's group (backend/mcp_server/Dockerfile): it reads the files, nobody else in the api does.
+MCP_CONTAINER_GID = 10001
+_SECRET_FILE_MAX_BYTES = 4096
+_TOKEN_CACHE_TTL_S = 30.0
+
+_TRUE_WORDS = frozenset({"1", "true", "yes"})
+_HEX_ID = re.compile(r"[0-9a-f]{32}")
+SESSION_ID_RE = re.compile(r"[0-9a-f]{8,64}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class SettingsUnavailable(Exception):
+    """The settings row could not be read; callers fail closed."""
+
+
+class SettingsConflict(Exception):
+    """The settings row changed between the read a change was planned on and its save."""
+
+
+class SettingsInvalid(ValueError):
+    """A settings change broke a rule; errors lists every problem."""
+
+    def __init__(self, errors: list[str]) -> None:
+        self.errors = list(errors)
+        super().__init__(self.errors[0] if self.errors else "invalid settings")
+
+
+@dataclass(frozen=True)
+class Effective:
+    """The settings in force: the saved value of each field, else the environment's, else the default."""
+    enabled: bool
+    public_base: str | None
+    rp_id: str | None
+    jarvis_client_id: str
+    jarvis_callback_port: int | None
+    jarvis_redirect_uri: str | None
+    extra_allowed_hosts: tuple[str, ...]
+    chatbot_approval_ttl_min: int | None
+    sources: dict = field(default_factory=dict, compare=False)
+
+    def signin_payload(self) -> dict:
+        """What the MCP container builds its server from (POST /internal/mcp/sync); no secret."""
+        return {"public_base": self.public_base, "rp_id": self.rp_id, "jarvis_client_id": self.jarvis_client_id,
+                "jarvis_redirect_uri": self.jarvis_redirect_uri,
+                "extra_allowed_hosts": list(self.extra_allowed_hosts),
+                # The container takes a value over its own environment only when it was saved in the app.
+                "sources": {name: self.sources.get(name) for name in SIGNIN_FIELDS}}
+
+
+# -- reading -------------------------------------------------------------------------
+
+
+def read_stored() -> dict:
+    """The saved settings row ({} when none was ever saved); SettingsUnavailable when it cannot be read."""
+    try:
+        doc = store.get(SETTINGS_TABLE, SETTINGS_ID)
+    except Exception as exc:
+        # The type only: a message can quote the store's connection string.
+        raise SettingsUnavailable(type(exc).__name__) from None
+    return dict(doc) if isinstance(doc, Mapping) else {}
+
+
+def _env_text(env: Mapping[str, str], name: str) -> str | None:
+    value = (env.get(name) or "").strip()
+    return value or None
+
+
+def _stored_text(stored: Mapping, name: str) -> str | None:
+    value = stored.get(name)
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def _stored_int(stored: Mapping, name: str) -> int | None:
+    value = stored.get(name)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def effective(stored: Mapping, env: Mapping[str, str] | None = None) -> Effective:
+    """The settings in force for a saved row and an environment (see the module docstring)."""
+    env = os.environ if env is None else env
+    sources: dict = {}
+
+    if isinstance(stored.get("enabled"), bool):
+        enabled, sources["enabled"] = stored["enabled"], "app"
+    elif _env_text(env, "MCP_ENABLED") is not None:
+        enabled, sources["enabled"] = _env_text(env, "MCP_ENABLED").lower() in _TRUE_WORDS, "env"
+    else:
+        enabled, sources["enabled"] = False, "default"
+
+    public_base = _stored_text(stored, "public_base")
+    if public_base is not None:
+        sources["public_base"] = "app"
+    else:
+        public_base = _env_text(env, "MCP_PUBLIC_BASE")
+        sources["public_base"] = "env" if public_base is not None else "default"
+    host = signin.public_base_host(public_base) if public_base is not None else None
+    env_rp_id = _env_text(env, "MCP_RP_ID")
+    if host is None:
+        rp_id = env_rp_id if sources["public_base"] == "env" else None
+    elif sources["public_base"] == "app":
+        rp_id = signin.derive_rp_id(host, env_rp_id)
+    else:
+        rp_id = env_rp_id or host
+
+    client_id = _stored_text(stored, "jarvis_client_id")
+    if client_id is not None:
+        sources["jarvis_client_id"] = "app"
+    else:
+        client_id = _env_text(env, "MCP_JARVIS_CLIENT_ID")
+        sources["jarvis_client_id"] = "env" if client_id is not None else "default"
+        client_id = client_id or DEFAULT_CLIENT_ID
+
+    port = _stored_int(stored, "jarvis_callback_port")
+    if port is not None:
+        sources["jarvis_callback_port"] = "app"
+        redirect_uri = signin.redirect_uri_for(port)
+    else:
+        redirect_uri = _env_text(env, "MCP_JARVIS_REDIRECT_URI")
+        sources["jarvis_callback_port"] = "env" if redirect_uri is not None else "default"
+        port = signin.redirect_port(redirect_uri) if redirect_uri is not None else None
+
+    hosts = stored.get("extra_allowed_hosts")
+    if isinstance(hosts, list) and all(isinstance(item, str) for item in hosts):
+        extra_hosts, sources["extra_allowed_hosts"] = tuple(hosts), "app"
+    else:
+        raw = _env_text(env, "MCP_EXTRA_ALLOWED_HOSTS") or ""
+        extra_hosts = tuple(item.strip() for item in raw.split(",") if item.strip())
+        sources["extra_allowed_hosts"] = "env" if extra_hosts else "default"
+
+    ttl = _stored_int(stored, "chatbot_approval_ttl_min")
+    ttl = ttl if ttl is not None and ttl > 0 else None
+    sources["chatbot_approval_ttl_min"] = "app" if ttl is not None else "default"
+
+    return Effective(enabled=enabled, public_base=public_base, rp_id=rp_id, jarvis_client_id=client_id,
+                     jarvis_callback_port=port, jarvis_redirect_uri=redirect_uri, extra_allowed_hosts=extra_hosts,
+                     chatbot_approval_ttl_min=ttl, sources=sources)
+
+
+# A request may read the switch from a copy at most CACHE_TTL_S old; the api's
+# listener supervisor refreshes it every second off the event loop, so the
+# gate's hot path almost never touches the store itself.
+_cache_lock = threading.Lock()
+_cache: dict = {"at": float("-inf"), "stored": None}
+
+
+def invalidate_cache() -> None:
+    with _cache_lock:
+        _cache["at"] = float("-inf")
+
+
+def refresh_cache() -> dict | None:
+    """Read the row now and keep it; None (kept as such) when it cannot be read.
+
+    An unreadable row is logged when it becomes unreadable, not on every retry.
+    """
+    try:
+        stored = read_stored()
+    except SettingsUnavailable as exc:
+        if _cache.get("readable", True):
+            _log.warning("mcp settings unreadable (%s); MCP reads as off until they can be read", exc)
+        stored = None
+    with _cache_lock:
+        _cache.update(at=time.monotonic(), stored=stored, readable=stored is not None)
+    return None if stored is None else dict(stored)
+
+
+def cache_is_fresh(max_age_s: float = CACHE_TTL_S) -> bool:
+    with _cache_lock:
+        return time.monotonic() - _cache["at"] < max_age_s
+
+
+_refresh_lock = threading.Lock()
+
+
+def _refresh_if_stale() -> None:
+    """One read for any number of callers that found the copy stale at once."""
+    with _refresh_lock:
+        if not cache_is_fresh():
+            refresh_cache()
+
+
+async def ensure_fresh() -> None:
+    """Refresh a stale cached copy in a worker thread, so a caller on the event loop never blocks on the store."""
+    if not cache_is_fresh():
+        await asyncio.to_thread(_refresh_if_stale)
+
+
+def cached_stored(max_age_s: float = CACHE_TTL_S, *, refresh: bool = True) -> dict | None:
+    """The saved row from a copy at most max_age_s old; None when the last read failed.
+
+    With refresh=False it never touches the store: a stale copy younger than
+    STALE_LIMIT_S still answers, anything older (or none) reads as unreadable.
+    """
+    with _cache_lock:
+        age = time.monotonic() - _cache["at"]
+        if age < max_age_s or (not refresh and age < STALE_LIMIT_S):
+            stored = _cache["stored"]
+            return None if stored is None else dict(stored)
+        if not refresh:
+            return None
+    return refresh_cache()
+
+
+def current_enabled(env: Mapping[str, str] | None = None, *, refresh: bool = True) -> bool:
+    """The switch in force; False when the settings cannot be read."""
+    stored = cached_stored(refresh=refresh)
+    return False if stored is None else effective(stored, env).enabled
+
+
+def current_config(environ: Mapping[str, str] | None = None, *, refresh: bool = True) -> McpConfig:
+    """McpConfig.from_env with the app's switch (fail closed) and the service token from env or the secrets volume.
+
+    What the approval routes and the listener supervisor read (in worker
+    threads: with refresh it may read the store).
+    """
+    env = os.environ if environ is None else environ
+    cfg = McpConfig.from_env(env)
+    return dataclasses.replace(cfg, enabled=current_enabled(env, refresh=refresh),
+                               service_token=service_token(env))
+
+
+def gate_config(environ: Mapping[str, str] | None = None) -> McpConfig:
+    """current_config for the gate's event loop: never reads the store.
+
+    The gate tells the listeners apart with it (port and service token need no
+    store), and on the MCP listener awaits gate_config.prepare() (ensure_fresh)
+    and reads it again, so the switch it acts on is at most CACHE_TTL_S old.
+    A human request on the public listener never waits on the store.
+    """
+    return current_config(environ, refresh=False)
+
+
+gate_config.prepare = ensure_fresh  # type: ignore[attr-defined]
+
+
+# -- secrets -------------------------------------------------------------------------
+
+
+_token_cache: dict = {}
+
+
+def secrets_dir(env: Mapping[str, str] | None = None) -> str | None:
+    env = os.environ if env is None else env
+    value = (env.get(SECRETS_DIR_ENV) or "").strip()
+    return value if value and os.path.isabs(value) else None
+
+
+def _read_secret_file(directory: str | None, name: str) -> str | None:
+    if directory is None:
+        return None
+    try:
+        with open(os.path.join(directory, name), "rb") as handle:
+            raw = handle.read(_SECRET_FILE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > _SECRET_FILE_MAX_BYTES:
+        return None
+    try:
+        return raw.decode("ascii").strip() or None
+    except UnicodeDecodeError:
+        return None
+
+
+def _env_service_token(env: Mapping[str, str]) -> str | None:
+    """MCP_SERVICE_TOKEN exactly as McpConfig has always read it (stripped, at least 32 bytes), else None."""
+    return McpConfig.from_env(env).service_token
+
+
+def service_token(env: Mapping[str, str] | None = None) -> str | None:
+    """The service token: MCP_SERVICE_TOKEN when set and long enough, else the generated file, else None."""
+    env = os.environ if env is None else env
+    token = _env_service_token(env)
+    if token is not None:
+        return token
+    directory = secrets_dir(env)
+    if directory is None:
+        return None
+    now = time.monotonic()
+    cached = _token_cache.get(directory)
+    if cached is not None and now - cached[0] < _TOKEN_CACHE_TTL_S:
+        return cached[1]
+    token = _read_secret_file(directory, SERVICE_TOKEN_FILE)
+    token = token if token is not None and signin.valid_service_token(token) else None
+    _token_cache[directory] = (now, token)
+    return token
+
+
+def secret_sources(env: Mapping[str, str] | None = None) -> dict:
+    """Where each secret comes from: "env", "generated" or "missing". Never a value."""
+    env = os.environ if env is None else env
+    directory = secrets_dir(env)
+    if _env_service_token(env) is not None:
+        token = "env"
+    else:
+        found = _read_secret_file(directory, SERVICE_TOKEN_FILE)
+        token = "generated" if found is not None and signin.valid_service_token(found) else "missing"
+    env_key = _env_text(env, "MCP_TOTP_ENC_KEY")
+    if env_key is not None and signin.valid_master_key(env_key):
+        key = "env"
+    else:
+        found = _read_secret_file(directory, TOTP_KEY_FILE)
+        key = "generated" if found is not None and signin.valid_master_key(found) else "missing"
+    return {"service_token": token, "totp_enc_key": key}
+
+
+def _write_secret(directory: str, name: str, value: str) -> None:
+    """Write one secret file atomically: mode 0640, group MCP_CONTAINER_GID when the api may set it."""
+    path = os.path.join(directory, name)
+    tmp = f"{path}.tmp-{secrets.token_hex(8)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        os.write(fd, (value + "\n").encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(tmp, 0o640)
+        os.chown(tmp, -1, MCP_CONTAINER_GID)
+    except (OSError, AttributeError) as exc:
+        _log.warning("mcp secret %s: group not set (%s); the MCP container may not read it", name,
+                     type(exc).__name__)
+    os.replace(tmp, path)
+
+
+def ensure_secrets(env: Mapping[str, str] | None = None) -> dict:
+    """Generate each secret the environment does not set and the volume does not hold yet; never replace one.
+
+    Returns secret_sources(). A secret that stays "missing" (no MCP_SECRETS_DIR,
+    an unwritable volume, or a file that is there but invalid) is logged by
+    name only.
+    """
+    env = os.environ if env is None else env
+    directory = secrets_dir(env)
+    before = secret_sources(env)
+    if directory is not None:
+        wanted = []
+        if before["service_token"] == "missing" and _read_secret_file(directory, SERVICE_TOKEN_FILE) is None:
+            wanted.append((SERVICE_TOKEN_FILE, secrets.token_hex(32)))
+        if before["totp_enc_key"] == "missing" and _read_secret_file(directory, TOTP_KEY_FILE) is None:
+            wanted.append((TOTP_KEY_FILE, base64.b64encode(secrets.token_bytes(32)).decode("ascii")))
+        for name, value in wanted:
+            try:
+                os.makedirs(directory, exist_ok=True)
+                _write_secret(directory, name, value)
+            except OSError as exc:
+                _log.warning("mcp secret %s not generated (%s)", name, type(exc).__name__)
+        _token_cache.pop(directory, None)
+    after = secret_sources(env)
+    for name, source in after.items():
+        if source == "missing":
+            _log.warning("mcp secret %s is missing: set it in the environment or mount %s", name, SECRETS_DIR_ENV)
+    return after
+
+
+# -- changing the settings -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Plan:
+    """A validated change: the row to save, the settings before and after, and whether it needs the password."""
+    stored: dict
+    before: Effective
+    after: Effective
+    needs_password: bool
+    changed: tuple[str, ...]
+    rev: str | None = None        # the read row's revision; save() writes only over that one
+
+
+def _check_public_base(value: object, errors: list[str]) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or signin.public_base_host(value.strip()) is None:
+        errors.append("Public address must be https://host[:port] in lowercase, with no path, trailing slash, "
+                      "query, credentials or default port")
+        return None
+    return value.strip()
+
+
+def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = None) -> Plan:
+    """Validate a PUT /mcp/settings body against the saved row; SettingsInvalid listing every problem.
+
+    Only the fields present in body change. None clears a field (the
+    environment's value applies again); for the chatbot expiry None and 0 both
+    mean "never expire". The password is required when MCP goes from off to on
+    or a sign-in setting in force changes.
+    """
+    env = os.environ if env is None else env
+    errors: list[str] = []
+    unknown = sorted(str(key) for key in body if key not in STORED_FIELDS and key != "password")
+    if unknown:
+        errors.append("Unknown settings: " + ", ".join(unknown[:10]))
+    changes: dict = {}
+    if "enabled" in body:
+        if isinstance(body["enabled"], bool):
+            changes["enabled"] = body["enabled"]
+        else:
+            errors.append("enabled must be true or false")
+    if "public_base" in body:
+        before = len(errors)
+        value = _check_public_base(body["public_base"], errors)
+        if len(errors) == before:
+            changes["public_base"] = value
+    if "jarvis_client_id" in body:
+        value = body["jarvis_client_id"]
+        if value is None or (isinstance(value, str) and signin.valid_client_id(value.strip())):
+            changes["jarvis_client_id"] = value.strip() if isinstance(value, str) else None
+        else:
+            errors.append("Client id must be 1-64 characters from A-Z a-z 0-9 . _ -")
+    if "jarvis_callback_port" in body:
+        value = body["jarvis_callback_port"]
+        try:
+            if value is not None:
+                signin.redirect_uri_for(value)
+            changes["jarvis_callback_port"] = value
+        except ValueError:
+            errors.append("Jarvis callback port must be a whole number from 10 to 65535")
+    if "extra_allowed_hosts" in body:
+        value = body["extra_allowed_hosts"]
+        if value is None:
+            changes["extra_allowed_hosts"] = None
+        elif (not isinstance(value, list) or len(value) > MAX_EXTRA_HOSTS
+              or not all(isinstance(item, str) and signin.valid_extra_host(item.strip()) for item in value)):
+            errors.append(f"Extra allowed hosts must be at most {MAX_EXTRA_HOSTS} lowercase host[:port] values")
+        else:
+            changes["extra_allowed_hosts"] = list(dict.fromkeys(item.strip() for item in value))
+    if "chatbot_approval_ttl_min" in body:
+        value = body["chatbot_approval_ttl_min"]
+        if value is None or (isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= TTL_MAX_MIN):
+            changes["chatbot_approval_ttl_min"] = value or None
+        else:
+            errors.append(f"Chatbot approval expiry must be a whole number of minutes from 0 to {TTL_MAX_MIN} "
+                          "(0 or empty: never expire)")
+    if errors:
+        raise SettingsInvalid(errors)
+
+    before = effective(stored, env)
+    new_stored = {key: stored.get(key) for key in STORED_FIELDS if key in stored}
+    new_stored.update(changes)
+    after = effective(new_stored, env)
+    if after.enabled:
+        if after.public_base is None or after.jarvis_callback_port is None:
+            errors.append("Set the public address and the Jarvis callback port before turning MCP on")
+        host = signin.public_base_host(after.public_base) if after.public_base else None
+        if after.public_base is not None and host is None:
+            errors.append("The public address in force is not valid: set it here")
+        elif host is not None and (after.rp_id is None or signin.rp_id_problem(after.rp_id, host) is not None):
+            errors.append("The passkey host (MCP_RP_ID) does not match the public address: save the public "
+                          "address here to derive it")
+        if after.jarvis_callback_port is None and after.jarvis_redirect_uri is not None:
+            errors.append("The Jarvis callback in force is not valid: set the callback port here")
+        if not signin.valid_client_id(after.jarvis_client_id):
+            errors.append("The client id in force is not valid: set it here")
+        if not all(signin.valid_extra_host(item) for item in after.extra_allowed_hosts):
+            errors.append("The extra allowed hosts in force are not valid: set them here")
+    if errors:
+        raise SettingsInvalid(errors)
+    changed = tuple(name for name in _SIGNIN_EFFECTIVE if getattr(before, name) != getattr(after, name))
+    if before.enabled != after.enabled:
+        changed = ("enabled",) + changed
+    if before.chatbot_approval_ttl_min != after.chatbot_approval_ttl_min:
+        changed += ("chatbot_approval_ttl_min",)
+    needs_password = (after.enabled and not before.enabled) or any(name in _SIGNIN_EFFECTIVE for name in changed)
+    rev = stored.get("rev") if isinstance(stored.get("rev"), str) else None
+    return Plan(stored=new_stored, before=before, after=after, needs_password=needs_password, changed=changed,
+                rev=rev)
+
+
+def save(plan: Plan, *, user: Mapping) -> None:
+    """Write the planned row (every stored field, nulls included) over the revision it was planned on.
+
+    A compare-and-swap on "rev": a change planned on a copy that another save
+    has since replaced raises SettingsConflict and writes nothing, so a change
+    that needed no password can never put back an older switch or address.
+    """
+    doc = {"id": SETTINGS_ID, **{key: plan.stored.get(key) for key in STORED_FIELDS},
+           "updated_at": iso_utc(utc_now()), "updated_by": user.get("username"), "updated_by_id": user.get("id"),
+           "rev": uuid.uuid4().hex}
+    if store.get(SETTINGS_TABLE, SETTINGS_ID) is None:
+        try:
+            store.insert(SETTINGS_TABLE, {"id": SETTINGS_ID})   # an empty row reads exactly like no row
+        except Exception:
+            pass                                                 # another save created it first
+    when = P.field("rev").is_null() if plan.rev is None else P.field("rev").eq(plan.rev)
+    try:
+        if store.replace_if(SETTINGS_TABLE, SETTINGS_ID, when=when, doc=doc) is None:
+            raise SettingsConflict()
+    finally:
+        invalidate_cache()
+
+
+# -- commands for the MCP container -------------------------------------------------
+
+
+def _summary(kind: str, args: Mapping) -> str:
+    if kind == "enroll":
+        return f"Enrollment link for {_clean_text(args.get('username'), 64) or '?'}"
+    if kind == "revoke_session":
+        return f"Revoke session {_clean_text(args.get('session_id'), 12) or '?'}"
+    if kind == "revoke_all":
+        user = _clean_text(args.get("username"), 64)
+        return f"Revoke every session of {user}" if user else "Revoke every session"
+    user = _clean_text(args.get("username"), 64)
+    return f"Clear the sign-in lockout of {user}" if user else "Clear every sign-in lockout"
+
+
+def queue_command(kind: str, args: Mapping, *, user: Mapping) -> dict:
+    """Store a pending command for the container's next sync; the new row."""
+    if kind not in COMMAND_KINDS:
+        raise ValueError("unknown command")
+    row = {"id": uuid.uuid4().hex, "kind": kind, "args": dict(args), "summary": _summary(kind, args),
+           "status": "pending", "created_at": iso_utc(utc_now()), "created_by": user.get("id"),
+           "created_by_username": user.get("username"), "done_at": None, "result": None}
+    store.insert(COMMANDS_TABLE, row)
+    return row
+
+
+def _public_args(kind: str, args: Mapping) -> dict:
+    """A finished command's args, without an enrollment's token hash."""
+    return {key: value for key, value in args.items() if not (kind == "enroll" and key == "token_hash")}
+
+
+def _settle(row: dict, status: str, result: str | None) -> dict | None:
+    """Move a pending command to status (done, failed or expired) once; None when it was no longer pending."""
+    new = {**row, "status": status, "done_at": iso_utc(utc_now()), "result": result,
+           "args": _public_args(row.get("kind"), row.get("args") or {})}
+    return store.replace_if(COMMANDS_TABLE, row["id"], when=P.field("status").eq("pending"), doc=new)
+
+
+def _pending_rows() -> list[dict]:
+    rows = store.run(store.filter(COMMANDS_TABLE, {"status": "pending"}))
+    return sorted(rows, key=lambda row: (row.get("created_at") or "", row.get("id") or ""))
+
+
+def pending_commands(now: datetime | None = None) -> list[dict]:
+    """The commands the container should run now, oldest first.
+
+    An enrolment older than COMMAND_TTL_S expires instead (its link has run
+    out). A revoke or an unlock never expires: one queued while MCP was off
+    runs on the container's first sync after it is turned on, before it serves
+    again, and running either late is always safe.
+    """
+    now = utc_now() if now is None else now
+    out = []
+    for row in _pending_rows():
+        try:
+            age = (now - parse_iso_utc(row.get("created_at") or "")).total_seconds()
+        except ValueError:
+            age = COMMAND_TTL_S + 1
+        if row.get("kind") == "enroll" and age > COMMAND_TTL_S:
+            _settle(row, "expired", "Not picked up by the MCP server in time")
+            continue
+        out.append({"id": row["id"], "kind": row["kind"], "args": dict(row.get("args") or {})})
+    return out
+
+
+def ack_commands(acks: object) -> list[dict]:
+    """Settle the commands the container reports as run; the settled rows. Malformed acks are skipped."""
+    settled = []
+    if not isinstance(acks, list):
+        return settled
+    for ack in acks[:100]:
+        if not isinstance(ack, Mapping):
+            continue
+        command_id, ok = ack.get("id"), ack.get("ok")
+        if not isinstance(command_id, str) or not _HEX_ID.fullmatch(command_id) or not isinstance(ok, bool):
+            continue
+        row = store.get(COMMANDS_TABLE, command_id)
+        if not isinstance(row, Mapping) or row.get("status") != "pending":
+            continue
+        done = _settle(dict(row), "done" if ok else "failed", _clean_text(ack.get("result"), RESULT_MAX_CHARS))
+        if done is not None:
+            settled.append(done)
+    return settled
+
+
+def command_public(row: Mapping) -> dict:
+    return {"id": row.get("id"), "kind": row.get("kind"), "summary": row.get("summary"),
+            "status": row.get("status"), "created_at": row.get("created_at"), "done_at": row.get("done_at"),
+            "result": row.get("result")}
+
+
+def recent_commands(limit: int = RECENT_COMMANDS) -> list[dict]:
+    newest = store.order_by(store.filter(COMMANDS_TABLE, {}), index="created_at", desc=True)
+    return [command_public(row) for row in store.run(store.limit(newest, limit))]
+
+
+def new_enrollment_token() -> tuple[str, str]:
+    """(token, sha256 hex): the link carries the token, the command only its hash (mcp_server.crypto.hash_token)."""
+    token = ENROLL_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    return token, hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+# -- the container's report -----------------------------------------------------------
+
+
+def _clean_text(value: object, limit: int) -> str | None:
+    """Printable text cut to limit; None for anything else. Control and format characters go."""
+    if not isinstance(value, str):
+        return None
+    text = "".join(ch for ch in value if unicodedata.category(ch)[0] not in ("C",))
+    text = text.strip()[:limit]
+    return text or None
+
+
+def _count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1_000_000 else None
+
+
+def _unix_iso(value: object) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return iso_utc(datetime.fromtimestamp(float(value), tz=timezone.utc))
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def sanitize_report(report: object) -> dict:
+    """The container's status report reduced to known fields of known types; anything else is dropped."""
+    report = report if isinstance(report, Mapping) else {}
+    sessions = []
+    for item in (report.get("sessions") if isinstance(report.get("sessions"), list) else [])[:50]:
+        if not isinstance(item, Mapping) or not isinstance(item.get("id"), str):
+            continue
+        if not SESSION_ID_RE.fullmatch(item["id"]):
+            continue
+        sessions.append({"id": item["id"][:12], "username": _clean_text(item.get("username"), 128),
+                         "client_id": _clean_text(item.get("client_id"), 64),
+                         "created_at": _unix_iso(item.get("created_at")),
+                         "last_used_at": _unix_iso(item.get("last_used_at")),
+                         "expires_at": _unix_iso(item.get("expires_at"))})
+    lockouts = []
+    for item in (report.get("lockouts") if isinstance(report.get("lockouts"), list) else [])[:50]:
+        if not isinstance(item, Mapping) or item.get("scope") not in ("user", "global"):
+            continue
+        lockouts.append({"scope": item["scope"],
+                         "username": _clean_text(item.get("username"), 128) if item["scope"] == "user" else None,
+                         "until": _unix_iso(item.get("until"))})
+    schema_hash = report.get("schema_hash")
+    fingerprint = report.get("fingerprint")
+    return {
+        "enrolled_users": _count(report.get("enrolled_users")),
+        "active_sessions": _count(report.get("active_sessions")),
+        "sessions": sessions,
+        "lockouts": lockouts,
+        "kill_switch": report.get("kill_switch") if isinstance(report.get("kill_switch"), bool) else None,
+        "applied": report.get("applied") if isinstance(report.get("applied"), bool) else None,
+        "schema_hash": schema_hash if isinstance(schema_hash, str) and _SHA256.fullmatch(schema_hash) else None,
+        "fingerprint": fingerprint if isinstance(fingerprint, str) and _SHA256.fullmatch(fingerprint) else None,
+        "configured": report.get("configured") if isinstance(report.get("configured"), bool) else None,
+        "problems": [text for text in (_clean_text(item, 200) for item in
+                                       (report.get("problems") if isinstance(report.get("problems"), list)
+                                        else [])[:10]) if text],
+        "version": _clean_text(report.get("version"), 32),
+    }
+
+
+def record_status(report: object) -> None:
+    doc = {"id": STATUS_ID, **sanitize_report(report), "reported_at": iso_utc(utc_now())}
+    store.insert(SETTINGS_TABLE, doc, conflict="replace")
+
+
+# -- the view the apps show --------------------------------------------------------
+
+
+_listener = {"running": False}
+
+
+def set_listener_running(running: bool) -> None:
+    """Called by the api's listener supervisor (api.server_config)."""
+    _listener["running"] = bool(running)
+
+
+def listener_running() -> bool:
+    return _listener["running"]
+
+
+def _age_s(stamp: object, now: datetime) -> float | None:
+    try:
+        return (now - parse_iso_utc(stamp)).total_seconds() if isinstance(stamp, str) else None
+    except ValueError:
+        return None
+
+
+def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None,
+         now: datetime | None = None) -> dict:
+    """GET /mcp/settings: the settings in force, where each came from, the status and recent commands.
+
+    Never a secret: the "secrets" block says only where each one comes from.
+    SettingsUnavailable propagates (the route answers 503).
+    """
+    env = os.environ if env is None else env
+    now = utc_now() if now is None else now
+    stored = read_stored()
+    eff = effective(stored, env)
+    try:
+        status = store.get(SETTINGS_TABLE, STATUS_ID) or {}
+    except Exception:
+        status = {}
+    age = _age_s(status.get("reported_at"), now)
+    reachable = age is not None and age <= REACHABLE_WITHIN_S
+    applied = status.get("applied") if reachable else None
+    updated_at = stored.get("updated_at")
+    if applied is not None and isinstance(updated_at, str) and str(status.get("reported_at") or "") < updated_at:
+        applied = None    # the report predates the last save
+    try:
+        commands = recent_commands()
+    except Exception:
+        commands = []
+    return {
+        "enabled": eff.enabled,
+        "public_base": eff.public_base,
+        "rp_id": eff.rp_id,
+        "jarvis_client_id": eff.jarvis_client_id,
+        "jarvis_callback_port": eff.jarvis_callback_port,
+        "jarvis_redirect_uri": eff.jarvis_redirect_uri,
+        "extra_allowed_hosts": list(eff.extra_allowed_hosts),
+        "chatbot_approval_ttl_min": eff.chatbot_approval_ttl_min,
+        "sources": dict(eff.sources),
+        "secrets": secret_sources(env),
+        "status": {
+            "listener_running": listener_running(),
+            "mcp_reachable": reachable,
+            "last_report_at": status.get("reported_at"),
+            "settings_applied": applied,
+            "kill_switch": status.get("kill_switch") if reachable else None,
+            "enrolled_users": status.get("enrolled_users"),
+            "active_sessions": status.get("active_sessions"),
+            "sessions": list(status.get("sessions") or []),
+            "lockouts": list(status.get("lockouts") or []),
+            "schema_hash": schema_hash,
+            "mcp_schema_hash": status.get("schema_hash"),
+            "configured": status.get("configured") if reachable else None,
+            "problems": list(status.get("problems") or []) if reachable else [],
+        },
+        "commands": commands,
+        "updated_at": updated_at,
+        "updated_by": stored.get("updated_by"),
+    }
+
+
+# -- chatbot approvals (review finding C-10) ------------------------------------------
+
+
+def chatbot_approval_ttl_s() -> int | None:
+    """Seconds a chatbot approval stays approvable, or None (the default): never expires.
+
+    SettingsUnavailable when the settings cannot be read, so the caller refuses
+    rather than guessing.
+    """
+    stored = cached_stored()
+    if stored is None:
+        raise SettingsUnavailable("unreadable")
+    ttl = effective(stored).chatbot_approval_ttl_min
+    return None if ttl is None else ttl * 60
+
+
+def chatbot_approval_expired(created_at: object, *, now: datetime | None = None) -> bool:
+    """True when a pending chatbot tool call created at created_at may no longer be approved.
+
+    created_at is the message's stamp (chatbot.conversations: naive UTC ISO
+    with a "Z"). An unreadable stamp counts as expired once a limit is set;
+    with no limit nothing expires. SettingsUnavailable propagates.
+    """
+    ttl = chatbot_approval_ttl_s()
+    if ttl is None:
+        return False
+    now = utc_now() if now is None else now
+    try:
+        text = str(created_at).rstrip("Z")
+        created = datetime.fromisoformat(text)
+        created = created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created
+    except (TypeError, ValueError):
+        return True
+    return (now - created).total_seconds() > ttl

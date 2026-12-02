@@ -140,7 +140,10 @@ nonisolated final class ApiClient: Sendable {
             if http.statusCode == 401, let tokens {
                 await tokens.clear(ifCurrent: sentToken)
             }
-            throw ApiError.from(status: http.statusCode, body: data, transport: nil)
+            throw ApiError.from(
+                status: http.statusCode, body: data, transport: nil,
+                retryAfter: http.value(forHTTPHeaderField: "Retry-After")
+            )
         }
 
         if let fresh = Self.refreshedToken(from: http), let tokens {

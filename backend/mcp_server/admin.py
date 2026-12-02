@@ -8,6 +8,7 @@ Commands:
     revoke <session-id-prefix>      revoke the one session whose id starts with the prefix (8+ characters)
     revoke-all [--user <username>]  revoke every active session, or every active session of one user
     disable / enable                set or clear the kill switch (every /mcp, sign-in and token request gets 503)
+    unlock [--user <username>]      lift sign-in lockouts: one user's, or every one (the global lockout too)
     rotate-signing-key              replace the signing key: every access token stops verifying, refresh still works
     status                          the kill switch, enrolled users, active sessions and the current key id
 
@@ -36,7 +37,7 @@ from mcp_server.authdb import AuthDB
 from mcp_server.config import ENROLL_TTL_S, Settings, SettingsError, load_settings
 from mcp_server.crypto import hash_token, new_token
 from mcp_server.sessions import SessionInfo, SessionService
-from mcp_server.throttle import normalize_username
+from mcp_server.throttle import LoginThrottle, normalize_username
 from mcp_server.tokens import AccessTokenIssuer, SigningKeyring
 
 PROG = "python -m mcp_server.admin"
@@ -52,7 +53,8 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_SETTINGS = 2
 
-MUTATING_COMMANDS = frozenset({"enroll", "revoke", "revoke-all", "disable", "enable", "rotate-signing-key"})
+MUTATING_COMMANDS = frozenset({"enroll", "revoke", "revoke-all", "disable", "enable", "rotate-signing-key",
+                               "unlock"})
 
 # Same order as tokens.SigningKeyring's current key, read without unsealing or creating one.
 _CURRENT_KID_SQL = ("SELECT kid FROM signing_keys WHERE retired_at IS NULL "
@@ -78,18 +80,38 @@ def create_enrollment(db: AuthDB, settings: Settings, username: str, *, clock,
     if not username.strip():
         raise ValueError("username must not be empty")
     token = new_token(ENROLL_TOKEN_PREFIX)
+    expires_at = add_enrollment(db, username, hash_token(token), clock=clock, ttl_s=ttl_s)
+    return f"{settings.public_base}/enroll?t={token}", expires_at
+
+
+def add_enrollment(db: AuthDB, username: str, token_hash: str, *, clock, ttl_s: int = ENROLL_TTL_S,
+                   expires_at: Optional[float] = None) -> float:
+    """Store a single-use enrollment under token_hash; its expires_at.
+
+    create_enrollment's store step, also used for a link the operator made in
+    the app (the API keeps the token and hands this server its hash). The link
+    runs out at expires_at when given, never later than ttl_s from now. Every
+    other enrollment of the same username that has not completed is deleted in
+    the same transaction. A token_hash already stored is left as it is (the
+    same command delivered twice).
+    """
+    if not username.strip():
+        raise ValueError("username must not be empty")
     with db.tx() as conn:
         now = clock()
-        expires_at = now + ttl_s
+        found = conn.execute("SELECT expires_at FROM enrollments WHERE token_hash = ?", (token_hash,)).fetchone()
+        if found is not None:
+            return found["expires_at"]
+        until = now + ttl_s if expires_at is None else min(float(expires_at), now + ttl_s)
         name = normalize_username(username)
         for row in conn.execute("SELECT token_hash, username FROM enrollments WHERE completed_at IS NULL").fetchall():
             if normalize_username(row["username"] or "") == name:
                 conn.execute("DELETE FROM enrollments WHERE token_hash = ?", (row["token_hash"],))
         conn.execute(
             "INSERT INTO enrollments (token_hash, username, created_at, expires_at, stage) VALUES (?, ?, ?, ?, ?)",
-            (hash_token(token), username, now, expires_at, ENROLL_FIRST_STAGE),
+            (token_hash, username, now, until, ENROLL_FIRST_STAGE),
         )
-    return f"{settings.public_base}/enroll?t={token}", expires_at
+    return until
 
 
 def _iso(ts: Optional[float]) -> str:
@@ -154,6 +176,8 @@ def _parser(out: TextIO) -> _Parser:
     commands.add_parser("disable", help="turn the MCP server off (503 everywhere)", out=out)
     commands.add_parser("enable", help="turn the MCP server back on", out=out)
     commands.add_parser("rotate-signing-key", help="invalidate every access token (refresh still works)", out=out)
+    unlock = commands.add_parser("unlock", help="lift sign-in lockouts", out=out)
+    unlock.add_argument("--user", metavar="username", help="only this user's lockout")
     commands.add_parser("status", help="kill switch, users, sessions and signing key", out=out)
     return parser
 
@@ -280,6 +304,11 @@ class _Admin:
         self.say("MCP server enabled")
         return EXIT_OK
 
+    def unlock(self, args: argparse.Namespace) -> int:
+        lifted = LoginThrottle(self.db, clock=self.clock, on_lockout=lambda *a: None).clear(args.user)
+        self.say(f"Lifted {lifted} lockout(s)")
+        return EXIT_OK
+
     def rotate_signing_key(self, args: argparse.Namespace) -> int:
         kid = self.keyring.rotate()
         self.audit.record("signing_key_rotated", kid=kid, source=AUDIT_SOURCE)
@@ -322,6 +351,7 @@ def main(argv: Optional[list[str]] = None, *, env: Optional[Mapping[str, str]] =
             "disable": admin.disable,
             "enable": admin.enable,
             "rotate-signing-key": admin.rotate_signing_key,
+            "unlock": admin.unlock,
             "status": admin.status,
         }
         after_id = admin.last_event_id()

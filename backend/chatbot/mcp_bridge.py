@@ -222,6 +222,14 @@ def resolve_mcp_pending(
             "use /chatbot/conversations/{id}/confirm-tool for the standard flow."
         )
 
+    if approved:
+        # An approval past the operator's expiry (MCP settings) ends as expired
+        # and never runs; with no expiry set nothing changes (review C-10).
+        from chatbot.approval_expiry import refuse_if_expired
+        refuse_if_expired(conn, user_id, conversation_id, message_id, pending_msg,
+                          changes={"status": conv_store.STATUS_COMPLETE, "pending_tool": None},
+                          extra={"via": "claude-cli-mcp"})
+
     # Approve moves the row to "executing" while the tool runs; decline
     # resolves it outright. Either way the swap only succeeds from
     # "pending", so an approve racing a decline applies exactly one.

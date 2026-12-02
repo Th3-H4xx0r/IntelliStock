@@ -35,6 +35,8 @@ OPENAPI_PATH = "/internal/mcp/openapi.json"
 HEALTH_PATH = "/health"
 VERIFY_PASSWORD_PATH = "/internal/mcp/verify-password"
 AUDIT_EVENT_PATH = "/internal/mcp/audit-event"
+SYNC_PATH = "/internal/mcp/sync"
+SYNC_TIMEOUT_S = 10.0
 # verify-password's wrong-password body (contract section 4). The gate's own 401 is
 # {"detail": "mcp: unauthenticated"} (contract section 2).
 INVALID_CREDENTIALS_DETAIL = "invalid credentials"
@@ -165,7 +167,7 @@ class ApiClient:
 
     async def request(self, method: str, path: str, *, acting_user: Optional[str],
                       query: Optional[Mapping[str, Any]] = None, json_body: Any = None,
-                      idempotency_key: Optional[str] = None) -> ApiResponse:
+                      idempotency_key: Optional[str] = None, timeout_s: Optional[float] = None) -> ApiResponse:
         """One call to the API; ValueError on bad input before any I/O, ApiUnavailable on failure."""
         if idempotency_key is not None and not (
                 isinstance(idempotency_key, str) and IDEMPOTENCY_KEY_RE.fullmatch(idempotency_key)):
@@ -180,6 +182,8 @@ class ApiClient:
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
         extra = {} if json_body is None else {"json": json_body}
+        if timeout_s is not None:
+            extra["timeout"] = httpx.Timeout(timeout_s)
         params = None if query is None else _query_items(query)
         try:
             async with self._client.stream(method, path, params=params, headers=headers, **extra) as resp:
@@ -249,6 +253,17 @@ class ApiClient:
         except ApiUnavailable:
             return None
         return resp.status
+
+    async def sync(self, payload: Mapping[str, Any]) -> tuple[Optional[int], Optional[dict]]:
+        """POST /internal/mcp/sync: (status, body). (None, None) when the API cannot be reached; the body is
+        None unless the answer is a 200 with a JSON object."""
+        try:
+            resp = await self.request("POST", SYNC_PATH, acting_user=None, json_body=dict(payload),
+                                      timeout_s=SYNC_TIMEOUT_S)
+        except ApiUnavailable:
+            return None, None
+        body = resp.body if resp.status == 200 and isinstance(resp.body, dict) else None
+        return resp.status, body
 
     async def aclose(self) -> None:
         await self._client.aclose()

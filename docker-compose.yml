@@ -190,6 +190,11 @@ services:
       # iOS over-the-air updates (api/app_updates.py): the current and the
       # previous .ipa plus their index, kept across redeploys.
       - app_updates:/app/app_updates
+      # The MCP server's two secrets when .env does not set them: the api
+      # generates MCP_SERVICE_TOKEN and MCP_TOTP_ENC_KEY here the first time
+      # MCP is turned on in the app (backend/mcp_settings.py); the mcp service
+      # reads them read-only. Never in Postgres, never returned by a route.
+      - mcp_secrets:/app/mcp_secrets
     env_file:
       - .env
     environment:
@@ -205,6 +210,7 @@ services:
       # address or the dokploy-network subnet (docs/runbooks/users-and-login.md).
       - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
       - APP_UPDATES_DIR=/app/app_updates
+      - MCP_SECRETS_DIR=/app/mcp_secrets
       # Optional: the https origin install links point at. Unset, the API uses
       # the https origin the app called it on (the proxy's X-Forwarded-*).
       - APP_UPDATES_PUBLIC_URL=${APP_UPDATES_PUBLIC_URL:-}
@@ -261,6 +267,8 @@ services:
     volumes:
       # The auth store (mcp_auth.sqlite3): users, passkeys, sessions, signing keys.
       - mcp_data:/data
+      # The secrets the api generated when .env sets none (read-only here).
+      - mcp_secrets:/secrets:ro
     read_only: true
     tmpfs:
       - /tmp
@@ -279,6 +287,7 @@ services:
       - MCP_TOTP_ENC_KEY=${MCP_TOTP_ENC_KEY:-}
       - MCP_EXTRA_ALLOWED_HOSTS=${MCP_EXTRA_ALLOWED_HOSTS:-}
       - MCP_LOG_LEVEL=${MCP_LOG_LEVEL:-info}
+      - MCP_SECRETS_DIR=/secrets
     deploy:
       resources:
         limits:
@@ -617,6 +626,8 @@ volumes:
     name: intellistock_app_updates  # Plain name: a changed project slug must not orphan the builds
   mcp_data: # The MCP server's auth store (mcp service only)
     name: intellistock_mcp_data  # Plain name: a changed project slug must not orphan the enrolled sign-ins
+  mcp_secrets: # The MCP service token and TOTP key the api generated (api read-write, mcp read-only)
+    name: intellistock_mcp_secrets  # Plain name: a changed project slug must not orphan the TOTP key
 
 networks:
   # The MCP server's link to the api: only api and mcp join it. The api's MCP

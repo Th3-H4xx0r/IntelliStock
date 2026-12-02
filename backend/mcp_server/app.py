@@ -13,24 +13,28 @@ go outside everything:
   with the escape hatch, because tailscale serve can forward a Host that
   differs from MCP_PUBLIC_BASE and every request would otherwise fail silently.
 - DisabledMiddleware answers 503 on /mcp, /authorize, /token, /login* and
-  /enroll* while the admin CLI's kill switch is set.
+  /enroll* while the admin CLI's kill switch is set, and while MCP is off in
+  the operator's app settings or the api has not confirmed it is on
+  (settings_sync: no answer, no MCP).
 
-The lifespan enters the SDK's own (its session manager) and then runs the
-schema watcher, the audit flush loop and housekeeping every 60 s beside the
-server; on shutdown it cancels them and closes the API client.
+The lifespan enters the SDK's own (its session manager), makes one settings
+sync, and then runs the schema watcher, the audit flush loop, the settings sync
+loop and housekeeping every 60 s beside the server; on shutdown it cancels them
+and closes the API client.
 
 Sign-in serialises attempts with in-process asyncio locks (login.py), so the
 server must run as one process with one event loop: uvicorn with one worker.
 
 build_unconfigured_app is what the container serves when the settings are
 incomplete: /healthz, and 503 everywhere else, so a stack merged before its
-configuration exists idles instead of crash-looping.
+configuration exists idles instead of crash-looping. When it can reach the api
+it keeps syncing, so the settings saved in the app restart it configured.
 """
 import contextlib
 import logging
 import time
 from dataclasses import dataclass
-from typing import AsyncIterator, Callable, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 
 import anyio
 import httpx
@@ -55,6 +59,7 @@ from mcp_server.pages import WebDeps, static_routes
 from mcp_server.passkeys import PasskeyService
 from mcp_server.schema_watcher import SchemaWatcher
 from mcp_server.sessions import ReuseEvent, SessionService
+from mcp_server.settings_sync import SettingsSync
 from mcp_server.throttle import LoginThrottle
 from mcp_server.tokens import AccessTokenIssuer, McpTokenVerifier, SigningKeyring
 from mcp_server.tools import ToolRegistry, make_server
@@ -64,6 +69,7 @@ MCP_PATH = "/mcp"
 HEALTHZ_PATH = "/healthz"
 MAX_MCP_BODY_BYTES = 1_048_576
 HOUSEKEEPING_INTERVAL_S = 60.0
+SYNC_AT_START_TIMEOUT_S = 12.0
 ENROLLMENT_RETENTION_S = 86_400
 MAX_LOGGED_HOSTS = 256  # distinct rejected Host values logged; a scanner could send endless new ones
 # The kill switch covers every path that signs in, issues a token or runs a tool.
@@ -89,11 +95,23 @@ class Deps:
     watcher: SchemaWatcher
     provider: IntelliStockOAuthProvider
     clock: Callable[[], float]
+    sync: SettingsSync
+
+    def disabled(self) -> bool:
+        """True while the CLI kill switch is set or the app's settings do not say MCP is on."""
+        return self.db.get_flag(DISABLED_FLAG) or not self.sync.enabled_now()
 
 
 def build_deps(settings: Settings, *, clock: Callable[[], float] = time.time,
-               api_transport: Optional[httpx.AsyncBaseTransport] = None) -> Deps:
-    """One of everything, on one auth store (the provider and its sessions must share it) and one API client."""
+               api_transport: Optional[httpx.AsyncBaseTransport] = None,
+               base_env: Optional[Mapping[str, str]] = None, initial_sync: Optional[Mapping[str, Any]] = None,
+               on_restart: Callable[[str], None] = lambda reason: None) -> Deps:
+    """One of everything, on one auth store (the provider and its sessions must share it) and one API client.
+
+    base_env is the environment the server was built from before the app's
+    settings were merged in (settings_sync.merged_env); initial_sync the answer
+    that built it, if any; on_restart is how the server leaves to be rebuilt.
+    """
     db = AuthDB(settings.db_path)
     api = ApiClient(settings.api_base, settings.service_token, timeout_s=settings.api_timeout_s,
                     transport=api_transport)
@@ -110,9 +128,22 @@ def build_deps(settings: Settings, *, clock: Callable[[], float] = time.time,
     keyring = SigningKeyring(db, settings.master_key, clock=clock)
     issuer = AccessTokenIssuer(keyring, settings, clock=clock)
     sessions = SessionService(db, issuer, settings.master_key, clock=clock, on_reuse=on_reuse)
-    verifier = McpTokenVerifier(keyring, settings, clock=clock, session_active=sessions.is_active,
-                                disabled=lambda: db.get_flag(DISABLED_FLAG))
+    throttle = LoginThrottle(db, clock=clock, on_lockout=on_lockout)
     registry = ToolRegistry(api)
+    watcher = SchemaWatcher(api, registry.load, poll_s=settings.schema_poll_s)
+
+    def schema_hash() -> Optional[str]:
+        return None if watcher.current is None else watcher.current.schema_hash
+
+    sync = SettingsSync(api, base_env=base_env, settings=settings, clock=clock,
+                        on_restart=on_restart, db=db, sessions=sessions, throttle=throttle, audit=audit,
+                        schema_hash=schema_hash, initial=initial_sync)
+
+    def disabled() -> bool:
+        return db.get_flag(DISABLED_FLAG) or not sync.enabled_now()
+
+    verifier = McpTokenVerifier(keyring, settings, clock=clock, session_active=sessions.is_active,
+                                disabled=disabled)
     return Deps(
         settings=settings,
         db=db,
@@ -120,15 +151,16 @@ def build_deps(settings: Settings, *, clock: Callable[[], float] = time.time,
         issuer=issuer,
         sessions=sessions,
         verifier=verifier,
-        throttle=LoginThrottle(db, clock=clock, on_lockout=on_lockout),
+        throttle=throttle,
         totp=TotpService(db, settings.master_key, clock=clock),
         passkeys=PasskeyService(db, rp_id=settings.rp_id, origin=settings.public_origin, clock=clock),
         audit=audit,
         api=api,
         registry=registry,
-        watcher=SchemaWatcher(api, registry.load, poll_s=settings.schema_poll_s),
-        provider=IntelliStockOAuthProvider(settings, db, sessions, verifier, clock=clock),
+        watcher=watcher,
+        provider=IntelliStockOAuthProvider(settings, db, sessions, verifier, clock=clock, disabled=disabled),
         clock=clock,
+        sync=sync,
     )
 
 
@@ -213,7 +245,7 @@ async def _housekeeping_loop(deps: Deps) -> None:
 def _web_deps(deps: Deps) -> WebDeps:
     return WebDeps(settings=deps.settings, db=deps.db, provider=deps.provider, api=deps.api, throttle=deps.throttle,
                    totp=deps.totp, passkeys=deps.passkeys, audit=deps.audit, sessions=deps.sessions,
-                   clock=deps.clock)
+                   clock=deps.clock, refresh_enrollments=deps.sync.sync_soon)
 
 
 def build_app(deps: Deps) -> Starlette:
@@ -237,7 +269,7 @@ def build_app(deps: Deps) -> Starlette:
                                  + static_routes() + [Route(HEALTHZ_PATH, healthz, methods=["GET"])]),
     )
     # add_middleware puts each one outside the last: the Host check runs first, before the kill switch.
-    app.add_middleware(DisabledMiddleware, disabled=lambda: deps.db.get_flag(DISABLED_FLAG))
+    app.add_middleware(DisabledMiddleware, disabled=deps.disabled)
     app.add_middleware(HostGuardMiddleware, allowed_hosts=settings.allowed_hosts)
 
     sdk_lifespan = app.router.lifespan_context
@@ -246,9 +278,17 @@ def build_app(deps: Deps) -> Starlette:
     async def lifespan(scope_app: Starlette) -> AsyncIterator[object]:
         try:
             async with sdk_lifespan(scope_app) as state:
+                # One sync before serving, so a server the api confirms is on answers at once.
+                try:
+                    with anyio.fail_after(SYNC_AT_START_TIMEOUT_S):
+                        await deps.sync.tick()
+                except Exception as exc:
+                    logger.warning("First MCP settings sync failed (%s); serving as disabled until one succeeds.",
+                                   type(exc).__name__)
                 async with anyio.create_task_group() as tasks:
                     tasks.start_soon(deps.watcher.run)
                     tasks.start_soon(deps.audit.flush_loop)
+                    tasks.start_soon(deps.sync.run)
                     tasks.start_soon(_housekeeping_loop, deps)
                     try:
                         yield state
@@ -274,8 +314,14 @@ class _NotConfiguredMiddleware:
         await self.app(scope, receive, send)
 
 
-def build_unconfigured_app(errors: list[str]) -> Starlette:
-    """/healthz and 503 elsewhere; at startup, one log line per settings error (they never quote a value)."""
+def build_unconfigured_app(errors: list[str], *, sync: Optional[SettingsSync] = None,
+                           api: Optional[ApiClient] = None) -> Starlette:
+    """/healthz and 503 elsewhere; at startup, one log line per settings error (they never quote a value).
+
+    With a sync (the api reachable with a service token), it reports the problems
+    to the app's settings page and restarts itself once the settings saved there
+    make a valid server.
+    """
     problems = list(errors)
 
     @contextlib.asynccontextmanager
@@ -283,8 +329,21 @@ def build_unconfigured_app(errors: list[str]) -> Starlette:
         for problem in problems:
             logger.error("Invalid MCP settings: %s", problem)
         logger.error("The MCP server is not configured: it answers /healthz and 503 everywhere else until the "
-                     "settings above are fixed and the container is restarted.")
-        yield
+                     "settings above are fixed%s.", " in the app or the environment" if sync is not None
+                     else " and the container is restarted")
+        if sync is None:
+            yield
+            return
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(sync.run)
+                try:
+                    yield
+                finally:
+                    tasks.cancel_scope.cancel()
+        finally:
+            if api is not None:
+                await api.aclose()
 
     return Starlette(routes=[Route(HEALTHZ_PATH, healthz, methods=["GET"])],
                      middleware=[Middleware(_NotConfiguredMiddleware)], lifespan=lifespan)

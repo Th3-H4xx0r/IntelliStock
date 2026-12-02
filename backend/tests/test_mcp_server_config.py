@@ -3,7 +3,8 @@
 One process serves the app on two uvicorn servers. The public one (API_PORT)
 is unchanged: Traefik-facing, proxy headers from FORWARDED_ALLOW_IPS, the
 signal handlers and the app's startup and shutdown hooks. The MCP one
-(MCP_API_PORT) runs only when MCP is usable and never on the public port. It
+(MCP_API_PORT) runs only while MCP is usable and never on the public port; a
+supervisor starts and stops it as the operator turns MCP on and off in the app. It
 binds IPv4 only, because the gate checks the raw socket peer against
 MCP_ALLOWED_CIDR and refuses an IPv4-mapped IPv6 peer. It never believes
 X-Forwarded-For, runs with lifespan off so startup hooks run once, installs no
@@ -30,7 +31,6 @@ if BACKEND not in sys.path:
 from api import server_config  # noqa: E402
 from api.server_config import (  # noqa: E402
     _NoSignalServer,
-    _serve_both,
     build_mcp_uvicorn_config,
     build_uvicorn_config,
     serve,
@@ -105,82 +105,59 @@ def test_no_signal_server_leaves_handlers_alone():
     assert signal.getsignal(signal.SIGINT) is before[signal.SIGINT]
 
 
-# --- serve(): which listeners run ------------------------------------------------
+# --- which port the MCP listener should serve on ------------------------------------
 
 
-def test_serve_runs_public_only_when_mcp_is_off(monkeypatch, log):
-    ran = []
-    monkeypatch.setattr(server_config, "run_server", ran.append)
-    monkeypatch.setattr(server_config, "_serve_both", _must_not_run)
-    public = _public()
-    serve(tiny_app, public, environ={})
-    assert ran == [public]
-    assert log.info.call_args.args == ("MCP listener off",)
-    log.error.assert_not_called()
+def _cfg(**env):
+    from mcp_policy import McpConfig
+
+    return McpConfig.from_env(env)
 
 
-@pytest.mark.parametrize("environ", [
-    {"MCP_ENABLED": "true"},                                              # no token
-    {"MCP_ENABLED": "true", "MCP_SERVICE_TOKEN": "t" * 31},              # token under 32 bytes
-    {**MCP_ON, "MCP_ALLOWED_CIDR": "not-a-cidr"},                         # CIDR that does not parse
+@pytest.mark.parametrize("env,want", [
+    ({}, None),                                                           # off
+    ({"MCP_ENABLED": "true"}, None),                                      # on, no token
+    ({"MCP_ENABLED": "true", "MCP_SERVICE_TOKEN": "t" * 31}, None),       # token under 32 bytes
+    ({**MCP_ON, "MCP_ALLOWED_CIDR": "not-a-cidr"}, None),                 # CIDR that does not parse
+    ({**MCP_ON, "MCP_API_PORT": "8011"}, None),                           # the public port
+    (MCP_ON, 8012),
 ])
-def test_serve_warns_when_mcp_is_enabled_but_unusable(monkeypatch, log, environ):
-    ran = []
-    monkeypatch.setattr(server_config, "run_server", ran.append)
-    monkeypatch.setattr(server_config, "_serve_both", _must_not_run)
-    public = _public()
-    serve(tiny_app, public, environ=environ)
-    assert ran == [public]
-    message = log.warning.call_args.args[0]
-    assert "MCP listener off" in message
-    assert all(MCP_TOKEN not in str(c) for c in log.mock_calls)
+def test_wanted_mcp_port(env, want):
+    assert server_config.wanted_mcp_port(_cfg(**env), 8011) == want
 
 
-def test_serve_refuses_mcp_on_the_public_port(monkeypatch, log):
-    ran = []
-    monkeypatch.setattr(server_config, "run_server", ran.append)
-    monkeypatch.setattr(server_config, "_serve_both", _must_not_run)
-    public = _public(port=8012)
-    serve(tiny_app, public, environ={**MCP_ON, "MCP_API_PORT": "8012"})
-    assert ran == [public]
-    log.error.assert_called_once()
-    message, *ports = log.error.call_args.args
-    assert ports == [8012, 8012] and "MCP_API_PORT" in message and "API_PORT" in message
-    assert "MCP listener off" in message and "public" in message
+# --- serve(): the public listener, with the supervisor beside it ----------------------
 
 
-def test_serve_runs_both_when_enabled(monkeypatch, log):
+def test_serve_runs_the_supervised_public_listener(monkeypatch):
     seen = {}
 
-    async def both(public, mcp):
-        seen.update(public=public, mcp=mcp)
+    async def supervised(public, app, *, environ=None):
+        seen.update(public=public, app=app, environ=environ)
         public.started = True
 
-    monkeypatch.setattr(server_config, "_serve_both", both)
+    monkeypatch.setattr(server_config, "_serve_supervised", supervised)
     monkeypatch.setattr(server_config, "run_server", _must_not_run)
     public = _public()
     assert serve(tiny_app, public, environ=MCP_ON) is None
     assert type(seen["public"]) is uvicorn.Server and seen["public"].config is public
-    mcp = seen["mcp"]
-    assert isinstance(mcp, _NoSignalServer)
-    assert (mcp.config.app, mcp.config.host, mcp.config.port) == (tiny_app, "0.0.0.0", 8012)
-    assert (mcp.config.proxy_headers, mcp.config.lifespan) == (False, "off")
+    assert seen["app"] is tiny_app and seen["environ"] == MCP_ON
 
 
 def test_serve_uses_the_event_loop_uvicorn_would(monkeypatch):
     # uvicorn[standard] runs on uvloop; the public listener keeps that loop
-    # when the MCP listener runs beside it.
+    # with the MCP supervisor beside it.
     made = []
 
     def factory():
         made.append(asyncio.new_event_loop())
         return made[-1]
 
-    async def both(public, mcp):
+    async def supervised(public, app, *, environ=None):
         assert asyncio.get_running_loop() is made[0]
         public.started = True
 
-    monkeypatch.setattr(server_config, "_serve_both", both)
+    monkeypatch.setattr(server_config, "_serve_supervised", supervised)
     public = _public()
     monkeypatch.setattr(public, "get_loop_factory", lambda: factory, raising=False)
     serve(tiny_app, public, environ=MCP_ON)
@@ -188,10 +165,10 @@ def test_serve_uses_the_event_loop_uvicorn_would(monkeypatch):
 
 
 def test_serve_exits_3_when_the_public_listener_never_started(monkeypatch):
-    async def both(public, mcp):
+    async def supervised(public, app, *, environ=None):
         return None                                                       # never sets started
 
-    monkeypatch.setattr(server_config, "_serve_both", both)
+    monkeypatch.setattr(server_config, "_serve_supervised", supervised)
     with pytest.raises(SystemExit) as e:
         serve(tiny_app, _public(), environ=MCP_ON)
     assert e.value.code == 3
@@ -200,64 +177,183 @@ def test_serve_exits_3_when_the_public_listener_never_started(monkeypatch):
 def test_serve_swallows_the_interrupt_after_a_graceful_shutdown(monkeypatch):
     # uvicorn re-raises a caught SIGINT once it has shut down; run_server
     # swallows it, and so does serve.
-    async def both(public, mcp):
+    async def supervised(public, app, *, environ=None):
         public.started = True
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(server_config, "_serve_both", both)
+    monkeypatch.setattr(server_config, "_serve_supervised", supervised)
     assert serve(tiny_app, _public(), environ=MCP_ON) is None
 
 
-# --- _serve_both: the MCP listener lives as long as the public one ----------------
+# --- the supervisor: the MCP listener follows the app's switch at runtime ---------------
 
 
 class _FakeMcp:
-    def __init__(self, events, fail=None):
-        self.events, self.fail, self.should_exit = events, fail, False
+    def __init__(self, events, port, fail=None):
+        self.events, self.port, self.fail = events, port, fail
+        self.should_exit, self.started = False, False
 
     async def serve(self):
         if self.fail is not None:
             raise self.fail
-        self.events.append("mcp up")
+        self.started = True
+        self.events.append(f"mcp up {self.port}")
         while not self.should_exit:
-            await asyncio.sleep(0.005)
-        self.events.append("mcp stopped")
+            await asyncio.sleep(0.002)
+        self.events.append(f"mcp stopped {self.port}")
+
+
+class _Switch:
+    """Stands in for mcp_settings: an environment the test edits, or an unreadable row."""
+
+    def __init__(self, monkeypatch, env):
+        import mcp_settings
+
+        self.env, self.readable, self.running = dict(env), True, []
+        monkeypatch.setattr(mcp_settings, "refresh_cache", lambda: {} if self.readable else None)
+        monkeypatch.setattr(mcp_settings, "current_config", lambda environ=None: _cfg(**self.env))
+        monkeypatch.setattr(mcp_settings, "set_listener_running", self.running.append)
+
+
+async def _drive(switch, steps, *, public_port=8011, backoff_s=60.0, fail=None):
+    """Run the supervisor at a 5 ms interval; each step mutates the switch, then waits."""
+    events, made = [], []
+    stop = asyncio.Event()
+
+    def make(port):
+        made.append(_FakeMcp(events, port, fail=fail))
+        return made[-1]
+
+    task = asyncio.create_task(server_config._supervise_mcp(
+        tiny_app, public_port, stop, interval_s=0.005, backoff_s=backoff_s, make_server=make))
+    for step in steps:
+        step(switch)
+        await asyncio.sleep(0.05)
+    stop.set()
+    await task
+    return events, made
+
+
+def test_supervisor_starts_and_stops_the_listener_with_the_switch(monkeypatch):
+    switch = _Switch(monkeypatch, {})
+
+    def on(s):
+        s.env.update(MCP_ON)
+
+    def off(s):
+        s.env["MCP_ENABLED"] = "false"
+
+    events, made = asyncio.run(_drive(switch, [lambda s: None, on, off, on]))
+    # Off at first: nothing. On: up. Off: stopped, at once and without a restart of anything else.
+    # On again: a fresh listener. The end of the run stops it.
+    assert events == ["mcp up 8012", "mcp stopped 8012", "mcp up 8012", "mcp stopped 8012"]
+    assert len(made) == 2 and all(server.should_exit for server in made)
+    assert True in switch.running and switch.running[-1] is False
+
+
+def test_supervisor_stops_the_listener_when_the_settings_are_unreadable(monkeypatch):
+    switch = _Switch(monkeypatch, MCP_ON)
+
+    def unreadable(s):
+        s.readable = False
+
+    events, _ = asyncio.run(_drive(switch, [lambda s: None, unreadable]))
+    assert events == ["mcp up 8012", "mcp stopped 8012"]
+
+
+def test_supervisor_moves_the_listener_when_the_port_changes(monkeypatch):
+    switch = _Switch(monkeypatch, MCP_ON)
+
+    def move(s):
+        s.env["MCP_API_PORT"] = "8013"
+
+    events, _ = asyncio.run(_drive(switch, [lambda s: None, move]))
+    assert events == ["mcp up 8012", "mcp stopped 8012", "mcp up 8013", "mcp stopped 8013"]
+
+
+@pytest.mark.parametrize("env", [
+    {"MCP_ENABLED": "true"},                                              # no token
+    {**MCP_ON, "MCP_ALLOWED_CIDR": "0.0.0.0/0"},                          # a CIDR that admits everyone
+    {**MCP_ON, "MCP_API_PORT": "8011"},                                   # the public port
+])
+def test_supervisor_starts_no_listener_when_mcp_is_unusable(monkeypatch, log, env):
+    switch = _Switch(monkeypatch, env)
+    events, made = asyncio.run(_drive(switch, [lambda s: None]))
+    assert events == [] and made == []
+    assert all(MCP_TOKEN not in str(c) for c in log.mock_calls)
+
+
+def test_supervisor_logs_each_state_once(monkeypatch, log):
+    switch = _Switch(monkeypatch, {})
+
+    def on(s):
+        s.env.update(MCP_ON)
+
+    def same_port(s):
+        s.env["MCP_API_PORT"] = "8011"
+
+    asyncio.run(_drive(switch, [lambda s: None, lambda s: None, on, same_port]))
+    infos = [c.args[0] for c in log.info.call_args_list]
+    assert infos.count("MCP listener off") == 1
+    assert any("MCP listener on" in message for message in infos)
+    message, *ports = log.error.call_args.args
+    assert ports == [8011, 8011] and "MCP_API_PORT" in message and "API_PORT" in message
+    assert "MCP listener off" in message and "public" in message
+
+
+@pytest.mark.parametrize("fail", [SystemExit(1), OSError("address in use")])
+def test_a_listener_that_cannot_start_is_retried_only_after_the_backoff(monkeypatch, log, fail):
+    # uvicorn calls sys.exit(1) when it cannot bind its port. Uncaught in the
+    # task, that would stop the event loop and take the public listener down;
+    # retried at once, it would spin.
+    switch = _Switch(monkeypatch, MCP_ON)
+    events, made = asyncio.run(_drive(switch, [lambda s: None, lambda s: None], fail=fail))
+    assert events == [] and len(made) == 1
+    assert "MCP listener" in log.error.call_args.args[0]
 
 
 class _FakePublic:
-    def __init__(self, events, fail=None):
+    def __init__(self, events, fail=None, port=8011):
         self.events, self.fail = events, fail
+        self.config = Mock(port=port)
 
     async def serve(self):
-        await asyncio.sleep(0.05)                                         # the MCP listener is up meanwhile
+        await asyncio.sleep(0.05)                                         # the supervisor runs meanwhile
         if self.fail is not None:
             raise self.fail
         self.events.append("public done")
 
 
-def test_serve_both_stops_mcp_when_public_exits():
-    events = []
-    mcp = _FakeMcp(events)
-    asyncio.run(_serve_both(_FakePublic(events), mcp))
-    assert mcp.should_exit is True
-    assert events == ["mcp up", "public done", "mcp stopped"]
+async def _recording_supervisor(events):
+    async def supervise(app, public_port, stop, *, environ=None):
+        events.append(f"supervising {public_port}")
+        await stop.wait()
+        events.append("supervisor stopped")
+    return supervise
 
 
-def test_serve_both_stops_mcp_when_public_raises():
+def test_serve_supervised_stops_the_supervisor_when_public_exits():
     events = []
+
+    async def run():
+        supervise = await _recording_supervisor(events)
+        await server_config._serve_supervised(_FakePublic(events), tiny_app, supervise=supervise)
+
+    asyncio.run(run())
+    assert events == ["supervising 8011", "public done", "supervisor stopped"]
+
+
+def test_serve_supervised_stops_the_supervisor_when_public_raises():
+    events = []
+
+    async def run():
+        supervise = await _recording_supervisor(events)
+        await server_config._serve_supervised(_FakePublic(events, fail=RuntimeError("boom")), tiny_app,
+                                              supervise=supervise)
+
     with pytest.raises(RuntimeError):
-        asyncio.run(_serve_both(_FakePublic(events, fail=RuntimeError("boom")), _FakeMcp(events)))
-    assert events == ["mcp up", "mcp stopped"]
-
-
-@pytest.mark.parametrize("fail", [SystemExit(1), OSError("address in use")])
-def test_an_mcp_listener_that_cannot_start_leaves_the_public_one_serving(log, fail):
-    # uvicorn calls sys.exit(1) when it cannot bind its port. Uncaught in the
-    # task, that would stop the event loop and take the public listener down.
-    events = []
-    asyncio.run(_serve_both(_FakePublic(events), _FakeMcp(events, fail=fail)))
-    assert events == ["public done"]
-    assert "MCP listener" in log.error.call_args.args[0]
+        asyncio.run(run())
+    assert events == ["supervising 8011", "supervisor stopped"]
 
 
 # --- the entry point ----------------------------------------------------------------

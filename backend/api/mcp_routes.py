@@ -45,6 +45,7 @@ from pydantic import BaseModel
 
 import auth_utils
 import mcp_approvals
+import mcp_settings
 import notifications
 from api.mcp_gate import (
     CLIENT_RE, NOT_AVAILABLE_DETAIL, UNPROCESSABLE_SUMMARY, match_route, require_mcp_service, route_policy,
@@ -273,14 +274,14 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
             raise HTTPException(status_code=400, detail="status must be pending or all")
         limit = min(max(limit, LIST_LIMIT_MIN), LIST_LIMIT_MAX)
         rows = mcp_approvals.list_visible(viewer=current_user, status=status, limit=limit,
-                                          cfg=McpConfig.from_env())
+                                          cfg=mcp_settings.current_config())
         return {"approvals": [mcp_approvals.approval_public(row) for row in rows]}
 
     @router.get("/mcp/approvals/{approval_id}", operation_id="get_approval",
                 openapi_extra=mcp_policy("read", tool="get_approval"))
     def api_get_mcp_approval(approval_id: str, current_user: dict = authed):
         """One MCP approval request and, once executed, its result."""
-        row = mcp_approvals.get_visible(approval_id, viewer=current_user, cfg=McpConfig.from_env())
+        row = mcp_approvals.get_visible(approval_id, viewer=current_user, cfg=mcp_settings.current_config())
         if row is None:
             raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL)
         return mcp_approvals.approval_public(row)
@@ -290,7 +291,7 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
     async def api_mcp_approval_decision(approval_id: str, request: Request, payload: dict = Body(...),
                                         current_user: dict = authed):
         """Approve or deny a held MCP call with an approval device's signature; an approved call runs once."""
-        cfg = McpConfig.from_env()
+        cfg = await run_in_threadpool(mcp_settings.current_config)
         try:
             row = await run_in_threadpool(mcp_approvals.decide, approval_id, payload, user=current_user, cfg=cfg)
         except mcp_approvals.DecisionError as exc:

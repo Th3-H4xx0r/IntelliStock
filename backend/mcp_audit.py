@@ -54,6 +54,9 @@ OUTCOMES = frozenset({
     "idempotency_required", "idempotency_conflict", "idempotent_replay", "capped",
     "too_large", "unsupported_media", "rejected", "executed_approved", "replay_refused", "auth_event",
     "verify_password_ok", "verify_password_failed", "verify_password_limited",
+    # The operator's MCP settings (api/mcp_settings_routes.py).
+    "settings_changed", "settings_refused", "settings_password_failed", "settings_limited",
+    "enrollment_link_created", "admin_command_queued", "admin_command_done", "admin_command_failed",
 })
 
 

@@ -7,12 +7,14 @@ and a URL can carry credentials.
 """
 import base64
 import binascii
+import hashlib
 import ipaddress
+import json
 import math
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
 ACCESS_TOKEN_TTL_S = 900
@@ -100,6 +102,12 @@ class Settings:
     def db_path(self) -> str:
         return os.path.join(self.data_dir, DB_FILENAME)
 
+    @property
+    def signin_fingerprint(self) -> str:
+        """signin_fingerprint() of this server's sign-in settings (see that function)."""
+        return signin_fingerprint(self.public_base, self.rp_id, self.jarvis_client_id, self.jarvis_redirect_uri,
+                                  self.extra_allowed_hosts)
+
 
 class SettingsError(ValueError):
     """Every problem load_settings found, one message per entry in errors."""
@@ -185,6 +193,78 @@ def _positive_seconds(raw: str) -> Optional[float]:
     return value if math.isfinite(value) and value > 0 else None
 
 
+# --- the sign-in rules, public so the API validates the app's settings with the very same code -----------------
+# (backend/mcp_settings.py imports these; this module imports only the standard library).
+
+
+def public_base_host(value: str) -> Optional[str]:
+    """The host of a valid MCP_PUBLIC_BASE value, or None when the value breaks a rule."""
+    return _public_base(value)
+
+
+def rp_id_problem(rp_id: str, host: Optional[str]) -> Optional[str]:
+    """None when rp_id is a valid passkey RP ID for host, else which rule it breaks ("format" or "host")."""
+    if not (_HOSTNAME.fullmatch(rp_id) or _is_ip(rp_id)):
+        return "format"
+    if host is not None and rp_id != host and (_is_ip(host) or not host.endswith("." + rp_id)):
+        return "host"
+    return None
+
+
+def derive_rp_id(host: str, preferred: Optional[str] = None) -> str:
+    """The RP ID for a public base's host: preferred when it is still valid for host, else the host itself.
+
+    A configured MCP_RP_ID that names the host or a parent domain of it keeps
+    working when the same public address is saved again, so passkeys stay valid.
+    """
+    if preferred and rp_id_problem(preferred, host) is None:
+        return preferred
+    return host
+
+
+def valid_client_id(value: str) -> bool:
+    return _CLIENT_ID.fullmatch(value) is not None
+
+
+def redirect_port(uri: str) -> Optional[int]:
+    """The port of a valid Jarvis redirect URI (http://127.0.0.1:<port>/callback), or None."""
+    match = _REDIRECT_URI.fullmatch(uri)
+    if match is None or int(match.group(1)) > 65535:
+        return None
+    return int(match.group(1))
+
+
+def redirect_uri_for(port: int) -> str:
+    """The Jarvis redirect URI for a callback port; ValueError when no valid URI has that port."""
+    uri = f"http://127.0.0.1:{port}/callback"
+    if isinstance(port, bool) or not isinstance(port, int) or redirect_port(uri) != port:
+        raise ValueError("callback port must be an integer from 10 to 65535")
+    return uri
+
+
+def valid_master_key(value: str) -> bool:
+    """True for an MCP_TOTP_ENC_KEY value: base64 (standard or URL-safe) of exactly 32 bytes."""
+    key = _decode_key(value.strip())
+    return key is not None and len(key) == MASTER_KEY_BYTES
+
+
+def valid_service_token(value: str) -> bool:
+    """True for an MCP_SERVICE_TOKEN value: visible ASCII, no whitespace, at least 32 bytes."""
+    return bool(_VISIBLE_ASCII.fullmatch(value)) and len(value.encode("ascii")) >= SERVICE_TOKEN_MIN_BYTES
+
+
+def valid_extra_host(value: str) -> bool:
+    """True for a lowercase host[:port] value MCP_EXTRA_ALLOWED_HOSTS accepts."""
+    return _valid_host_port(value)
+
+
+def signin_fingerprint(public_base: str, rp_id: str, client_id: str, redirect_uri: str,
+                       extra_hosts: Sequence[str]) -> str:
+    """sha256 hex over the settings a running server is built from; equal fingerprints, same server."""
+    payload = json.dumps([public_base, rp_id, client_id, redirect_uri, list(extra_hosts)], separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def load_settings(env: Mapping[str, str]) -> Settings:
     """Validate every MCP_* variable; raise SettingsError listing all problems."""
     errors: list[str] = []
@@ -212,9 +292,10 @@ def load_settings(env: Mapping[str, str]) -> Settings:
 
     rp_id = require("MCP_RP_ID")
     if rp_id is not None:
-        if not (_HOSTNAME.fullmatch(rp_id) or _is_ip(rp_id)):
+        problem = rp_id_problem(rp_id, host)
+        if problem == "format":
             errors.append("MCP_RP_ID must be a bare lowercase host name (no scheme, port or path)")
-        elif host is not None and rp_id != host and (_is_ip(host) or not host.endswith("." + rp_id)):
+        elif problem == "host":
             errors.append("MCP_RP_ID must equal the host of MCP_PUBLIC_BASE or a parent domain of it")
 
     api_base = None
@@ -239,13 +320,12 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         errors.append("MCP_DATA_DIR must be an absolute path")
 
     client_id = get("MCP_JARVIS_CLIENT_ID")
-    if client_id is not None and not _CLIENT_ID.fullmatch(client_id):
+    if client_id is not None and not valid_client_id(client_id):
         errors.append("MCP_JARVIS_CLIENT_ID must be 1-64 characters from A-Z a-z 0-9 . _ -")
 
     redirect_uri = require("MCP_JARVIS_REDIRECT_URI")
     if redirect_uri is not None:
-        match = _REDIRECT_URI.fullmatch(redirect_uri)
-        if match is None or int(match.group(1)) > 65535:
+        if redirect_port(redirect_uri) is None:
             errors.append("MCP_JARVIS_REDIRECT_URI must be exactly http://127.0.0.1:<port>/callback")
 
     master_key = None
@@ -260,7 +340,7 @@ def load_settings(env: Mapping[str, str]) -> Settings:
 
     extra_hosts = tuple(item.strip() for item in (get("MCP_EXTRA_ALLOWED_HOSTS") or "").split(",")
                         if item.strip())
-    bad_hosts = [str(index) for index, item in enumerate(extra_hosts, 1) if not _valid_host_port(item)]
+    bad_hosts = [str(index) for index, item in enumerate(extra_hosts, 1) if not valid_extra_host(item)]
     if bad_hosts:
         errors.append("MCP_EXTRA_ALLOWED_HOSTS entries must be lowercase host[:port] values; "
                       f"rejected entry number {', '.join(bad_hosts)}")

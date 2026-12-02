@@ -277,8 +277,10 @@ def test_service_auth_failure_order(env, over, expected):
 def test_service_level_route_needs_no_acting_user(store):
     seen = {}
     async def inner(scope, receive, send): seen["scope"] = scope
+    # A real ASGI receive: the gate reads a service-level route's body too, to hold it to the body cap.
+    async def receive(): return {"type": "http.request", "body": b"", "more_body": False}
     mw = McpGateMiddleware(inner, config_loader=lambda: McpConfig.from_env({"MCP_ENABLED": "true", "MCP_SERVICE_TOKEN": MCP_TOKEN}))
-    anyio.run(mw, _mcp_scope(path="/health"), AsyncMock(), AsyncMock())
+    anyio.run(mw, _mcp_scope(path="/health"), receive, AsyncMock())
     assert seen["scope"][SERVICE_SCOPE_KEY] is True and PRINCIPAL_SCOPE_KEY not in seen["scope"]
     assert store.run("McpAudit") == []
 

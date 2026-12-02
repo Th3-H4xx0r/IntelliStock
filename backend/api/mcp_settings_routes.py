@@ -1,0 +1,363 @@
+"""The operator's MCP settings routes: the switch, sign-in settings, status and actions (web and iOS).
+
+Human-only. Every route is class "never", so the gate refuses it on the MCP
+listener, the gate's DENIED_PATH_PREFIXES refuses /mcp/settings* there whatever
+the annotation says, and each handler refuses an MCP principal again. No route
+returns a secret: mcp_settings.view reports only where each one comes from.
+
+Turning MCP on, changing a sign-in setting (public address, callback port,
+client id, extra hosts), creating an enrolment link and clearing a lockout each
+need the operator's password in the same request. The attempt is charged to the
+login limiter keyed (username, "mcp-settings") before bcrypt runs and cleared on
+success (the verify-password pattern), and every such request also counts
+against SENSITIVE_PER_WINDOW per user. Each is written to McpAudit and relayed
+as an MCP security notification, as is a wrong password. Turning MCP off,
+revoking sessions and the chatbot expiry need no password: each only lowers
+what an agent can do.
+
+/internal/mcp/sync is the MCP container's one call for all of this: it reports
+its state, acknowledges the commands it ran, and gets the settings in force and
+the pending commands. It is a service-level route (gate SERVICE_LEVEL_ROUTES):
+on :8012 the service auth alone admits it, and require_mcp_service answers 401
+everywhere else. It never returns a secret and changes no setting.
+
+Never import api.main here (see api/mcp_routes.py).
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+import auth_utils
+import mcp_settings
+from api.mcp_gate import NOT_AVAILABLE_DETAIL, require_mcp_service
+from api.mcp_routes import _relay_auth_event, schema_hash
+from mcp_audit import summarize_args, write_audit
+from mcp_policy import iso_utc, mcp_policy
+
+_log = logging.getLogger("uvicorn.error")
+
+SETTINGS_LIMITER_HOST = "mcp-settings"
+SENSITIVE_PER_WINDOW = 20
+SENSITIVE_WINDOW_S = 600
+PASSWORD_MAX_CHARS = 1024
+USERNAME_MAX_CHARS = 256
+AUDIT_CLIENT = "operator"
+
+PASSWORD_REQUIRED = "Enter your password to make this change."
+PASSWORD_INCORRECT = "Password is incorrect."
+UNAVAILABLE_DETAIL = "MCP settings are unavailable right now; try again."
+NO_TOKEN_DETAIL = ("MCP cannot be turned on: there is no service token. Set MCP_SERVICE_TOKEN on the server, or "
+                   "mount the MCP secrets volume (MCP_SECRETS_DIR) so the server can generate one.")
+NOT_ON_DETAIL = "Turn MCP on and set its public address first."
+UNKNOWN_USER_DETAIL = "No IntelliStock user has that name."
+CONFLICT_DETAIL = "The MCP settings were changed elsewhere meanwhile; reload them and try again."
+
+_ACTIONS: dict = {}
+_ACTIONS_LOCK = threading.Lock()
+
+
+def _refuse_mcp_principal(current_user: dict) -> None:
+    if current_user.get("via") == "mcp":
+        raise HTTPException(status_code=403, detail=NOT_AVAILABLE_DETAIL)
+
+
+def _audit(request: Request, current_user: dict | None, *, outcome: str, status: int, operation_id: str,
+           summary: dict | None = None) -> None:
+    """One McpAudit row for an operator action; never the password (it is never in summary)."""
+    write_audit({
+        "outcome": outcome,
+        "status": status,
+        "method": request.scope.get("method"),
+        "path": request.scope.get("path"),
+        "peer": request.client.host if request.client else None,
+        "client": AUDIT_CLIENT,
+        "user_id": (current_user or {}).get("id"),
+        "username": (current_user or {}).get("username"),
+        "operation_id": operation_id,
+        "args_summary": summarize_args({}, summary or {}),
+    })
+
+
+def _alert(event: str, text: str) -> None:
+    """The MCP security notification (Discord, through the api's outbox); best-effort."""
+    _relay_auth_event(event, text)
+
+
+def _error(status: int, detail: str, **extra: object) -> JSONResponse:
+    return JSONResponse({"detail": detail, **extra}, status_code=status)
+
+
+def _limited(retry_after_s: int) -> JSONResponse:
+    return JSONResponse({"detail": f"Too many attempts. Try again in {retry_after_s} seconds.",
+                         "retry_after_s": retry_after_s}, status_code=429,
+                        headers={"Retry-After": str(retry_after_s)})
+
+
+def _sensitive_limited(user_id: str) -> int | None:
+    """Count one sensitive request for the user; the seconds to wait when over SENSITIVE_PER_WINDOW."""
+    now = time.monotonic()
+    with _ACTIONS_LOCK:
+        times = _ACTIONS.setdefault(user_id, deque())
+        while times and now - times[0] > SENSITIVE_WINDOW_S:
+            times.popleft()
+        if len(times) >= SENSITIVE_PER_WINDOW:
+            return max(1, int(SENSITIVE_WINDOW_S - (now - times[0])) + 1)
+        times.append(now)
+    return None
+
+
+def reset_limits() -> None:
+    """Tests: forget every counted sensitive request."""
+    with _ACTIONS_LOCK:
+        _ACTIONS.clear()
+
+
+def check_password(request: Request, current_user: dict, password: object, *, operation_id: str,
+                   action: str) -> JSONResponse | None:
+    """None when password is the signed-in operator's; else the 403 or 429 to answer.
+
+    The attempt is charged before bcrypt runs and the charge cleared on success,
+    so guesses sent together each take one slot of the limiter.
+    """
+    user_id = str(current_user.get("id") or "")
+    username = str(current_user.get("username") or "").strip().lower()
+    wait = _sensitive_limited(user_id)
+    if wait is not None:
+        _audit(request, current_user, outcome="settings_limited", status=429, operation_id=operation_id,
+               summary={"action": action})
+        return _limited(wait)
+    if not isinstance(password, str) or not password:
+        return _error(403, PASSWORD_REQUIRED, code="password_required")
+    retry_after_s = auth_utils.login_rate_limit_config()[1]
+    if auth_utils.login_is_rate_limited(username, SETTINGS_LIMITER_HOST, per_ip=False):
+        _audit(request, current_user, outcome="settings_limited", status=429, operation_id=operation_id,
+               summary={"action": action})
+        return _limited(retry_after_s)
+    max_attempts = auth_utils.login_rate_limit_config()[0]
+    if auth_utils.record_failed_login(username, SETTINGS_LIMITER_HOST, per_ip=False) > max_attempts:
+        _audit(request, current_user, outcome="settings_limited", status=429, operation_id=operation_id,
+               summary={"action": action})
+        return _limited(retry_after_s)
+    user = auth_utils.get_user_by_id(None, user_id) if user_id else None
+    stored = user.get("password_hash") if isinstance(user, dict) else None
+    if isinstance(stored, str) and stored and len(password) <= PASSWORD_MAX_CHARS:
+        ok = auth_utils.verify_password(password, stored)
+    else:
+        auth_utils.burn_password_check(password[:PASSWORD_MAX_CHARS])
+        ok = False
+    if not ok:
+        _audit(request, current_user, outcome="settings_password_failed", status=403, operation_id=operation_id,
+               summary={"action": action})
+        _alert("settings_password_failed", f"wrong password for MCP settings ({action}) by "
+                                            f"{current_user.get('username')}")
+        return _error(403, PASSWORD_INCORRECT, code="password_incorrect")
+    auth_utils.clear_login_attempts(username, SETTINGS_LIMITER_HOST)
+    return None
+
+
+def _view(request: Request) -> dict:
+    try:
+        return mcp_settings.view(schema_hash=_schema_hash(request))
+    except mcp_settings.SettingsUnavailable:
+        raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
+
+
+def _schema_hash(request: Request) -> str | None:
+    try:
+        return schema_hash(request.app)
+    except Exception:
+        return None
+
+
+def _describe(plan: mcp_settings.Plan) -> str:
+    """The alert text for a saved change: what changed, values that are not secrets."""
+    parts = []
+    for name in plan.changed:
+        if name == "enabled":
+            parts.append("MCP turned " + ("ON" if plan.after.enabled else "OFF"))
+        elif name == "extra_allowed_hosts":
+            parts.append("extra hosts: " + (", ".join(plan.after.extra_allowed_hosts) or "none"))
+        elif name == "chatbot_approval_ttl_min":
+            ttl = plan.after.chatbot_approval_ttl_min
+            parts.append("chatbot approval expiry: " + (f"{ttl} min" if ttl else "never"))
+        else:
+            parts.append(f"{name}: {getattr(plan.after, name)}")
+    return "; ".join(parts) or "no change"
+
+
+def build_router(current_user_dependency: Callable) -> APIRouter:
+    """The /mcp/settings routes over the API's session dependency, and /internal/mcp/sync."""
+    router = APIRouter()
+    authed = Depends(current_user_dependency)
+
+    @router.get("/mcp/settings", operation_id="get_mcp_settings", openapi_extra=mcp_policy("never"))
+    def api_get_mcp_settings(request: Request, current_user: dict = authed):
+        """The MCP switch, sign-in settings, status and recent actions; never a secret."""
+        _refuse_mcp_principal(current_user)
+        return _view(request)
+
+    @router.put("/mcp/settings", operation_id="update_mcp_settings", openapi_extra=mcp_policy("never"))
+    def api_update_mcp_settings(request: Request, payload: dict = Body(...), current_user: dict = authed):
+        """Change the MCP switch or settings; turning MCP on or changing sign-in needs the password."""
+        _refuse_mcp_principal(current_user)
+        operation_id = "update_mcp_settings"
+        body = {key: value for key, value in payload.items() if key != "password"}
+        try:
+            stored = mcp_settings.read_stored()
+        except mcp_settings.SettingsUnavailable:
+            raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
+        try:
+            plan = mcp_settings.plan_update(stored, body)
+        except mcp_settings.SettingsInvalid as exc:
+            _audit(request, current_user, outcome="settings_refused", status=400, operation_id=operation_id,
+                   summary=body)
+            return _error(400, exc.errors[0], errors=exc.errors)
+        if plan.needs_password:
+            refused = check_password(request, current_user, payload.get("password"), operation_id=operation_id,
+                                     action="turn on" if "enabled" in plan.changed else "change sign-in settings")
+            if refused is not None:
+                return refused
+        if plan.after.enabled and not plan.before.enabled:
+            sources = mcp_settings.ensure_secrets()
+            if sources["service_token"] == "missing":
+                _audit(request, current_user, outcome="settings_refused", status=409, operation_id=operation_id,
+                       summary={"enabled": True, "reason": "no service token"})
+                return _error(409, NO_TOKEN_DETAIL)
+        if plan.changed:
+            try:
+                mcp_settings.save(plan, user=current_user)
+            except mcp_settings.SettingsConflict:
+                _audit(request, current_user, outcome="settings_refused", status=409, operation_id=operation_id,
+                       summary={**body, "reason": "conflict"})
+                return _error(409, CONFLICT_DETAIL, code="conflict")
+            except Exception as exc:
+                _log.warning("mcp settings not saved (%s)", type(exc).__name__)
+                raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
+            _audit(request, current_user, outcome="settings_changed", status=200, operation_id=operation_id,
+                   summary=body)
+            if [name for name in plan.changed if name != "chatbot_approval_ttl_min"]:
+                _alert("settings_changed", f"{_describe(plan)} (by {current_user.get('username')})")
+        return _view(request)
+
+    @router.post("/mcp/settings/enrollment-link", operation_id="create_mcp_enrollment_link", status_code=201,
+                 openapi_extra=mcp_policy("never"))
+    def api_create_mcp_enrollment_link(request: Request, payload: dict = Body(...), current_user: dict = authed):
+        """A single-use MCP sign-in enrolment link for a user, shown once; needs the password."""
+        _refuse_mcp_principal(current_user)
+        operation_id = "create_mcp_enrollment_link"
+        username = payload.get("username")
+        if not isinstance(username, str) or not username.strip() or len(username) > USERNAME_MAX_CHARS:
+            return _error(400, "username is required", errors=["username is required"])
+        username = username.strip()
+        try:
+            eff = mcp_settings.effective(mcp_settings.read_stored())
+        except mcp_settings.SettingsUnavailable:
+            raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
+        if not eff.enabled or not eff.public_base:
+            return _error(409, NOT_ON_DETAIL)
+        refused = check_password(request, current_user, payload.get("password"), operation_id=operation_id,
+                                 action="create an enrolment link")
+        if refused is not None:
+            return refused
+        user = auth_utils.get_user_by_username(None, username.lower())
+        if not isinstance(user, dict):
+            return _error(400, UNKNOWN_USER_DETAIL, errors=[UNKNOWN_USER_DETAIL])
+        token, token_hash = mcp_settings.new_enrollment_token()
+        expires_at = time.time() + mcp_settings.ENROLL_TTL_S
+        mcp_settings.queue_command("enroll", {"username": user.get("username") or username,
+                                              "token_hash": token_hash, "expires_at": expires_at},
+                                   user=current_user)
+        _audit(request, current_user, outcome="enrollment_link_created", status=201, operation_id=operation_id,
+               summary={"username": user.get("username")})
+        _alert("enrollment_link_created", f"MCP enrolment link created for {user.get('username')} "
+                                          f"by {current_user.get('username')}")
+        return {"link": f"{eff.public_base}/enroll?t={token}", "username": user.get("username"),
+                "expires_at": iso_utc(datetime.fromtimestamp(expires_at, tz=timezone.utc))}
+
+    @router.post("/mcp/settings/sessions/revoke", operation_id="revoke_mcp_sessions", status_code=202,
+                 openapi_extra=mcp_policy("never"))
+    def api_revoke_mcp_sessions(request: Request, payload: dict = Body(...), current_user: dict = authed):
+        """Revoke one MCP sign-in session, or all of them (optionally one user's); no password needed."""
+        _refuse_mcp_principal(current_user)
+        operation_id = "revoke_mcp_sessions"
+        session_id, revoke_all, username = payload.get("session_id"), payload.get("all"), payload.get("username")
+        if revoke_all is True and session_id is None:
+            if username is not None and (not isinstance(username, str) or not username.strip()
+                                         or len(username) > USERNAME_MAX_CHARS):
+                return _error(400, "username must be a name", errors=["username must be a name"])
+            args = {"username": username.strip()} if isinstance(username, str) else {}
+            row = mcp_settings.queue_command("revoke_all", args, user=current_user)
+        elif (isinstance(session_id, str) and mcp_settings.SESSION_ID_RE.fullmatch(session_id)
+              and revoke_all in (None, False)):
+            row = mcp_settings.queue_command("revoke_session", {"session_id": session_id}, user=current_user)
+        else:
+            detail = "Send session_id (8 or more hex characters) or all: true"
+            return _error(400, detail, errors=[detail])
+        _audit(request, current_user, outcome="admin_command_queued", status=202, operation_id=operation_id,
+               summary={"kind": row["kind"], **{k: v for k, v in row["args"].items()}})
+        _alert("sessions_revoked", f"{row['summary']} (by {current_user.get('username')})")
+        return {"command": mcp_settings.command_public(row)}
+
+    @router.post("/mcp/settings/lockouts/clear", operation_id="clear_mcp_lockouts", status_code=202,
+                 openapi_extra=mcp_policy("never"))
+    def api_clear_mcp_lockouts(request: Request, payload: dict = Body(...), current_user: dict = authed):
+        """Clear an MCP sign-in lockout (one user's, or every one with username null); needs the password."""
+        _refuse_mcp_principal(current_user)
+        operation_id = "clear_mcp_lockouts"
+        username = payload.get("username")
+        if username is not None and (not isinstance(username, str) or not username.strip()
+                                     or len(username) > USERNAME_MAX_CHARS):
+            return _error(400, "username must be a name or null", errors=["username must be a name or null"])
+        refused = check_password(request, current_user, payload.get("password"), operation_id=operation_id,
+                                 action="clear a sign-in lockout")
+        if refused is not None:
+            return refused
+        args = {"username": username.strip()} if isinstance(username, str) else {}
+        row = mcp_settings.queue_command("clear_lockout", args, user=current_user)
+        _audit(request, current_user, outcome="admin_command_queued", status=202, operation_id=operation_id,
+               summary={"kind": row["kind"], **args})
+        _alert("lockout_cleared", f"{row['summary']} (by {current_user.get('username')})")
+        return {"command": mcp_settings.command_public(row)}
+
+    service = [Depends(require_mcp_service)]
+
+    @router.post("/internal/mcp/sync", operation_id="mcp_internal_sync", openapi_extra=mcp_policy("never"),
+                 include_in_schema=False, dependencies=service)
+    def api_mcp_internal_sync(request: Request, payload: dict = Body(...)):
+        """The MCP container's report and acknowledgements in; the settings in force and pending commands out."""
+        try:
+            settled = mcp_settings.ack_commands(payload.get("acks"))
+        except Exception as exc:
+            _log.warning("mcp sync: acknowledgements not stored (%s)", type(exc).__name__)
+            settled = []
+        for row in settled:
+            write_audit({
+                "outcome": "admin_command_done" if row.get("status") == "done" else "admin_command_failed",
+                "status": 200, "method": "POST", "path": request.scope.get("path"),
+                "peer": request.client.host if request.client else None, "client": AUDIT_CLIENT,
+                "user_id": row.get("created_by"), "username": row.get("created_by_username"),
+                "operation_id": f"admin_command:{row.get('kind')}",
+                "args_summary": summarize_args({}, {"summary": row.get("summary"), "result": row.get("result")}),
+            })
+        try:
+            mcp_settings.record_status(payload.get("status"))
+        except Exception as exc:
+            _log.warning("mcp sync: status not stored (%s)", type(exc).__name__)
+        try:
+            eff = mcp_settings.effective(mcp_settings.read_stored())
+            commands = mcp_settings.pending_commands()
+        except Exception:
+            # Fail closed: the container reads a failed sync as "off".
+            raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
+        return {"enabled": eff.enabled, "settings": eff.signin_payload(), "commands": commands,
+                "poll_s": mcp_settings.SYNC_POLL_S}
+
+    return router

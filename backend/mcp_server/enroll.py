@@ -169,6 +169,7 @@ class _EnrollPages:
         if request.method != "GET":  # a HEAD must not spend the QR code's one showing
             return Response(status_code=405, headers={"Allow": "GET", **security_headers(self._settings)})
         if "t" in request.query_params:
+            await self._await_link(request.query_params["t"])
             return self._link_page(request, request.query_params["t"])
         try:
             row = self._enrollment(request)
@@ -188,6 +189,7 @@ class _EnrollPages:
         token = _field(form, "t")
         if not token.startswith(ENROLL_TOKEN_PREFIX):
             return self._error_page(400, LINK_USED)
+        await self._await_link(token)
         cookie = new_token(ENROLL_COOKIE_PREFIX)
         with self._deps.db.tx() as conn:
             now = self._deps.clock()
@@ -286,6 +288,16 @@ class _EnrollPages:
         return response
 
     # --- Steps -----------------------------------------------------------------------------------
+
+    async def _await_link(self, token: str) -> None:
+        """For a well-formed link this store does not know: one prompt sync, since the app may have just made it.
+
+        At most one sync per settings_sync.SOON_MIN_INTERVAL_S, however many
+        unknown links arrive, and nothing when this server has no sync.
+        """
+        refresh = self._deps.refresh_enrollments
+        if refresh is not None and token.startswith(ENROLL_TOKEN_PREFIX) and self._link_row(token) is None:
+            await refresh()
 
     def _link_row(self, token: str) -> Optional[sqlite3.Row]:
         """The row behind a link token, live or not; None for an unknown or malformed token."""

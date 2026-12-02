@@ -28,6 +28,7 @@ OPENAPI_PATH = "/internal/mcp/openapi.json"
 VERIFY_PASSWORD_PATH = "/internal/mcp/verify-password"
 AUDIT_EVENT_PATH = "/internal/mcp/audit-event"
 HEALTH_PATH = "/health"
+SYNC_PATH = "/internal/mcp/sync"
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -76,6 +77,12 @@ class FakeApi:
         self._routes: dict[tuple[str, str], Handler] = {}
         self._openapi: dict = {}
         self.set_openapi(DEFAULT_OPENAPI if openapi is None else openapi)
+        # The app's MCP settings as /internal/mcp/sync answers them: MCP on, every sign-in setting from the
+        # api's environment (so the container's own environment applies), no command waiting.
+        self.mcp_enabled = True
+        self.signin: dict = {}
+        self.commands: list[dict] = []
+        self.syncs: list[dict] = []
 
     def set_openapi(self, doc: dict) -> None:
         """Serve doc, adding x-mcp-schema-hash unless doc already carries one (to plant a mismatch)."""
@@ -129,7 +136,24 @@ class FakeApi:
             return self._verify_password(_json_body(request))
         if key == ("POST", AUDIT_EVENT_PATH):
             return self._audit_event(_json_body(request))
+        if key == ("POST", SYNC_PATH):
+            return self._sync(_json_body(request))
         return _response(404, {"detail": "Not Found"})
+
+    def _sync(self, body: Any) -> httpx.Response:
+        """The api's settings sync: record the report and acknowledgements, settle acknowledged commands."""
+        if not isinstance(body, dict):
+            return _response(422, {"detail": "invalid sync"})
+        self.syncs.append(body)
+        acked = {ack.get("id") for ack in body.get("acks") or [] if isinstance(ack, dict)}
+        self.commands = [command for command in self.commands if command["id"] not in acked]
+        sources = {name: "env" for name in ("public_base", "jarvis_client_id", "jarvis_callback_port",
+                                            "extra_allowed_hosts")}
+        settings = {"public_base": None, "rp_id": None, "jarvis_client_id": "jarvis", "jarvis_redirect_uri": None,
+                    "extra_allowed_hosts": [], "sources": sources}
+        settings.update(copy.deepcopy(self.signin))
+        return _response(200, {"enabled": self.mcp_enabled, "settings": settings,
+                               "commands": copy.deepcopy(self.commands), "poll_s": 5})
 
     def _verify_password(self, body: Any) -> httpx.Response:
         if not (isinstance(body, dict) and isinstance(body.get("username"), str)

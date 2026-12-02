@@ -376,8 +376,11 @@ async def test_build_deps_wires_callbacks(deps, clock):
                                    "username": "operator"}),
         ("lockout", {"scope": "user", "seconds": 900, "username": "operator"}),
     ]
-    # The verifier sees revocation and the kill switch.
+    # The verifier sees revocation, the kill switch and the app's switch: nothing verifies until the api has
+    # said MCP is on.
     token = _token(deps)
+    assert deps.verifier.verify(token) is None
+    assert await deps.sync.tick() is True
     assert deps.verifier.verify(token).user_id == "u-123"
     deps.db.set_flag("disabled", True)
     assert deps.verifier.verify(token) is None
@@ -393,29 +396,130 @@ def _entry_env(monkeypatch, values):
         monkeypatch.setenv(name, value)
 
 
-def _fake_uvicorn(monkeypatch):
-    runs = []
-    monkeypatch.setattr(uvicorn, "run", lambda app, **options: runs.append((app, options)))
-    return runs
+class _FakeServer:
+    """Stands in for uvicorn.Server: records its config; run() calls the test's hook."""
+
+    made: list = []
+    on_run = None
+
+    def __init__(self, config):
+        self.config, self.started, self.should_exit = config, True, False
+        _FakeServer.made.append(self)
+
+    def run(self):
+        if _FakeServer.on_run is not None:
+            _FakeServer.on_run(self)
+
+
+def _fake_uvicorn(monkeypatch, answer=None, on_run=None):
+    _FakeServer.made, _FakeServer.on_run = [], on_run
+    monkeypatch.setattr(entry.uvicorn, "Server", _FakeServer)
+    monkeypatch.setattr(entry, "fetch_startup_answer", lambda env: answer)
+    return _FakeServer.made
+
+
+def _options(server):
+    c = server.config
+    return {"host": c.host, "port": c.port, "proxy_headers": c.proxy_headers, "server_header": c.server_header,
+            "access_log": c.access_log, "log_level": c.log_level}
+
+
+def _capture_deps(monkeypatch):
+    built = []
+    real_build_deps = entry.build_deps
+    monkeypatch.setattr(entry, "build_deps",
+                        lambda settings, **kw: built.append(real_build_deps(settings, **kw)) or built[-1])
+    return built
 
 
 async def test_main_runs_uvicorn_with_fixed_options(app_env, monkeypatch):
     _entry_env(monkeypatch, {**app_env, "MCP_LOG_LEVEL": "warning"})
-    runs = _fake_uvicorn(monkeypatch)
-    built = []
-    real_build_deps = entry.build_deps
-    monkeypatch.setattr(entry, "build_deps", lambda settings: built.append(real_build_deps(settings)) or built[-1])
+    servers = _fake_uvicorn(monkeypatch)
+    built = _capture_deps(monkeypatch)
     entry.main()
     try:
         # httpx logs each request URL at INFO, tool paths and query arguments included.
         assert [logging.getLogger(name).level for name in ("httpx", "httpcore")] == [logging.WARNING] * 2
-        ((app, options),) = runs
-        assert options == {"host": "0.0.0.0", "port": 8090, "proxy_headers": False, "server_header": False,
-                           "access_log": False, "log_level": "warning"}
+        (server,) = servers
+        assert _options(server) == {"host": "0.0.0.0", "port": 8090, "proxy_headers": False, "server_header": False,
+                                    "access_log": False, "log_level": "warning"}
+        app = server.config.app
         assert isinstance(app, Starlette)
         assert built[0].settings.public_base == PUBLIC_BASE
         async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url=PUBLIC_BASE) as http:
-            assert (await http.post("/mcp", json=TOOLS_LIST, headers=MCP_HEADERS)).status_code == 401
+            # The api has not confirmed MCP is on (no startup answer): the server is up and refuses.
+            assert (await http.post("/mcp", json=TOOLS_LIST, headers=MCP_HEADERS)).json() == DISABLED
+    finally:
+        for deps in built:
+            await deps.api.aclose()
+            deps.db.close()
+
+
+def _answer(**settings):
+    sources = {name: "env" for name in ("public_base", "jarvis_client_id", "jarvis_callback_port",
+                                        "extra_allowed_hosts")}
+    out = {"public_base": None, "rp_id": None, "jarvis_client_id": "jarvis", "jarvis_redirect_uri": None,
+           "extra_allowed_hosts": [], "sources": sources}
+    for name, value in settings.items():
+        out[name] = value
+    for name in settings:
+        if name in sources:
+            sources[name] = "app"
+    if "jarvis_redirect_uri" in settings:
+        sources["jarvis_callback_port"] = "app"
+    return {"enabled": True, "settings": out, "commands": [], "poll_s": 5}
+
+
+async def test_main_builds_the_server_on_the_settings_saved_in_the_app(app_env, monkeypatch):
+    # The startup sync's "app" values win over the environment; the switch it reports is on at once.
+    _entry_env(monkeypatch, app_env)
+    answer = _answer(public_base="https://other.test:9443", rp_id="other.test",
+                     jarvis_redirect_uri="http://127.0.0.1:41234/callback", extra_allowed_hosts=["other:9443"])
+    _fake_uvicorn(monkeypatch, answer=answer)
+    built = _capture_deps(monkeypatch)
+    entry.main()
+    try:
+        (deps,) = built
+        settings = deps.settings
+        assert (settings.public_base, settings.rp_id, settings.jarvis_redirect_uri) == (
+            "https://other.test:9443", "other.test", "http://127.0.0.1:41234/callback")
+        assert settings.allowed_hosts == ("other.test:9443", "other:9443")
+        assert deps.sync.enabled_now() is True
+    finally:
+        for deps in built:
+            await deps.api.aclose()
+            deps.db.close()
+
+
+async def test_main_ignores_values_the_api_has_from_its_own_environment(app_env, monkeypatch):
+    # "env" values in the answer leave this container's environment in charge, as before the app settings.
+    _entry_env(monkeypatch, app_env)
+    answer = _answer()
+    answer["settings"]["public_base"] = "https://api-env.test"
+    _fake_uvicorn(monkeypatch, answer=answer)
+    built = _capture_deps(monkeypatch)
+    entry.main()
+    try:
+        assert built[0].settings.public_base == PUBLIC_BASE
+    finally:
+        for deps in built:
+            await deps.api.aclose()
+            deps.db.close()
+
+
+async def test_main_exits_to_be_restarted_when_the_app_settings_change(app_env, monkeypatch):
+    _entry_env(monkeypatch, app_env)
+    built = _capture_deps(monkeypatch)
+
+    def run(server):
+        built[0].sync._on_restart("settings changed")
+        assert server.should_exit is True
+
+    _fake_uvicorn(monkeypatch, on_run=run)
+    with pytest.raises(SystemExit) as exited:
+        entry.main()
+    try:
+        assert exited.value.code == entry.RESTART_EXIT_CODE == 75
     finally:
         for deps in built:
             await deps.api.aclose()
@@ -424,10 +528,31 @@ async def test_main_runs_uvicorn_with_fixed_options(app_env, monkeypatch):
 
 async def test_main_serves_the_unconfigured_app_on_bad_settings(app_env, monkeypatch):
     _entry_env(monkeypatch, {name: value for name, value in app_env.items() if name != "MCP_PUBLIC_BASE"})
-    runs = _fake_uvicorn(monkeypatch)
+    servers = _fake_uvicorn(monkeypatch)
     entry.main()
-    ((app, options),) = runs
+    (server,) = servers
+    options = _options(server)
     assert (options["port"], options["access_log"], options["log_level"]) == (8090, False, "info")
+    app = server.config.app
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://mcp:8090") as http:
         assert (await http.get("/healthz")).json() == {"ok": True}
         assert (await http.post("/mcp")).json() == {"error": "not configured"}
+
+
+async def test_main_reads_the_generated_secrets_when_the_environment_has_none(app_env, monkeypatch, tmp_path):
+    # The api generates both secrets into the shared volume; this container mounts it read-only.
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "service_token").write_text(app_env["MCP_SERVICE_TOKEN"] + "\n")
+    (secrets_dir / "totp_enc_key").write_text(app_env["MCP_TOTP_ENC_KEY"] + "\n")
+    env = {name: value for name, value in app_env.items() if name not in ("MCP_SERVICE_TOKEN", "MCP_TOTP_ENC_KEY")}
+    _entry_env(monkeypatch, {**env, "MCP_SECRETS_DIR": str(secrets_dir)})
+    _fake_uvicorn(monkeypatch)
+    built = _capture_deps(monkeypatch)
+    entry.main()
+    try:
+        assert built[0].settings.service_token == app_env["MCP_SERVICE_TOKEN"]
+    finally:
+        for deps in built:
+            await deps.api.aclose()
+            deps.db.close()

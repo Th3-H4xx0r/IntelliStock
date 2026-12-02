@@ -97,6 +97,40 @@ class LoginThrottle:
         with self._db.tx() as conn:
             conn.execute("DELETE FROM login_failures WHERE username = ?", (normalize_username(username),))
 
+    def active_lockouts(self) -> list[tuple[str, Optional[str], float]]:
+        """(scope "user" or "global", the normalised username or None, until) for each lockout still running."""
+        rows = self._db.query("SELECT scope, until FROM lockouts WHERE until > ? ORDER BY until DESC",
+                              (self._clock(),))
+        out = []
+        for row in rows:
+            if row["scope"] == GLOBAL_SCOPE:
+                out.append(("global", None, row["until"]))
+            elif row["scope"].startswith(_USER_SCOPE_PREFIX):
+                out.append(("user", row["scope"][len(_USER_SCOPE_PREFIX):], row["until"]))
+        return out
+
+    def clear(self, username: Optional[str] = None) -> int:
+        """Lift lockouts: one username's (its lockout and failures), or with None every lockout and failure.
+
+        The lockout rows go too, so the next lockout starts again at level 1.
+        Returns how many running lockouts were lifted. The operator's unlock
+        (review finding S-1): from the app's MCP settings or the admin CLI.
+        """
+        with self._db.tx() as conn:
+            now = self._clock()
+            if username is None:
+                lifted = conn.execute("SELECT COUNT(*) FROM lockouts WHERE until > ?", (now,)).fetchone()[0]
+                conn.execute("DELETE FROM lockouts")
+                conn.execute("DELETE FROM login_failures")
+                return lifted
+            name = normalize_username(username)
+            scope = _user_scope(name)
+            lifted = conn.execute("SELECT COUNT(*) FROM lockouts WHERE scope = ? AND until > ?",
+                                  (scope, now)).fetchone()[0]
+            conn.execute("DELETE FROM lockouts WHERE scope = ?", (scope,))
+            conn.execute("DELETE FROM login_failures WHERE username = ?", (name,))
+            return lifted
+
     def purge(self) -> None:
         """Delete failures older than a day, and lockouts that ended over a day ago (they no longer raise a level)."""
         with self._db.tx() as conn:

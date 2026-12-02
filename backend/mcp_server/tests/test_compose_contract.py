@@ -53,7 +53,8 @@ def test_mcp_service_isolated():
     assert mcp["ports"] == ["127.0.0.1:8090:8090"]
     assert "labels" not in mcp  # no Traefik route: tailscale serve on the host is the only way in
     assert "env_file" not in mcp
-    assert mcp["volumes"] == ["mcp_data:/data"]  # and so no docker.sock
+    # Named volumes only, and so no docker.sock: the auth store, and the api's generated secrets read-only.
+    assert mcp["volumes"] == ["mcp_data:/data", "mcp_secrets:/secrets:ro"]
     assert mcp["read_only"] is True
     assert mcp["tmpfs"] == ["/tmp"]
     assert mcp["cap_drop"] == ["ALL"]
@@ -70,6 +71,16 @@ def test_mcp_resources_and_named_volume():
     assert mcp["deploy"]["resources"]["limits"] == {"cpus": "0.5", "memory": "256M"}
     assert mcp["oom_score_adj"] == 1000  # lose this before the live broker under memory pressure
     assert compose["volumes"]["mcp_data"] == {"name": "intellistock_mcp_data"}
+    assert compose["volumes"]["mcp_secrets"] == {"name": "intellistock_mcp_secrets"}
+
+
+def test_only_api_and_mcp_mount_the_secrets_volume_and_mcp_only_read_only():
+    mounts = {name: [str(volume) for volume in service.get("volumes") or [] if str(volume).startswith("mcp_secrets:")]
+              for name, service in _compose()["services"].items()}
+    assert {name: found for name, found in mounts.items() if found} == {
+        "api": ["mcp_secrets:/app/mcp_secrets"], "mcp": ["mcp_secrets:/secrets:ro"]}
+    assert _env(_compose()["services"]["api"])["MCP_SECRETS_DIR"] == "/app/mcp_secrets"
+    assert _env(_compose()["services"]["mcp"])["MCP_SECRETS_DIR"] == "/secrets"
 
 
 def test_only_api_and_mcp_join_mcp_net():

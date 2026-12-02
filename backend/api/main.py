@@ -2617,6 +2617,12 @@ from api import mcp_routes  # noqa: E402
 
 app.include_router(mcp_routes.build_router(get_current_user))
 
+# --- MCP settings (/mcp/settings*): the switch, sign-in settings and actions the
+# operator changes in the web and iOS apps; /internal/mcp/sync for the container ---
+from api import mcp_settings_routes  # noqa: E402
+
+app.include_router(mcp_settings_routes.build_router(get_current_user))
+
 
 @app.get("/tickers", response_class=JSONResponse, operation_id="tickers", openapi_extra=mcp_policy("read"))
 def api_tickers(conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
@@ -8379,5 +8385,6 @@ API_URL = os.environ.get("API_URL", "").strip() or ("http://%s:%d" % (API_HOST i
 if __name__ == "__main__":
     from api.server_config import build_uvicorn_config, serve
 
-    # serve() adds the MCP-only listener on MCP_API_PORT when MCP is enabled.
+    # serve() runs the MCP-only listener on MCP_API_PORT while MCP is on (the
+    # switch in the app's MCP settings, MCP_ENABLED until one is saved).
     serve(app, build_uvicorn_config(app, host=API_HOST, port=API_PORT, proxy_headers=True))
