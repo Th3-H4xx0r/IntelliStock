@@ -332,6 +332,31 @@ def test_kalshi_patch_that_would_turn_real_orders_on_is_held(monkeypatch, store)
     assert (row["name"], row["kalshi_config"]) == ("bot", stored)
 
 
+@pytest.mark.parametrize("method,path,body", [
+    ("PATCH", "/instances/crypto-paper", {"brokerage_id": ""}),
+    ("POST", "/instances/crypto-paper/link-brokerage", {}),
+    ("POST", "/instances/crypto-paper/link-brokerage", {"brokerage_id": None}),
+])
+def test_unlinking_a_paper_crypto_instance_is_held(monkeypatch, store, method, path, body):
+    """Through the real routes: both clear brokerage_id, after which broker.py
+    trades the crypto instance on its own stored key and secret. That state is
+    "unknown", so the call is held and the row keeps its link."""
+    from api import main
+    import interactive_utils
+    store.insert("Instances", {"id": "crypto-paper", "kind": "crypto", "brokerage_id": "b-paper",
+                               "key": "k", "secret": "s"})
+    monkeypatch.setattr(interactive_utils.schema, "ensure_schema", lambda *a, **k: None)
+    monkeypatch.setattr(main, "db_store", store)
+    main.app.dependency_overrides[main.conn_dependency] = lambda: None
+    try:
+        res = mcp_client(main.app).request(method, path, json=body, headers=IDEM())
+    finally:
+        main.app.dependency_overrides.pop(main.conn_dependency, None)
+    assert res.status_code == 202, res.text
+    assert res.json()["pending_approval"]["money_state"] == "unknown"
+    assert store.get("Instances", "crypto-paper")["brokerage_id"] == "b-paper"
+
+
 def test_gate_covers_routes_without_get_current_user(monkeypatch):
     from api import main
     c = mcp_client(main.app)

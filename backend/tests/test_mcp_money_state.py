@@ -209,6 +209,42 @@ def test_a_strategy_used_by_an_unlinked_non_equity_instance_is_unknown(seeded):
     assert resolve_money_state(P_STRAT, {"strategy_id": "299"}, None, CFG) == "unknown"
 
 
+# -- clearing a non-equity instance's brokerage --------------------------------------
+
+def _seed_crypto_paper(store) -> dict:
+    store.insert("Instances", {"id": "crypto-paper", "kind": "crypto", "brokerage_id": "b-paper",
+                               "key": "k", "secret": "s"})
+    return {"instance_id": "crypto-paper"}
+
+
+@pytest.mark.parametrize("operation_id,body", [
+    ("edit_instance", {"brokerage_id": ""}),                   # PATCH /instances/{id}: "" clears it
+    ("link_brokerage_to_instance", {}),                        # link-brokerage: "brokerage_id or None"
+    ("link_brokerage_to_instance", {"brokerage_id": None}),
+    ("link_brokerage_to_instance", {"brokerage_id": ""}),
+])
+def test_clearing_a_non_equity_instance_brokerage_is_unknown(seeded, operation_id, body):
+    """Unlinked, a crypto or kalshi instance trades on its own stored key and
+    secret, which the gate cannot tell paper from live (see above): the call
+    that unlinks it is held like the instance it leaves behind."""
+    target = _seed_crypto_paper(seeded)
+    assert resolve_money_state(P_INST, target, None, CFG) == "paper"
+    assert resolve_money_state(P_INST, target, body, CFG, operation_id=operation_id) == "unknown"
+
+
+def test_a_call_that_keeps_the_brokerage_keeps_its_state(seeded):
+    target = _seed_crypto_paper(seeded)
+    # PATCH with null or no brokerage_id leaves the link alone, and so does a start.
+    assert resolve_money_state(P_INST, target, {"brokerage_id": None}, CFG, operation_id="edit_instance") == "paper"
+    assert resolve_money_state(P_INST, target, {"name": "x"}, CFG, operation_id="edit_instance") == "paper"
+    assert resolve_money_state(P_INST, target, None, CFG, operation_id="start_instance") == "paper"
+    # The market-data link is another field: clearing it leaves the trading account.
+    assert resolve_money_state(P_INST, target, {}, CFG, operation_id="link_data_brokerage_to_instance") == "paper"
+    # An unlinked equity instance cannot start, so unlinking one changes nothing.
+    assert resolve_money_state(P_INST, {"instance_id": "paper-1"}, {}, CFG,
+                               operation_id="link_brokerage_to_instance") == "paper"
+
+
 @pytest.mark.parametrize("body,expected", [
     ({"id": "new", "kind": "crypto"}, "unknown"),                 # copies the process's keys
     ({"id": "new", "kind": "KALSHI", "run_command": True}, "unknown"),

@@ -625,7 +625,7 @@ class McpGateMiddleware:
         money_state = None
         if policy["class"] == "money":
             money_state = await run_in_threadpool(resolve_money_state, policy, path_params,
-                                                  body_obj, cfg)
+                                                  body_obj, cfg, operation_id=operation_id)
         reason = approval_reason(policy, money_state)
         audit_fields["money_state"] = reason or money_state
 

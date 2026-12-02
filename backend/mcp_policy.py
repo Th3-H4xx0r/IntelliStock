@@ -297,13 +297,25 @@ def _int_id(value: object) -> int | None:
         return None
 
 
+# The money routes that clear an instance's trading brokerage, and when:
+# link-brokerage stores `brokerage_id or None` (missing, null and "" all
+# unlink); PATCH /instances unlinks on "" only (null leaves the link alone, and a
+# blank one names a brokerage that does not exist).
+def _clears_brokerage(operation_id: str | None, body_map: Mapping) -> bool:
+    if operation_id == "link_brokerage_to_instance":
+        return not body_map.get("brokerage_id")
+    if operation_id == "edit_instance":
+        return body_map.get("brokerage_id") == ""
+    return False
+
+
 def _account_number(row: object) -> str:
     number = row.get("alpaca_account_number") if isinstance(row, dict) else None
     return str(number or "").strip().upper()
 
 
 def _resolve_money_state(policy: dict, path_params: Mapping[str, str], body: object,
-                         cfg: McpConfig) -> str:
+                         cfg: McpConfig, operation_id: str | None = None) -> str:
     (kind, field_name), = policy["target"].items()
     body_map = body if isinstance(body, dict) else {}
     value = _target_id(path_params.get(field_name) or body_map.get(field_name))
@@ -330,6 +342,7 @@ def _resolve_money_state(policy: dict, path_params: Mapping[str, str], body: obj
         users = [i for i in instances if str(i.get("brokerage_id") or "") == brokerage_id]
         return _worst(flag, *(money_of(i) for i in users))
 
+    row = None
     if value is None:
         base = "none" if kind == "brokerage" else "unknown"
     elif kind == "instance":
@@ -353,6 +366,10 @@ def _resolve_money_state(policy: dict, path_params: Mapping[str, str], body: obj
     escalating = _target_id(body_map.get("brokerage_id"))
     if escalating is not None and not (kind == "brokerage" and escalating == value):
         base = _worst(base, brokerage_money(escalating))
+    # Unlinking: the instance is then as risky as it is with no account, and an
+    # unlinked crypto or kalshi instance trades on its own stored key and secret.
+    if row is not None and _clears_brokerage(operation_id, body_map):
+        base = _worst(base, instance_money({**row, "brokerage_id": None}, brokerages))
     paper_mode = body_map.get("paper_mode")
     if paper_mode is not None and paper_mode is not True:
         base = _worst(base, "live")
@@ -370,16 +387,18 @@ def _resolve_money_state(policy: dict, path_params: Mapping[str, str], body: obj
 
 
 def resolve_money_state(policy: dict, path_params: Mapping[str, str], body: object,
-                        cfg: McpConfig) -> str:
+                        cfg: McpConfig, *, operation_id: str | None = None) -> str:
     """The money state of a money route's target: "live", "unknown", "protected",
     "paper" or "none".
 
     The target is the policy's one target field, from the path or else the body.
     live > unknown > paper > none; "protected" (a touched instance or account the
     operator listed) replaces paper or none only. Any failure is "unknown".
+    operation_id names the route, for the one rule a field cannot carry: which
+    calls unlink the target instance's brokerage (_clears_brokerage).
     """
     try:
-        return _resolve_money_state(policy, path_params, body, cfg)
+        return _resolve_money_state(policy, path_params, body, cfg, operation_id)
     except Exception as exc:
         # The type only: a message can quote request values.
         _log.warning("mcp: money-state resolution failed (%s); treating it as unknown",
