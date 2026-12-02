@@ -34,7 +34,7 @@ scikit-learn
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
 # For MlNews FinBERT sentiment scoring:
-transformers>=4.30.0
+transformers>=5.24.1
 fastapi
 uvicorn[standard]
 bcrypt
