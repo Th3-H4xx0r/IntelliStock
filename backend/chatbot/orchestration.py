@@ -116,6 +116,8 @@ def _resolve_model(conn, model_id: Optional[str]) -> Dict[str, Any]:
             "azure_api_version": None,
             "reasoning_effort": doc.get("reasoning_effort"),
         }
+    base_url = doc.get("openai_base_url") or doc.get("nvidia_base_url") or doc.get("openrouter_base_url")
+    azure_endpoint = doc.get("azure_openai_endpoint")
     api_key = doc.get("api_key") or ""
     if api_key:
         from secret_store import decrypt_required
@@ -125,6 +127,13 @@ def _resolve_model(conn, model_id: Optional[str]) -> Dict[str, Any]:
         # because the chatbot can't accept env-based keys silently.
         from llm_utils import resolve_api_key_for_provider  # local import to avoid cycle on cold start
         api_key = resolve_api_key_for_provider(doc.get("provider") or "", "")
+        if api_key:
+            # The server's key goes only where llm_url_policy allows, never
+            # to whatever host the row names. BaseUrlNotAllowed is a ValueError.
+            from llm_url_policy import guard_key_for_base_url
+            api_key = guard_key_for_base_url(
+                provider, key=api_key, source="env", saved_row=None,
+                caller_base_url=str((azure_endpoint if provider == "azure" else base_url) or ""))
     if not api_key:
         raise ValueError("This model has no API key configured. Edit it on the Models page.")
     return {
@@ -132,8 +141,8 @@ def _resolve_model(conn, model_id: Optional[str]) -> Dict[str, Any]:
         "model": doc.get("model") or "",
         "model_name": doc.get("name") or "",
         "api_key": api_key,
-        "base_url": doc.get("openai_base_url") or doc.get("nvidia_base_url") or doc.get("openrouter_base_url"),
-        "azure_endpoint": doc.get("azure_openai_endpoint"),
+        "base_url": base_url,
+        "azure_endpoint": azure_endpoint,
         "azure_api_version": doc.get("azure_openai_api_version"),
         "reasoning_effort": doc.get("reasoning_effort"),
     }
