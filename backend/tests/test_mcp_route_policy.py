@@ -139,6 +139,14 @@ def test_learning_control_always_needs_approval():     # lead ruling: it holds t
     assert _policy(route) == {"class": "irreversible", "cost": True}
 
 
+def test_nexus_control_always_needs_approval():
+    """It takes force_bootstrap_rebuild, which resets the Graph Nexus bootstrap
+    state exactly as POST /nexus/rebuild does: a multi-action route takes the
+    class of its worst action."""
+    by_path = {r.path: _policy(r) for r in _api_routes() if "POST" in r.methods}
+    assert by_path["/nexus/control"] == by_path["/nexus/rebuild"] == {"class": "irreversible", "cost": True}
+
+
 def test_cost_routes_are_exactly_the_paid_work():
     cost = {(m, r.path) for r in _api_routes() for m in r.methods if _policy(r).get("cost")}
     assert ("POST", "/backtests") in cost and ("POST", "/trend-research/jobs") in cost

@@ -28,6 +28,10 @@ The class of every route is in C's plan (docs/superpowers/plans/2026-11-19-mcp-a
 Appendix A). One ruling there changes what D sees: POST /learning/control is
 "irreversible" with cost: true, not "write". It can switch self-learning to autonomous
 live trading and start LLM spend, so every MCP call to it waits for approval.
+POST /nexus/control is "irreversible" with cost: true for the same reason POST
+/nexus/rebuild is: its force_bootstrap_rebuild and historical_start_date fields
+reset the Graph Nexus bootstrap state. A route that takes several actions has the
+class of its worst one.
 
 ## 2. MCP listener and principal (C provides, D uses)
 

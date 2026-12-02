@@ -5092,9 +5092,10 @@ def api_nexus_control_get(conn=Depends(conn_dependency), current_user: dict = De
 
 
 @app.post("/nexus/control", response_class=JSONResponse,
-          operation_id="nexus_control_set", openapi_extra=mcp_policy("write", cost=True))
+          operation_id="nexus_control_set", openapi_extra=mcp_policy("irreversible", cost=True))
 def api_nexus_control_set(body: NexusControlBody, conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
-    """Start or stop the Graph Nexus service. Optional phase selectors accept execution-order 1-14 or labels like 2B / 6B."""
+    """Start or stop the Graph Nexus service. Optional phase selectors accept execution-order 1-14 or labels like 2B / 6B.
+    force_bootstrap_rebuild or a new historical_start_date resets the bootstrap state, as POST /nexus/rebuild does."""
     return _run(
         action_nexus_control_set,
         conn,
