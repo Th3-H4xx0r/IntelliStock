@@ -6,8 +6,10 @@ row, "in_progress") and stores its completed response, whatever the status,
 including the 202 of a held approval. A repeat with the identical request
 replays that response with X-MCP-Idempotent-Replay: true and runs nothing; the
 same key on a different request, or while the first is still running, is a
-409. A route that raises releases the key, so a retry can run. A record lives
-24 h, and a response past 1 MiB replays as its status with a fixed detail.
+409. A call that fails before anything ran (the approval insert) releases the
+key, so a retry can run. A route that raises keeps it: the route may have acted
+already, so a retry replays a stored 500 and never runs it again. A record
+lives 24 h, and a response past 1 MiB replays as its status with a fixed detail.
 """
 from __future__ import annotations
 
@@ -38,6 +40,8 @@ REQUIRED = {"detail": "mcp: Idempotency-Key required"}
 REUSED = {"detail": "mcp: Idempotency-Key reused with a different request"}
 IN_PROGRESS = {"detail": "mcp: Idempotency-Key request still in progress"}
 TOO_LARGE = {"detail": "mcp: original response too large to replay"}
+FAILED = {"detail": "mcp: the call failed after it started; its effect is unknown. "
+                    "Check the state before retrying with a new Idempotency-Key"}
 REPLAY = "X-MCP-Idempotent-Replay"
 LIVE_ACT = "/probe/instances/alpaca-main/act"
 WRITE_SHA = canonical_request_sha256("POST", "/probe/write", {}, {"n": 1})
@@ -249,14 +253,79 @@ def test_pending_approval_is_replayed_not_duplicated(probe, store):
 
 # -- release ------------------------------------------------------------------------
 
-def test_route_exception_releases_the_key(store):
+def test_route_exception_keeps_the_key(store):
+    """The route ran and may have acted before it raised (an order placed, then
+    a crash building the reply): a retry of the key must never run it again."""
     app, calls = make_probe_app()
     c = mcp_client(app, raise_server_exceptions=False)
     assert c.post("/probe/boom", json={}, headers={"Idempotency-Key": "k-boom"}).status_code == 500
-    assert _rows(store) == []
-    assert c.post("/probe/boom", json={}, headers={"Idempotency-Key": "k-boom"}).status_code == 500
-    assert calls["count"]["probe_boom"] == 2 and _rows(store) == []
-    assert _outcomes(store) == [("error", 500), ("error", 500)]
+    (row,) = _rows(store)
+    assert (row["state"], row["status"]) == ("done", 500)
+    again = c.post("/probe/boom", json={}, headers={"Idempotency-Key": "k-boom"})
+    assert (again.status_code, again.json(), again.headers[REPLAY]) == (500, FAILED, "true")
+    assert calls["count"]["probe_boom"] == 1
+    assert _outcomes(store) == [("error", 500), ("idempotent_replay", 500)]
+    # The same key on another request is still a conflict, never a run.
+    other = c.post("/probe/boom", json={"n": 2}, headers={"Idempotency-Key": "k-boom"})
+    assert (other.status_code, other.json()) == (409, REUSED) and calls["count"]["probe_boom"] == 1
+
+
+def test_a_route_that_raises_after_its_response_started_keeps_the_key(store):
+    """The contract's must-fix: bytes already went out, so the call certainly ran."""
+    from fastapi.responses import StreamingResponse
+
+    app, calls = make_probe_app()
+
+    @app.post("/probe/stream-boom", operation_id="probe_stream_boom", openapi_extra=mcp_policy("write"))
+    def probe_stream_boom(body: dict = Body(default=None)):
+        calls["count"]["probe_stream_boom"] = calls["count"].get("probe_stream_boom", 0) + 1
+
+        def chunks():
+            yield b'{"order_id": "o-1", '
+            raise RuntimeError("boom")
+
+        return StreamingResponse(chunks(), media_type="application/json")
+
+    c = mcp_client(app, raise_server_exceptions=False)
+    try:
+        c.post("/probe/stream-boom", json={}, headers={"Idempotency-Key": "k-stream"})
+    except Exception:
+        pass    # the client may see the broken stream as its own error
+    again = c.post("/probe/stream-boom", json={}, headers={"Idempotency-Key": "k-stream"})
+    assert (again.status_code, again.json(), again.headers[REPLAY]) == (500, FAILED, "true")
+    assert calls["count"]["probe_stream_boom"] == 1
+
+
+def test_a_held_call_whose_202_cannot_be_sent_keeps_its_one_approval(store):
+    """The approval row exists: a retry of the key gets its 202 again, not a second approval."""
+    app, calls = make_probe_app()
+    body = b'{"qty":1}'
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": LIVE_ACT, "raw_path": LIVE_ACT.encode(), "query_string": b"",
+        "root_path": "", "client": ("172.31.250.10", 40000), "server": ("api", 8012),
+        "headers": [(b"authorization", b"Bearer " + b"t" * 40), (b"x-mcp-acting-user", b"u-op"),
+                    (b"x-mcp-client", b"jarvis"), (b"idempotency-key", b"k-held-send"),
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode())],
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def broken_send(message):
+        raise RuntimeError("socket gone")
+
+    async def call():
+        await app(scope, receive, broken_send)
+
+    with pytest.raises(RuntimeError, match="socket gone"):
+        anyio.run(call)
+    (approval,) = store.run("McpApprovals")
+    again = mcp_client(app).post(LIVE_ACT, json={"qty": 1}, headers={"Idempotency-Key": "k-held-send"})
+    assert again.status_code == 202 and again.headers[REPLAY] == "true"
+    assert again.json()["pending_approval"]["id"] == approval["id"]
+    assert len(store.run("McpApprovals")) == 1 and calls["count"].get("probe_act", 0) == 0
 
 
 def test_failed_approval_insert_releases_the_key(store, monkeypatch):
@@ -269,9 +338,20 @@ def test_failed_approval_insert_releases_the_key(store, monkeypatch):
 
 def test_a_failed_release_still_audits_and_raises(store, monkeypatch):
     monkeypatch.setattr(mcp_idempotency, "release", Mock(side_effect=RuntimeError("store down")))
+    monkeypatch.setattr(mcp_approvals, "create_approval", Mock(side_effect=RuntimeError("store down")))
     app, _ = make_probe_app()
-    res = mcp_client(app, raise_server_exceptions=False).post("/probe/boom", json={}, headers=IDEM())
+    res = mcp_client(app, raise_server_exceptions=False).post(LIVE_ACT, json={"qty": 1}, headers=IDEM())
     assert res.status_code == 500 and _outcomes(store) == [("error", 500)]
+
+
+def test_a_raising_route_whose_record_cannot_be_stored_stays_claimed(store, monkeypatch):
+    monkeypatch.setattr(mcp_idempotency, "finalize", Mock(side_effect=RuntimeError("store down")))
+    app, calls = make_probe_app()
+    c = mcp_client(app, raise_server_exceptions=False)
+    res = c.post("/probe/boom", json={}, headers={"Idempotency-Key": "k-boom-fin"})
+    assert res.status_code == 500 and _outcomes(store) == [("error", 500)]
+    again = c.post("/probe/boom", json={}, headers={"Idempotency-Key": "k-boom-fin"})
+    assert (again.status_code, again.json()) == (409, IN_PROGRESS) and calls["count"]["probe_boom"] == 1
 
 
 def test_a_failed_finalize_keeps_the_key_claimed(probe, store, monkeypatch):

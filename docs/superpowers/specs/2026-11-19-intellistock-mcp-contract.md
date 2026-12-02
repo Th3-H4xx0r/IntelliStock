@@ -92,7 +92,13 @@ Additions from build C:
 - Every response the route completes is stored under its key, 4xx and 5xx included,
   and so is a held call's 202. The gate's own refusals (401, 403, 413, 415, 428, 409
   and 429) are not stored, so a retry after one is checked again. A call whose route
-  raises releases the key, so a retry runs. A stored body over
+  raises keeps its key, whether or not a response byte went out: the route may have
+  acted (an order placed) before it raised, so the gate stores a 500
+  {"detail": "mcp: the call failed after it started; its effect is unknown. Check the
+  state before retrying with a new Idempotency-Key"} and a retry of the key replays
+  that instead of running the route again. D must read the state before it retries
+  such a call under a new key. Only a call that fails before the route ran and before
+  an approval was stored releases the key, so a retry runs. A stored body over
   1048576 bytes is not kept; its replay is the stored status with
   {"detail": "mcp: original response too large to replay"} and the replay header.
 - 429 details: "mcp: call rate cap reached", "mcp: write rate cap reached",

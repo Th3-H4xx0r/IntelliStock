@@ -24,8 +24,10 @@ header:
   (mcp_caps) can refuse the call with a 429 and Retry-After before it claims
   anything: the per-minute call and write windows, the one backtest slot and
   the daily cost-route cap. Otherwise the call claims the key, its completed
-  response is stored whatever the status (a held approval's 202 included), and
-  a call that raises releases the key (mcp_idempotency). A money call on a
+  response is stored whatever the status (a held approval's 202 included). A
+  route that raises keeps its key, stored as a 500, because it may have acted
+  before it raised; only a call that fails before anything ran or was held
+  releases the key (mcp_idempotency). A money call on a
   live, unknown or protected target, and every irreversible call, is held: a
   pending approval, a push and a 202, and the route does not run. Past the
   daily approval-request cap it is a 429 instead, and the key is released, so
@@ -107,6 +109,8 @@ IDEMPOTENCY_REQUIRED_DETAIL = "mcp: Idempotency-Key required"
 IDEMPOTENCY_REUSED_DETAIL = "mcp: Idempotency-Key reused with a different request"
 IDEMPOTENCY_IN_PROGRESS_DETAIL = "mcp: Idempotency-Key request still in progress"
 REPLAY_TOO_LARGE_DETAIL = "mcp: original response too large to replay"
+FAILED_AFTER_START_DETAIL = ("mcp: the call failed after it started; its effect is unknown. "
+                             "Check the state before retrying with a new Idempotency-Key")
 IDEMPOTENT_REPLAY_HEADER = "X-MCP-Idempotent-Replay"
 # The most of a response body the gate holds for its idempotency record: one
 # byte past the cap, so finalize can still tell an over-cap body from one at it.
@@ -616,6 +620,8 @@ class McpGateMiddleware:
 
         response = _ResponseCapture(send, keep_body=idempotent)
         approval_id: str | None = None
+        pending: dict | None = None
+        dispatched = False
         try:
             if reason is not None:
                 row = await _create_held_approval(
@@ -629,6 +635,7 @@ class McpGateMiddleware:
                     scope, receive, response.send)
             else:
                 scope[PRINCIPAL_SCOPE_KEY] = principal
+                dispatched = True
                 try:
                     await self.app(scope, _buffered_receive(body, receive), response.send)
                 finally:
@@ -638,7 +645,19 @@ class McpGateMiddleware:
                         mcp_caps.caps.release_backtest_slot()
         except Exception:
             if idempotent:
-                await _release_key(idem_client, idempotency_key)
+                if dispatched:
+                    # The route ran and may have acted before it raised, whether
+                    # or not a response byte went out. The key is spent: a retry
+                    # replays this 500 and never runs the route again.
+                    await _store_on_key(idem_client, idempotency_key, 500,
+                                        {"detail": FAILED_AFTER_START_DETAIL})
+                elif pending is not None:
+                    # The approval exists; only its 202 could not be sent.
+                    await _store_on_key(idem_client, idempotency_key, 202,
+                                        {"pending_approval": pending})
+                else:
+                    # Nothing ran and nothing was held: a retry may run.
+                    await _release_key(idem_client, idempotency_key)
             await _audit(scope, started, outcome="error", status=500, principal=principal,
                          operation_id=operation_id, approval_id=approval_id, **audit_fields)
             raise
@@ -800,8 +819,21 @@ async def _create_held_approval(scope: Scope, cfg: McpConfig, *, principal: dict
     return row
 
 
+async def _store_on_key(client: str, key: str, status: int, content: dict) -> None:
+    """Store a JSON answer on the key of a call that raised after it ran or was
+    held, so a retry is answered from it. Never raises: a key left in progress
+    turns a retry into a 409, never a second run."""
+    try:
+        await run_in_threadpool(mcp_idempotency.finalize, client, key, status=status,
+                                content_type="application/json",
+                                body=json.dumps(content, separators=(",", ":")).encode("utf-8"))
+    except Exception as exc:
+        _log.warning("mcp: idempotency record not stored (%s); it stays in progress",
+                     type(exc).__name__)
+
+
 async def _release_key(client: str, key: str) -> None:
-    """Release the key of a call that raised, so a retry can run. Never raises:
+    """Release the key of a call that raised before anything ran, so a retry can run. Never raises:
     the call's own exception is the one that matters."""
     try:
         await run_in_threadpool(mcp_idempotency.release, client, key)

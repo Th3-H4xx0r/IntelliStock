@@ -4,8 +4,10 @@ Every write, money and irreversible call from the MCP principal carries an
 Idempotency-Key. Its record is keyed by record_id(client, key), so two clients
 never share a key. The gate claims the record before the call runs (claim:
 one insert that only one request can win, state "in_progress") and finalizes
-it with the completed response, whatever its status (finalize, state "done");
-a call whose route raised releases it instead (release), so a retry can run.
+it with the completed response, whatever its status (finalize, state "done").
+A route that raised is finalized too, as a 500: it may have acted before it
+raised, so a retry must not run it again. Only a call that failed before
+anything ran or was held releases its key (release), so a retry can run.
 
 lookup reads what a repeat of the key should get: "replay" (the stored
 response), "conflict" (the key was used for a different request: method, path,
