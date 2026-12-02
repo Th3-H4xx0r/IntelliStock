@@ -16,7 +16,7 @@ header:
   401), then the route's x-mcp policy decides (no policy or "never" is a 403,
   and so is any path under DENIED_PATH_PREFIXES, the MCP settings, whatever its
   policy says). The switch is the one the operator sets in the app
-  (mcp_settings.current_config: MCP_ENABLED only until a value is saved; off
+  (mcp_settings.gate_config: MCP_ENABLED only until a value is saved; off
   when the settings cannot be read).
   The body is then read whole (413 past MCP_MAX_BODY_BYTES; 415 unless it is
   JSON sent as application/json, and also for JSON the gate cannot hash, that
