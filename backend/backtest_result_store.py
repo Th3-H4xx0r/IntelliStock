@@ -247,7 +247,7 @@ def heartbeat(backtest_id, *, last_active: str, elapsed_seconds=None,
 
 
 def write_progress_tick(backtest_id, *, hot: dict, metadata: dict,
-                        appended, seqs) -> dict:
+                        appended, seqs, convert=None) -> dict:
     """The +2%-of-progress write.
 
     The legacy version rewrote backtest_trades (last 1000), the downsampled
@@ -262,6 +262,10 @@ def write_progress_tick(backtest_id, *, hot: dict, metadata: dict,
     trimmed FIFO to 500 lines, so slicing it correctly needs the logger's
     monotonic emitted counter and exactly one writer -- the heartbeat -- may
     own that watermark.
+
+    ``convert``, if given, runs on the rows past the watermark only (the
+    broker used to convert each whole list every tick: O(run) per tick). It
+    must map element by element, so convert(rows)[w:] == convert(rows[w:]).
     """
     if "log" in (appended or {}):
         raise StoreError(
@@ -276,7 +280,10 @@ def write_progress_tick(backtest_id, *, hot: dict, metadata: dict,
         written = int(seqs.get(kind, 0))
         rows = list(values or [])
         if len(rows) > written:
-            seqs[kind] = append_steps(backtest_id, kind, rows[written:],
+            tail = rows[written:]
+            if convert is not None:
+                tail = convert(tail)
+            seqs[kind] = append_steps(backtest_id, kind, tail,
                                       start_seq=written)
         else:
             seqs.setdefault(kind, written)
