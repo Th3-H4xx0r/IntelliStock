@@ -21958,15 +21958,16 @@ while not shutdown_requested:
                         # FULL uncapped sources: assemble() applies the legacy
                         # caps (trades tail-1000, pv downsample-3000, logs
                         # tail-500) on read, so the document is unchanged while
-                        # the write stops rewriting megabytes every 2%.
+                        # the write stops rewriting megabytes every 2%. The
+                        # ISO conversion runs on the unwritten tail only.
                         _appended = {}
                         try:
-                            _appended['trade'] = _convert_datetimes_to_iso(
+                            _appended['trade'] = (
                                 list(portfolio_emulator.get_trade_history() or []))
                         except Exception:
                             pass
                         try:
-                            _appended['pv'] = _convert_datetimes_to_iso(
+                            _appended['pv'] = (
                                 list(portfolio_emulator.get_portfolio_history() or []))
                         except Exception:
                             pass
@@ -21977,11 +21978,12 @@ while not shutdown_requested:
                         # owners keying off the same bounded list would either
                         # duplicate or drop lines.
                         if _backtest_decisions is not None:
-                            _appended['decision'] = _convert_datetimes_to_iso(list(_backtest_decisions))
-                            _appended['refusal'] = _convert_datetimes_to_iso(list(_backtest_refusals))
+                            _appended['decision'] = list(_backtest_decisions)
+                            _appended['refusal'] = list(_backtest_refusals)
                         _brs.write_progress_tick(
                             _backtest_result_id, hot=_hot, metadata=_meta,
-                            appended=_appended, seqs=_steps_written)
+                            appended=_appended, seqs=_steps_written,
+                            convert=_convert_datetimes_to_iso)
                         progress_update_ok = True
                         _backtest_progress_fail_count = 0
                         try:
