@@ -1,4 +1,5 @@
-// Requests for the MCP (Jarvis) settings row (components/mcp/McpSettingsCard.vue).
+// Requests for the MCP (Jarvis) settings row (components/mcp/McpSettingsCard.vue)
+// and its clients (components/mcp/McpClientsSection.vue).
 // Every call returns { ok, status, body, retryAfter } (status 0 when the server
 // can't be reached; retryAfter is the Retry-After header, for a 429) so the
 // card can tell a wrong password (403) from a rate limit (429) or a rejected
@@ -35,10 +36,29 @@ export function getMcpSettings() {
 
 /**
  * PUT /mcp/settings with only the fields being changed, plus `password` when
- * it turns MCP on or changes the address, port, client id or extra hosts.
+ * it turns MCP on, turns on dcr_enabled, or changes the address, port, client
+ * id or extra hosts.
  */
 export function putMcpSettings(body) {
   return request('PUT', '/mcp/settings', body)
+}
+
+/** POST /mcp/settings/clients with { name, client_id, redirect_uris, password } → 201 + the settings. */
+export function createMcpClient(body) {
+  return request('POST', '/mcp/settings/clients', body)
+}
+
+/**
+ * PUT /mcp/settings/clients/{client_id} with any of { name, redirect_uris,
+ * enabled }, plus `password` unless the only change is enabled: false → the settings.
+ */
+export function updateMcpClient(clientId, body) {
+  return request('PUT', `/mcp/settings/clients/${encodeURIComponent(clientId)}`, body)
+}
+
+/** DELETE /mcp/settings/clients/{client_id} → the settings. Its sessions end. No password. */
+export function deleteMcpClient(clientId) {
+  return request('DELETE', `/mcp/settings/clients/${encodeURIComponent(clientId)}`)
 }
 
 /** POST /mcp/settings/enrollment-link → 201 { link, username, expires_at }. Show the link once. */
