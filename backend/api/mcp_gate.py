@@ -539,7 +539,9 @@ class McpGateMiddleware:
         # Every non-read call names its key; a key with a live record is
         # answered from it, and the call does not run.
         idempotent = policy["class"] in NON_READ_CLASSES
-        idem_client = principal["client"]
+        # Scoped to the client and the acting user: CLIENT_RE admits no "/", so
+        # the two cannot run together, and one user's key never answers another.
+        idem_client = f"{principal['client']}/{principal['id']}"
         if idempotent:
             if idempotency_key is None:
                 await self._refuse(scope, receive, send, started, principal, operation_id,

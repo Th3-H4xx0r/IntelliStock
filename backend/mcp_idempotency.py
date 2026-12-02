@@ -1,8 +1,10 @@
 """McpIdempotency: the Idempotency-Key records of MCP writes (contract §2/§3, spec §5.1).
 
 Every write, money and irreversible call from the MCP principal carries an
-Idempotency-Key. Its record is keyed by record_id(client, key), so two clients
-never share a key. The gate claims the record before the call runs (claim:
+Idempotency-Key. Its record is keyed by record_id(client, key), where the gate
+passes "<client>/<acting user id>" as the client, so neither two clients nor
+two users share a key (a shared one would replay one user's stored response to
+another). The gate claims the record before the call runs (claim:
 one insert that only one request can win, state "in_progress") and finalizes
 it with the completed response, whatever its status (finalize, state "done").
 A route that raised is finalized too, as a 500: it may have acted before it

@@ -20,12 +20,13 @@ from unittest.mock import Mock
 
 import anyio
 import pytest
-from fastapi import Body
+from fastapi import Body, Depends
 
 import apns_sender
 import mcp_approvals
 import mcp_idempotency
 import notifications
+from api import main
 from api.mcp_gate import _ResponseCapture
 from mcp_helpers import (
     IDEM, make_probe_app, mcp_client, mcp_env, seed_money_fixture, seed_operator, use_store,
@@ -126,9 +127,9 @@ def test_replay_returns_stored_response(probe, store):
     assert REPLAY not in a.headers
     assert calls["count"]["probe_write"] == 1
     (row,) = _rows(store)
-    assert row["id"] == record_id("jarvis", "k-1")
+    assert row["id"] == record_id("jarvis/u-op", "k-1")
     assert (row["state"], row["status"], row["client"], row["key"], row["method"], row["path"]) == \
-        ("done", 200, "jarvis", "k-1", "POST", "/probe/write")
+        ("done", 200, "jarvis/u-op", "k-1", "POST", "/probe/write")
     assert row["request_sha256"] == WRITE_SHA and row["body_text"] == '{"n":1}' and row["too_large"] is False
     assert _outcomes(store) == [("ok", 200), ("idempotent_replay", 200)]
     assert [r["idempotency_key"] for r in store.run("McpAudit")] == ["k-1", "k-1"]
@@ -168,7 +169,7 @@ def test_same_key_different_query_is_409(probe):
 
 def test_concurrent_duplicate_key_is_409_and_runs_once(probe, store):
     _, c, calls = probe
-    assert claim("jarvis", "k-2", method="POST", path="/probe/write", request_sha256=WRITE_SHA) is True
+    assert claim("jarvis/u-op", "k-2", method="POST", path="/probe/write", request_sha256=WRITE_SHA) is True
     res = c.post("/probe/write", json={"n": 1}, headers={"Idempotency-Key": "k-2"})
     assert (res.status_code, res.json()) == (409, IN_PROGRESS)
     assert calls["count"].get("probe_write", 0) == 0
@@ -229,7 +230,7 @@ def test_expired_record_is_ignored(probe, store):
     _, c, calls = probe
     created = iso_utc(utc_now() - timedelta(hours=25))
     store.insert(IDEMPOTENCY_TABLE, {
-        "id": record_id("jarvis", "k-old"), "client": "jarvis", "key": "k-old", "method": "POST",
+        "id": record_id("jarvis/u-op", "k-old"), "client": "jarvis/u-op", "key": "k-old", "method": "POST",
         "path": "/probe/write", "request_sha256": WRITE_SHA, "state": "done", "status": 201,
         "content_type": "application/json", "body_text": '{"stale":true}', "too_large": False,
         "created_at": created, "completed_at": created})
@@ -381,7 +382,28 @@ def test_keys_are_scoped_per_client(store):
     b = mcp_client(app, client="other").post("/probe/write", json={"n": 1}, headers={"Idempotency-Key": "k-1"})
     assert a.status_code == b.status_code == 200 and REPLAY not in b.headers
     assert calls["count"]["probe_write"] == 2
-    assert sorted(r["client"] for r in _rows(store)) == ["jarvis", "other"]
+    assert sorted(r["client"] for r in _rows(store)) == ["jarvis/u-op", "other/u-op"]
+
+
+def test_keys_are_scoped_per_acting_user(store):
+    """One user's key never answers another user with the first one's stored
+    response, nor refuses them a 409: the record id carries the acting user."""
+    store.insert("Users", {"id": "u-2", "username": "second", "password_hash": "x", "token_version": 0})
+    app, calls = make_probe_app()
+
+    @app.post("/probe/mine", operation_id="probe_mine", openapi_extra=mcp_policy("write"))
+    def probe_mine(body: dict = Body(default=None), user: dict = Depends(main.get_current_user)):
+        calls["count"]["probe_mine"] = calls["count"].get("probe_mine", 0) + 1
+        return {"private_to": user["id"]}
+
+    a = mcp_client(app).post("/probe/mine", json={}, headers={"Idempotency-Key": "k-1"})
+    b = mcp_client(app, acting_user="u-2").post("/probe/mine", json={}, headers={"Idempotency-Key": "k-1"})
+    assert (a.json(), b.json()) == ({"private_to": "u-op"}, {"private_to": "u-2"})
+    assert REPLAY not in b.headers and calls["count"]["probe_mine"] == 2
+    other = mcp_client(app, acting_user="u-2").post("/probe/mine", json={"n": 2},
+                                                    headers={"Idempotency-Key": "k-1"})
+    assert other.status_code == 409        # their own key, reused
+    assert len(_rows(store)) == 2
 
 
 # -- the 1 MiB response cap ---------------------------------------------------------

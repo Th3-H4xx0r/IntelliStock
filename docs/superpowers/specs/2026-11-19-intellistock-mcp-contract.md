@@ -84,7 +84,8 @@ For the MCP principal only:
 | otherwise | route's own response | |
 
 A repeated Idempotency-Key with the identical request returns the stored status and
-body, with header X-MCP-Idempotent-Replay: true.
+body, with header X-MCP-Idempotent-Replay: true. A key is scoped to the client and
+the acting user: the same key from another user is another key.
 
 Additions from build C:
 - Order of checks: service auth (401), route class (403), body (413, 415), then for
