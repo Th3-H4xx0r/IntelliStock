@@ -6697,17 +6697,24 @@ def api_kalshi_create_backtest(brokerage_id: str, body: KalshiBacktestBody, conn
     if body.bankroll_dollars is not None:
         cfg["bankroll_dollars"] = float(body.bankroll_dollars)
     # Inherit odds keys (sharp line) from the linked instance's config if given.
+    via_mcp = current_user.get("via") == "mcp"
     if body.instance_id:
         try:
             inst = _kalshi_instance_row(conn, body.instance_id)
             icfg = inst.get("kalshi_config") or {}
             for k in ("oddspapi_api_key", "odds_api_key"):
+                # The MCP principal is shown these keys as "[redacted]" (_kalshi_config_for).
+                if via_mcp and cfg.get(k) == "[redacted]":
+                    cfg.pop(k)
                 if not cfg.get(k) and icfg.get(k):
                     cfg[k] = icfg.get(k)
             # Persist a newly-entered OddsPapi key onto the instance so it's saved
             # once and prefilled on subsequent backtests (deep-merged into config).
+            # Not for the MCP principal: the instance may be a live bot, whose
+            # engine falls back to this key for live odds, and this route runs
+            # unapproved.
             new_key = cfg.get("oddspapi_api_key")
-            if new_key and new_key != icfg.get("oddspapi_api_key"):
+            if not via_mcp and new_key and new_key != icfg.get("oddspapi_api_key"):
                 db_store.update("Instances", str(body.instance_id),
                                 {"kalshi_config": {"oddspapi_api_key": new_key}})
         except Exception:
@@ -6730,7 +6737,12 @@ def api_kalshi_list_backtests(brokerage_id: str, limit: int = 100, conn=Depends(
     """Return the Kalshi backtests run for this brokerage, up to 500."""
     _kalshi_brokerage_row(conn, brokerage_id)
     from kalshi import db as kdb
-    return {"backtests": kdb.list_backtests(conn, brokerage_id, limit=max(1, min(int(limit or 100), 500)))}
+    rows = kdb.list_backtests(conn, brokerage_id, limit=max(1, min(int(limit or 100), 500)))
+    # A job's config carries the odds-provider keys it inherited from its
+    # instance: the MCP principal gets them withheld, as on .../kalshi/detail.
+    if current_user.get("via") == "mcp":
+        rows = [{**r, "config": _kalshi_config_for(current_user, r.get("config") or {})} for r in rows]
+    return {"backtests": rows}
 
 
 @app.get("/kalshi/backtests/{backtest_id}/status", response_class=JSONResponse,

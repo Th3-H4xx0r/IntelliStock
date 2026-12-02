@@ -359,6 +359,61 @@ def test_unlinking_a_paper_crypto_instance_is_held(monkeypatch, store, method, p
     assert store.get("Instances", "crypto-paper")["brokerage_id"] == "b-paper"
 
 
+# -- Kalshi backtests: the odds-provider keys of an instance --------------------------
+
+KALSHI_KEYS = {"odds_api_key": "ODDS-SECRET", "oddspapi_api_key": "PAPI-SECRET"}
+
+
+@pytest.fixture
+def kalshi_api(monkeypatch, store):
+    """The real app over the test store, with a demo Kalshi account and a live bot
+    (stored paper_mode false) whose config holds both odds-provider keys."""
+    from api import main
+    import kalshi.db as kalshi_db
+    store.insert("BrokerageAccounts", [
+        {"id": "b-kdemo", "brokerage_type": "kalshi", "kalshi_environment": "demo"},
+        {"id": "b-klive", "brokerage_type": "kalshi", "kalshi_environment": "live"}])
+    store.insert("Instances", {"id": "kalshi-bot", "brokerage_id": "b-klive", "kind": "kalshi", "name": "bot",
+                               "kalshi_config": {"paper_mode": False, "live_enabled": True, **KALSHI_KEYS}})
+    monkeypatch.setattr(main, "db_store", store)
+    monkeypatch.setattr(kalshi_db, "store", store)
+    monkeypatch.setattr(kalshi_db, "ensure_tables", lambda *a, **k: None)
+    main.app.dependency_overrides[main.conn_dependency] = lambda: None
+    yield main.app
+    main.app.dependency_overrides.pop(main.conn_dependency, None)
+
+
+def _kalshi_backtest(app, **body) -> object:
+    return mcp_client(app).post("/brokerages/b-kdemo/kalshi/backtests", headers=IDEM(), json={
+        "start_date": "2026-01-01", "end_date": "2026-02-01", "instance_id": "kalshi-bot", **body})
+
+
+def test_kalshi_backtest_list_withholds_the_inherited_odds_keys(kalshi_api, monkeypatch):
+    """A backtest naming an instance copies its odds-provider keys into the job's
+    config, and the list returned that config whole: a write the agent may make
+    unapproved, then a read, gave it the keys GET .../kalshi/detail withholds."""
+    assert _kalshi_backtest(kalshi_api).status_code == 200
+    res = mcp_client(kalshi_api).get("/brokerages/b-kdemo/kalshi/backtests")
+    assert res.status_code == 200 and len(res.json()["backtests"]) == 1
+    assert "SECRET" not in res.text
+    config = res.json()["backtests"][0]["config"]
+    assert (config["odds_api_key"], config["oddspapi_api_key"]) == ("[redacted]", "[redacted]")
+    # The operator's own session still sees them.
+    human = public_client(kalshi_api).get("/brokerages/b-kdemo/kalshi/backtests",
+                                          headers=human_headers(monkeypatch))
+    assert human.json()["backtests"][0]["config"]["oddspapi_api_key"] == "PAPI-SECRET"
+
+
+def test_kalshi_backtest_by_mcp_never_rewrites_a_bot_key(kalshi_api, store):
+    """The route saves a newly entered OddsPapi key onto the named instance (any
+    Kalshi instance: it is not checked against the path's account). From the MCP
+    principal that is an unapproved write to a live bot's config, the key its
+    engine falls back to for live sharp odds."""
+    for key in ("ATTACKER-KEY", "[redacted]"):
+        assert _kalshi_backtest(kalshi_api, config={"oddspapi_api_key": key}).status_code == 200
+        assert store.get("Instances", "kalshi-bot")["kalshi_config"]["oddspapi_api_key"] == "PAPI-SECRET"
+
+
 def test_gate_covers_routes_without_get_current_user(monkeypatch):
     from api import main
     c = mcp_client(main.app)
