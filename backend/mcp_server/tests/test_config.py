@@ -348,6 +348,11 @@ def test_log_level(env):
     assert load_settings(env).log_level == "debug"
     env["MCP_LOG_LEVEL"] = "verbose"
     assert _names(_errors(env), "MCP_LOG_LEVEL")
+    # uvicorn's trace level logs every request's ASGI scope, and so the query string: an enrollment
+    # link's token or a login transaction's id, which is why the access log is off.
+    env["MCP_LOG_LEVEL"] = "trace"
+    assert _names(_errors(env), "MCP_LOG_LEVEL") == [
+        "MCP_LOG_LEVEL must be one of critical, error, warning, info, debug"]
 
 
 @pytest.mark.parametrize("name", ["MCP_API_TIMEOUT_S", "MCP_SCHEMA_POLL_S"])

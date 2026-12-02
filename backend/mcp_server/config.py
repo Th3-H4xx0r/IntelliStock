@@ -32,7 +32,9 @@ PORT = 8090
 DB_FILENAME = "mcp_auth.sqlite3"
 MASTER_KEY_BYTES = 32
 SERVICE_TOKEN_MIN_BYTES = 32
-LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")  # uvicorn's names
+# uvicorn's names, without "trace": at that level uvicorn logs every request's query string (the tokens in
+# /enroll?t= and /login?txn=), which is the reason __main__ keeps the access log off.
+LOG_LEVELS = ("critical", "error", "warning", "info", "debug")
 
 _DEFAULTS = {
     "MCP_API_BASE": "http://api:8012",
