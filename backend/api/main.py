@@ -3174,7 +3174,7 @@ async def api_ollama_list_models(
     import logging
     logging.getLogger("uvicorn.error").warning(
         "Ollama list-models for host %r failed: %r (cause: %r)",
-        host, str(failure), failure.__cause__)
+        host, str(failure)[:500], repr(failure.__cause__)[:500])
     return JSONResponse(status_code=status, content={"error": error})
 
 
