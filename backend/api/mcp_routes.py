@@ -69,6 +69,11 @@ TOO_MANY_ATTEMPTS_DETAIL = "mcp: too many attempts"
 # The limiter's "host": every MCP login arrives through the one MCP server.
 MCP_LIMITER_HOST = "mcp"
 AUTH_DETAIL_MAX = 2000
+# Far above any account's name. A longer one, or one UTF-8 cannot encode (a lone
+# surrogate), is refused before it reaches the limiter's memory, the Users
+# lookup or an McpAudit row (kept 365 days): the request body on the service
+# routes has no size cap of its own.
+USERNAME_MAX_CHARS = 256
 # Discord refuses a message over 2000 characters; the relay's summary is cut
 # so the whole body stays under it.
 RELAY_SUMMARY_MAX = 1900
@@ -208,6 +213,14 @@ def _relay_auth_event(event: str, summary: str) -> None:
         _log.warning("mcp: auth-event relay failed (%s)", type(exc).__name__)
 
 
+def _utf8_encodable(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _refuse_mcp_principal(current_user: dict) -> None:
     if current_user.get("via") == "mcp":
         raise HTTPException(status_code=403, detail=NOT_AVAILABLE_DETAIL)
@@ -313,6 +326,11 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         """
         operation_id = "mcp_internal_verify_password"
         username = body.username.strip().lower()
+        if len(username) > USERNAME_MAX_CHARS or not _utf8_encodable(username):
+            shown = username[:USERNAME_MAX_CHARS].encode("utf-8", "replace").decode("utf-8")
+            _internal_audit(request, outcome="verify_password_failed", status=401, operation_id=operation_id,
+                            username=shown, args_summary=summarize_args({}, {"username": shown}))
+            raise HTTPException(status_code=401, detail=INVALID_CREDENTIALS_DETAIL)
         audit = {"username": username, "args_summary": summarize_args({}, {"username": username})}
 
         def too_many_attempts() -> JSONResponse:

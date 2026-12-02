@@ -307,6 +307,21 @@ def test_verify_password_guesses_sent_together_stay_within_the_limit(monkeypatch
     assert sorted(codes) == [401] * 3 + [429] * 9
 
 
+@pytest.mark.parametrize("username", ["a" * 100_000, "op\ud800"], ids=["huge", "lone_surrogate"])
+def test_verify_password_refuses_a_username_no_account_can_have(store, username):
+    """Unbounded, a 2 MB username went whole into an McpAudit row (kept 365 days)
+    and into the limiter's memory; a lone surrogate was a 500 with no audit row."""
+    c = _svc(raise_server_exceptions=False)
+    raw = json.dumps({"username": username, "password": "x"}).encode("ascii")
+    res = c.post(VERIFY, content=raw, headers={"Content-Type": "application/json"})
+    assert res.status_code == 401 and res.json() == {"detail": "invalid credentials"}
+    rows = _audit_rows(store)
+    assert [(r["outcome"], r["status"]) for r in rows] == [("verify_password_failed", 401)]
+    assert len(rows[0]["username"]) <= mcp_routes.USERNAME_MAX_CHARS
+    rows[0]["username"].encode("utf-8")
+    assert len(rows[0]["args_summary"]) <= 501
+
+
 def test_verify_password_spray_does_not_lock_out_the_operator(monkeypatch, pw_user):
     """Every MCP user arrives through the one MCP server, so failures do not count
     per host across usernames: a spray of made-up names cannot lock out a real one."""
