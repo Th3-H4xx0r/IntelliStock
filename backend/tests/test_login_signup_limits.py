@@ -409,3 +409,50 @@ def test_burn_password_check_runs_one_real_bcrypt_comparison(monkeypatch):
     monkeypatch.setattr(bcrypt, "checkpw", lambda pw, hashed: calls.append(pw) or real(pw, hashed))
     assert auth_utils.burn_password_check("guess") is None
     assert calls == [b"guess"]
+
+
+def test_guesses_sent_together_cannot_outrun_the_limit(root_login, monkeypatch):
+    # Checked first and counted after, every guess in flight passed the check
+    # while bcrypt ran for the others.
+    import threading
+    import time
+    monkeypatch.setenv("LOGIN_RATE_LIMIT_MAX_ATTEMPTS", "3")
+    checks = []
+
+    def slow_verify(password, stored):
+        checks.append(password)
+        time.sleep(0.2)
+        return False
+    monkeypatch.setattr(main, "verify_password", slow_verify)
+    statuses = []
+
+    def guess(i):
+        try:
+            root_login("root", f"guess{i}", "1.2.3.4")
+        except HTTPException as exc:
+            statuses.append(exc.status_code)
+    threads = [threading.Thread(target=guess, args=(i,)) for i in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(checks) == 3
+    assert sorted(statuses) == [401] * 3 + [429] * 9
+
+
+def test_a_correct_password_after_wrong_ones_still_clears_the_count(root_login, monkeypatch):
+    monkeypatch.setenv("LOGIN_RATE_LIMIT_MAX_ATTEMPTS", "3")
+    for _ in range(2):
+        with pytest.raises(HTTPException):
+            root_login("root", "wrong", "1.2.3.4")
+    assert root_login("root", "right", "1.2.3.4")["token_type"] == "bearer"
+    for _ in range(3):                      # the third try is still allowed
+        with pytest.raises(HTTPException) as exc:
+            root_login("root", "wrong", "1.2.3.4")
+        assert exc.value.status_code == 401
+
+
+def test_a_successful_login_does_not_count_against_the_host(root_login, monkeypatch):
+    for _ in range(40):
+        root_login("root", "right", "127.0.0.1")
+    assert not auth_utils.login_is_rate_limited("someone", "127.0.0.1")

@@ -423,6 +423,13 @@ def record_failed_login(username: str, client_host: str, now: Optional[float] = 
     return _LOGIN_ATTEMPTS.record(_login_bucket_key(username, client_host), ts, window)
 
 
+def record_failed_login_host(client_host: str, now: Optional[float] = None) -> int:
+    """Record one failed attempt in the host bucket alone: for a caller that
+    charged the username+host bucket before it checked the password."""
+    _max_attempts, window = login_rate_limit_config()
+    return _LOGIN_IP_ATTEMPTS.record(_host_key(client_host), _now(now), window)
+
+
 def clear_login_attempts(username: str, client_host: str) -> None:
     """Forget this username+host bucket -- called on a successful login. The
     host's count across usernames stays, so one good password does not
