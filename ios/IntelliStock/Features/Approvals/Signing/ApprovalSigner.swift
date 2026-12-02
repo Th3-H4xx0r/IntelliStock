@@ -41,12 +41,16 @@ nonisolated enum ApprovalSignerError: Error, Equatable, Sendable {
     case cancelled
     /// The Face ID enrolment changed; the key can never sign again.
     case keyInvalidated
+    /// The grant already signed its one message.
+    case grantSpent
     case failed(String)
 }
 
-/// One authorisation's signing capability. Never log what it returns.
+/// One authorisation's signing capability: one Face ID, one signature.
+/// Never log what it returns.
 nonisolated protocol ApprovalSigningGrant: Sendable {
-    /// The DER ECDSA signature over `message`.
+    /// The DER ECDSA signature over `message`. Only the first call signs;
+    /// every later one throws `.grantSpent`.
     func sign(_ message: Data) throws -> Data
 }
 
@@ -58,7 +62,7 @@ nonisolated protocol ApprovalSigner: Sendable {
     /// Replaces any key; returns the new public key.
     func createKey() throws -> Data
     func deleteKey()
-    /// Face ID (Secure Enclave) showing the reason, then a grant that signs without asking again.
+    /// Face ID (Secure Enclave) showing the reason, then a grant that signs one message without asking again.
     func authorize(reason: String) async throws -> any ApprovalSigningGrant
 }
 
@@ -74,11 +78,16 @@ nonisolated enum ApprovalSigners {
     }
 }
 
-/// Signs with one `SecKey`. `context` keeps a Secure Enclave key's Face ID
-/// evaluation alive for the grant's lifetime.
+/// Signs one message with one `SecKey`. `context` is a Secure Enclave key's
+/// Face ID evaluation: an evaluated `LAContext` lets the key sign any number
+/// of messages without asking again, so the first `sign` invalidates it,
+/// and the grant throws `.grantSpent` from then on, whatever that first
+/// signature's outcome.
 nonisolated final class SecKeySigningGrant: ApprovalSigningGrant, @unchecked Sendable {
     private let key: SecKey
     private let context: LAContext?
+    private let lock = NSLock()
+    private var spent = false
 
     init(key: SecKey, context: LAContext? = nil) {
         self.key = key
@@ -86,6 +95,15 @@ nonisolated final class SecKeySigningGrant: ApprovalSigningGrant, @unchecked Sen
     }
 
     func sign(_ message: Data) throws -> Data {
+        try lock.withLock {
+            guard !spent else { throw ApprovalSignerError.grantSpent }
+            spent = true
+            defer { context?.invalidate() }
+            return try Self.signature(key, message)
+        }
+    }
+
+    private static func signature(_ key: SecKey, _ message: Data) throws -> Data {
         var error: Unmanaged<CFError>?
         if let signature = SecKeyCreateSignature(key, ApprovalSigning.algorithm, message as CFData, &error) {
             return signature as Data

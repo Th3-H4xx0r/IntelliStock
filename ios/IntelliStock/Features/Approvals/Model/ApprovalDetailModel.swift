@@ -239,6 +239,7 @@ final class ApprovalDetailModel {
         case .noKey: result(.blocked, kApprovalNoKey)
         case .keyInvalidated: result(.blocked, kApprovalKeyInvalidated)
         case .unavailable: result(.blocked, "Couldn't sign the decision: no Secure Enclave")
+        case .grantSpent: result(.blocked, "Couldn't sign the decision: Face ID is needed again")
         case .failed(let cause): result(.blocked, "Couldn't sign the decision: \(cause)")
         case nil: error.isCancellation ? result(.cancelled) : result(.blocked, "Couldn't sign the decision: \(text(error))")
         }

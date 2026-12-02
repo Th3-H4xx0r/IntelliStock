@@ -265,8 +265,20 @@ nonisolated final class FakeApprovalSigner: ApprovalSigner, @unchecked Sendable 
         }
     }
 
-    private struct Grant: ApprovalSigningGrant {
+    /// Signs once, as `SecKeySigningGrant` does; then `.grantSpent`.
+    private final class Grant: ApprovalSigningGrant, @unchecked Sendable {
         let signer: FakeApprovalSigner
-        func sign(_ message: Data) throws -> Data { try signer.sign(message) }
+        private let lock = NSLock()
+        private var spent = false
+
+        init(signer: FakeApprovalSigner) { self.signer = signer }
+
+        func sign(_ message: Data) throws -> Data {
+            try lock.withLock {
+                guard !spent else { throw ApprovalSignerError.grantSpent }
+                spent = true
+            }
+            return try signer.sign(message)
+        }
     }
 }

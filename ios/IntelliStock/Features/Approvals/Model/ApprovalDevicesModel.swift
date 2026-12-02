@@ -198,6 +198,7 @@ final class ApprovalDevicesModel {
         case .noKey: "the key is missing"
         case .keyInvalidated: "the key no longer works"
         case .cancelled: "cancelled"
+        case .grantSpent: "Face ID is needed again"
         case nil: (error as? ApiError)?.message ?? error.localizedDescription
         }
     }

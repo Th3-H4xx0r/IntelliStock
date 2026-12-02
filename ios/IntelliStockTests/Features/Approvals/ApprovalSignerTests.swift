@@ -34,6 +34,34 @@ struct ApprovalSignerTests {
         #expect(ApprovalSigning.verify(der, msg, publicKey: pub))
     }
 
+    /// One Face ID, one signature: a grant can't be kept to sign a second
+    /// decision on the same authorisation.
+    @Test func aGrantSignsOnce() async throws {
+        let signer = SoftwareApprovalSigner(storage: InMemorySecureStorage())
+        let pub = try signer.createKey()
+        let grant = try await signer.authorize(reason: "test")
+        let first = Data("ap_1|h|approve|1".utf8)
+        #expect(ApprovalSigning.verify(try grant.sign(first), first, publicKey: pub))
+        #expect(throws: ApprovalSignerError.grantSpent) { _ = try grant.sign(Data("ap_2|h|approve|1".utf8)) }
+        #expect(throws: ApprovalSignerError.grantSpent) { _ = try grant.sign(first) }
+    }
+
+    /// Two threads racing on one grant get one signature between them.
+    @Test func aGrantSignsOnceAcrossThreads() async throws {
+        let signer = SoftwareApprovalSigner(storage: InMemorySecureStorage())
+        _ = try signer.createKey()
+        let grant = try await signer.authorize(reason: "test")
+        let signed = await withTaskGroup(of: Bool.self) { group in
+            for n in 0..<16 {
+                group.addTask { (try? grant.sign(Data("ap_\(n)|h|approve|1".utf8))) != nil }
+            }
+            var count = 0
+            for await ok in group where ok { count += 1 }
+            return count
+        }
+        #expect(signed == 1)
+    }
+
     @Test func theSoftwareKeySurvivesANewSignerAndCanBeDeleted() async throws {
         let storage = InMemorySecureStorage()
         let pub = try SoftwareApprovalSigner(storage: storage).createKey()
