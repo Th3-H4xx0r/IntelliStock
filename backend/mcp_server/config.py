@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Mapping, Optional, Sequence
 from urllib.parse import urlsplit
@@ -54,6 +55,14 @@ _HOSTNAME = re.compile(_LABEL + r"(?:\." + _LABEL + r")*")
 # A Host header value as the server compares it: lowercase host or [IPv6], optional port.
 _HOST_PORT = re.compile(r"(?P<host>" + _HOSTNAME.pattern + r"|\[[0-9a-f:.]+\])(?::(?P<port>[1-9][0-9]{0,4}))?")
 _CLIENT_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# A registry client's id also starts with a letter or digit, so it is never "." or ".." in a URL path.
+_REGISTRY_CLIENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# A registry client's redirect URI as registered: http(s), a lowercase host or [::1], an optional port and a
+# path of unreserved characters; no query, fragment or credentials (canonical_redirect_uri).
+_CLIENT_REDIRECT = re.compile(
+    r"(?P<scheme>https?)://(?P<host>\[::1\]|" + _HOSTNAME.pattern + r")(?::(?P<port>[1-9][0-9]{0,4}))?"
+    r"(?P<path>/[A-Za-z0-9._~/-]*)"
+)
 _VISIBLE_ASCII = re.compile(r"[\x21-\x7e]+")
 _DEFAULT_PORTS = {"https": 443, "http": 80}
 
@@ -240,6 +249,96 @@ def redirect_uri_for(port: int) -> str:
     if isinstance(port, bool) or not isinstance(port, int) or redirect_port(uri) != port:
         raise ValueError("callback port must be an integer from 10 to 65535")
     return uri
+
+
+# --- the client registry's rules (mcp_server.clients and backend/mcp_settings.py both apply these) ----------
+
+MAX_CLIENT_NAME_CHARS = 80
+MAX_REDIRECT_URIS = 5
+MAX_REDIRECT_URI_CHARS = 512
+# RFC 8252 section 7.3: the loopback hosts a native app's redirect may name; "[::1]" as written in a URI.
+LOOPBACK_REDIRECT_HOSTS = ("127.0.0.1", "[::1]", "localhost")
+
+
+def valid_registry_client_id(value: object) -> bool:
+    """True for a registry client's id: 1-64 of A-Z a-z 0-9 . _ -, starting with a letter or digit."""
+    return isinstance(value, str) and _REGISTRY_CLIENT_ID.fullmatch(value) is not None
+
+
+def clean_client_name(value: object) -> Optional[str]:
+    """A client's display name, trimmed, or None when it is empty, too long or holds a control character."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name or len(name) > MAX_CLIENT_NAME_CHARS:
+        return None
+    if any(unicodedata.category(ch).startswith("C") for ch in name):
+        return None
+    return name
+
+
+def canonical_redirect_uri(value: object) -> Optional[str]:
+    """The registered form of a registry client's redirect URI, or None when it breaks a rule.
+
+    Either a loopback URI, http on 127.0.0.1, [::1] or localhost with an optional
+    port, or an https URI; always with a path of A-Z a-z 0-9 . _ ~ / - and no
+    "." or ".." segment, query, fragment or credentials. Scheme and host are
+    lowercased and a default port dropped, which is the form the SDK's URL parser
+    gives a request's redirect_uri, so redirect_matches compares like with like.
+    """
+    if not isinstance(value, str) or len(value) > MAX_REDIRECT_URI_CHARS:
+        return None
+    text = value.strip()
+    scheme, sep, rest = text.partition("://")
+    if not sep:
+        return None
+    authority, slash, path = rest.partition("/")
+    match = _CLIENT_REDIRECT.fullmatch(f"{scheme.lower()}://{authority.lower()}{slash}{path}")
+    if match is None:
+        return None
+    scheme, host, port, path = match.group("scheme", "host", "port", "path")
+    if any(segment in (".", "..") for segment in path.split("/")):
+        return None
+    if port is not None:
+        if int(port) > 65535:
+            return None
+        if int(port) == _DEFAULT_PORTS[scheme]:
+            port = None  # the SDK's URL parser drops a default port from a request's redirect_uri as well
+    if scheme == "http" and host not in LOOPBACK_REDIRECT_HOSTS:
+        return None
+    return f"{scheme}://{host}{'' if port is None else ':' + port}{path}"
+
+
+def redirect_is_loopback(uri: str) -> bool:
+    """True for a canonical loopback redirect URI (http on 127.0.0.1, [::1] or localhost)."""
+    match = _CLIENT_REDIRECT.fullmatch(uri or "")
+    return match is not None and match.group("scheme") == "http" and match.group("host") in LOOPBACK_REDIRECT_HOSTS
+
+
+def redirect_port_of(uri: str) -> Optional[int]:
+    """The port a canonical redirect URI names, or None when it names none."""
+    match = _CLIENT_REDIRECT.fullmatch(uri or "")
+    return None if match is None or match.group("port") is None else int(match.group("port"))
+
+
+def redirect_matches(registered: str, requested: str) -> bool:
+    """Whether a request's redirect_uri may use a registry client's registered one (RFC 8252 sections 7.3, 8.4).
+
+    requested is the URI as the SDK's parser normalised it. An https registration
+    matches only itself. A loopback registration matches the same scheme, host and
+    path on any port; a different host (localhost is not 127.0.0.1), path, a
+    query, a fragment or credentials never match.
+    """
+    if not isinstance(requested, str) or canonical_redirect_uri(registered) != registered:
+        return False
+    if requested == registered:
+        return True
+    if not redirect_is_loopback(registered):
+        return False
+    ours, theirs = _CLIENT_REDIRECT.fullmatch(registered), _CLIENT_REDIRECT.fullmatch(requested)
+    if theirs is None or (theirs.group("port") is not None and int(theirs.group("port")) > 65535):
+        return False
+    return ours.group("scheme", "host", "path") == theirs.group("scheme", "host", "path")
 
 
 def valid_master_key(value: str) -> bool:

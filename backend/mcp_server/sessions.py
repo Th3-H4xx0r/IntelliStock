@@ -100,7 +100,7 @@ class SessionService:
                 "last_used_at, revoked_at, revoked_reason) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL)",
                 (family_id, user_id, client_id, now, now + self._abs_lifetime_s),
             )
-            pair, _ = self._mint(conn, family_id, user_id, now)
+            pair, _ = self._mint(conn, family_id, user_id, now, client_id)
         return family_id, pair
 
     def lookup(self, refresh_token: str) -> Optional[RefreshLookup]:
@@ -156,7 +156,7 @@ class SessionService:
                 if self._revoke_where(conn, "family_id = ?", (row["family_id"],), REUSE_REASON, now):
                     reused = _reuse_event(row)
             else:
-                pair, exp = self._mint(conn, row["family_id"], row["user_id"], now)
+                pair, exp = self._mint(conn, row["family_id"], row["user_id"], now, row["client_id"])
                 kept = json.dumps({"access_token": pair.access_token, "refresh_token": pair.refresh_token,
                                    "exp": exp})
                 conn.execute(
@@ -181,13 +181,22 @@ class SessionService:
         with self._db.tx() as conn:
             return self._revoke_where(conn, "family_id = ?", (family_id,), reason, self._clock()) > 0
 
-    def revoke_all(self, reason: str, *, user_id: Optional[str] = None) -> int:
-        """Revoke every active family, or every active family of one user; the number revoked."""
+    def revoke_all(self, reason: str, *, user_id: Optional[str] = None, client_id: Optional[str] = None) -> int:
+        """Revoke every active family, or every active family of one user or one client; the number revoked."""
         with self._db.tx() as conn:
             now = self._clock()
+            if client_id is not None:
+                return self._revoke_where(conn, "abs_expires_at > ? AND client_id = ?", (now, client_id), reason,
+                                          now)
             if user_id is None:
                 return self._revoke_where(conn, "abs_expires_at > ?", (now,), reason, now)
             return self._revoke_where(conn, "abs_expires_at > ? AND user_id = ?", (now, user_id), reason, now)
+
+    def last_used_by_client(self, limit: int = 100) -> dict:
+        """{client_id: unix time} of each client's latest sign-in or refresh among the families kept."""
+        rows = self._db.query("SELECT client_id, MAX(COALESCE(last_used_at, created_at)) AS at FROM refresh_families "
+                              "WHERE client_id IS NOT NULL GROUP BY client_id ORDER BY at DESC LIMIT ?", (limit,))
+        return {row["client_id"]: row["at"] for row in rows}
 
     def list(self, *, include_inactive: bool = False) -> List[SessionInfo]:
         """Active families, newest first; with include_inactive, revoked and expired ones too."""
@@ -212,11 +221,12 @@ class SessionService:
             # refresh_tokens rows go with their family (ON DELETE CASCADE).
             conn.execute("DELETE FROM refresh_families WHERE abs_expires_at < ?", (now - PURGE_AFTER_EXPIRY_S,))
 
-    def _mint(self, conn: sqlite3.Connection, family_id: str, user_id: str, now: float) -> tuple[IssuedPair, int]:
+    def _mint(self, conn: sqlite3.Connection, family_id: str, user_id: str, now: float,
+              client_id: str) -> tuple[IssuedPair, int]:
         refresh = new_token(REFRESH_TOKEN_PREFIX)
         conn.execute("INSERT INTO refresh_tokens (token_hash, family_id, created_at) VALUES (?, ?, ?)",
                      (hash_token(refresh), family_id, now))
-        access, exp = self._issuer.issue(user_id=user_id, family_id=family_id)
+        access, exp = self._issuer.issue(user_id=user_id, family_id=family_id, client_id=client_id)
         return IssuedPair(access_token=access, refresh_token=refresh, expires_in=ACCESS_TOKEN_TTL_S, scope=SCOPE), exp
 
     def _kept_pair(self, row: sqlite3.Row, now: float) -> IssuedPair:

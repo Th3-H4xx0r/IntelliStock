@@ -20,7 +20,13 @@ sessions, clear lockouts), which it runs on its own auth store.
 - Commands run once each; a command id already run is acknowledged again, never
   run twice. An enrollment command carries the hash of a link token the api
   made and showed the operator once; this server stores the hash as the admin
-  CLI's enroll does.
+  CLI's enroll does. revoke_client revokes every session of one client (the
+  operator turned it off or removed it).
+- The client registry (mcp_server.clients) and the dynamic registration switch
+  come with every answer and apply at once, without a restart. The report
+  carries the registrations waiting for the api to take them, and each client's
+  last use; the answer's registrations_received (or the registry itself) says
+  which ones the api took, and they are dropped here.
 
 Bootstrap: before the server is built, startup_sync() makes one attempt so the
 first server is built on the app's settings; with_secret_files() fills a
@@ -41,7 +47,8 @@ from mcp_server.admin import DISABLED_FLAG, add_enrollment
 from mcp_server.api_client import ApiClient
 from mcp_server.audit import AuditSink
 from mcp_server.authdb import AuthDB
-from mcp_server.config import Settings, SettingsError, load_settings, public_base_host
+from mcp_server.clients import ClientRegistry
+from mcp_server.config import Settings, SettingsError, load_settings, public_base_host, valid_registry_client_id
 from mcp_server.sessions import SessionService
 from mcp_server.throttle import LoginThrottle, normalize_username
 
@@ -175,8 +182,10 @@ class SettingsSync:
                  throttle: Optional[LoginThrottle] = None, audit: Optional[AuditSink] = None,
                  schema_hash: Callable[[], Optional[str]] = lambda: None, problems: Optional[List[str]] = None,
                  initial: Optional[Mapping[str, Any]] = None, monotonic: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                 registry: Optional[ClientRegistry] = None) -> None:
         self._api = api
+        self._registry = registry
         # None: the environment this server was built from is unknown (a test's build_deps), so the
         # sign-in settings are not compared and nothing restarts.
         self._base_env = None if base_env is None else dict(base_env)
@@ -241,6 +250,10 @@ class SettingsSync:
         if self._throttle is not None:
             out["lockouts"] = [{"scope": scope, "username": name, "until": until}
                                for scope, name, until in self._throttle.active_lockouts()[:MAX_REPORTED]]
+        if self._sessions is not None:
+            out["client_last_used"] = self._sessions.last_used_by_client(MAX_REPORTED * 2)
+        if self._registry is not None:
+            out["registrations"] = self._registry.registrations()
         return out
 
     async def tick(self) -> bool:
@@ -276,6 +289,10 @@ class SettingsSync:
         if run_commands:
             for command in (body.get("commands") if isinstance(body.get("commands"), list) else [])[:MAX_COMMANDS]:
                 self._run(command)
+        if self._registry is not None:
+            self._registry.update(body.get("clients"), body.get("dcr_enabled"))
+            received = body.get("registrations_received")
+            self._registry.forget(received[:MAX_COMMANDS] if isinstance(received, list) else [])
         poll = body.get("poll_s")
         if isinstance(poll, (int, float)) and not isinstance(poll, bool):
             self.poll_s = min(max(float(poll), MIN_POLL_S), MAX_POLL_S)
@@ -347,6 +364,14 @@ class SettingsSync:
             self._record("session_revoked", session_id=info.family_id, user_id=info.user_id,
                          username=info.username, client_id=info.client_id, source=AUDIT_SOURCE)
             return True, "Revoked 1 session"
+        if kind == "revoke_client":
+            client_id = args.get("client_id")
+            if not valid_registry_client_id(client_id):
+                return False, "Malformed client id"
+            count = self._sessions.revoke_all(ADMIN_REVOKE_REASON, client_id=client_id)
+            if count:
+                self._record("session_revoked", count=count, client_id=client_id, source=AUDIT_SOURCE)
+            return True, f"Revoked {count} session(s) of {client_id}"
         if kind == "revoke_all":
             username = args.get("username")
             user_id = None

@@ -1,9 +1,14 @@
-"""The OAuth 2.1 authorization server on the SDK's own handlers: Jarvis, login transactions, codes, grants.
+"""The OAuth 2.1 authorization server on the SDK's own handlers: clients, login transactions, codes, grants.
 
-Jarvis is the one client: pre-registered, public (no secret, PKCE S256 instead),
-with one exact loopback redirect URI. There is no dynamic registration, no
-revocation endpoint and no CORS; the routes are the SDK's MetadataHandler,
-AuthorizationHandler and TokenHandler, each behind a 16 KiB body limit.
+The clients are Jarvis and the operator's registry (mcp_server.clients): all
+public (no secret, PKCE S256 instead). Jarvis has one exact loopback redirect
+URI; a registry client's loopback URIs match on any port (RFC 8252). Dynamic
+registration (RFC 7591 /register, the SDK's RegistrationHandler) answers only
+while the operator has turned it on in the app, and what it registers waits for
+the operator's approval. There is no revocation endpoint and no CORS; the
+routes are the SDK's AuthorizationHandler, TokenHandler and RegistrationHandler
+and a metadata route (registration_endpoint only while registration is on),
+each behind a 16 KiB body limit.
 
 /authorize checks the request (a state of at most MAX_STATE_CHARS, at most
 MAX_LIVE_TXNS transactions in progress), stores a login transaction
@@ -32,6 +37,7 @@ from typing import Any, Callable, List, Literal, Optional, Union
 
 from mcp.server.auth.handlers.authorize import AuthorizationHandler
 from mcp.server.auth.handlers.metadata import MetadataHandler
+from mcp.server.auth.handlers.register import RegistrationHandler
 from mcp.server.auth.handlers.token import TokenHandler
 from mcp.server.auth.middleware.client_auth import ClientAuthenticator
 from mcp.server.auth.provider import (
@@ -43,13 +49,17 @@ from mcp.server.auth.provider import (
     TokenError,
     construct_redirect_uri,
 )
+from mcp.server.auth.settings import ClientRegistrationOptions
 from mcp.server.transport_security import RequestBodyLimitMiddleware
 from mcp.shared.auth import OAuthClientInformationFull, OAuthMetadata, OAuthToken
 from pydantic import AnyUrl
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route, request_response
 from starlette.types import ASGIApp
 
 from mcp_server.authdb import AuthDB
+from mcp_server.clients import GRANT_TYPES, ClientRegistry, RegistryClient, jarvis_client  # noqa: F401 (re-exported)
 from mcp_server.config import AUTH_CODE_TTL_S, LOGIN_TXN_TTL_S, SCOPE, Settings
 from mcp_server.crypto import hash_token, new_token
 from mcp_server.sessions import IssuedPair, RefreshLookup, SessionService
@@ -67,8 +77,8 @@ MAX_LIVE_TXNS = 1000
 DISABLED_FLAG = "disabled"
 CODE_REPLAY_REASON = "code_replay"
 TOKEN_REVOKED_REASON = "token_revoked"
-GRANT_TYPES = ("authorization_code", "refresh_token")
 TXN_STAGES = ("password", "second_factor")
+REGISTER_PATH = "/register"
 
 # An S256 challenge is the unpadded base64url of a SHA-256 digest: exactly 43 characters.
 _CODE_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -108,19 +118,6 @@ class McpRefreshToken(RefreshToken):
     kind: str
 
 
-def jarvis_client(settings: Settings) -> OAuthClientInformationFull:
-    """The one registered client: public, PKCE only, one exact redirect URI, scope mcp."""
-    return OAuthClientInformationFull(
-        client_id=settings.jarvis_client_id,
-        redirect_uris=[AnyUrl(settings.jarvis_redirect_uri)],
-        token_endpoint_auth_method="none",
-        grant_types=list(GRANT_TYPES),
-        response_types=["code"],
-        scope=SCOPE,
-        client_name="Jarvis",
-    )
-
-
 def _is_token(value: object, prefix: str) -> bool:
     # ASCII only: a JSON body can carry a lone surrogate, which hash_token cannot encode.
     return isinstance(value, str) and value.startswith(prefix) and value.isascii()
@@ -143,13 +140,15 @@ class IntelliStockOAuthProvider:
     """OAuthAuthorizationServerProvider[McpAuthCode, McpRefreshToken, AccessToken]; see the module docstring."""
 
     def __init__(self, settings: Settings, db: AuthDB, sessions: SessionService, verifier: McpTokenVerifier, *,
-                 clock: Callable[[], float], disabled: Optional[Callable[[], bool]] = None) -> None:
+                 clock: Callable[[], float], disabled: Optional[Callable[[], bool]] = None,
+                 registry: Optional[ClientRegistry] = None) -> None:
         self._settings = settings
         self._db = db
         self._sessions = sessions
         self._verifier = verifier
         self._clock = clock
-        self._client = jarvis_client(settings)
+        # Without a registry (a test's provider) Jarvis is the only client and registration is off.
+        self.registry = registry if registry is not None else ClientRegistry(settings)
         self._disabled_check = disabled
 
     def _disabled(self) -> bool:
@@ -161,17 +160,33 @@ class IntelliStockOAuthProvider:
     # --- SDK protocol -------------------------------------------------------------------------
 
     async def get_client(self, client_id: str) -> Optional[OAuthClientInformationFull]:
-        return self._client if client_id == self._settings.jarvis_client_id else None
+        """Jarvis, or a registry client that is approved and enabled; None for any other id."""
+        return self.registry.lookup(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
-        raise NotImplementedError("dynamic client registration is disabled")
+        """Keep a dynamic registration for the operator's approval (mcp_server.clients)."""
+        if not self.registry.dcr_enabled:
+            raise NotImplementedError("dynamic client registration is disabled")
+        self.registry.register(client_info)
+
+    def _redirect_for(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> Optional[str]:
+        """The redirect URI a transaction keeps: Jarvis's registered one, or the one a registry client named."""
+        if not params.redirect_uri_provided_explicitly:
+            return None
+        requested = str(params.redirect_uri)
+        if self.registry.is_jarvis(client.client_id):
+            return requested if requested == self._settings.jarvis_redirect_uri else None
+        if isinstance(client, RegistryClient) and self.registry.is_active(client.client_id) \
+                and client.redirect_allowed(requested):
+            return requested
+        return None
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         """Store a login transaction for a valid request; the URL of its sign-in page."""
         if self._disabled():
             raise AuthorizeError("temporarily_unavailable", "the MCP server is disabled")
-        if (not params.redirect_uri_provided_explicitly
-                or str(params.redirect_uri) != self._settings.jarvis_redirect_uri):
+        redirect_uri = self._redirect_for(client, params)
+        if redirect_uri is None:
             raise AuthorizeError("invalid_request", "redirect_uri is required and must be the registered URI")
         if not _CODE_CHALLENGE.fullmatch(params.code_challenge):
             raise AuthorizeError("invalid_request", "code_challenge must be an S256 challenge")
@@ -192,7 +207,7 @@ class IntelliStockOAuthProvider:
                     "INSERT INTO auth_txns (txn_hash, client_id, redirect_uri, code_challenge, state, scopes, "
                     "resource, created_at, expires_at, cookie_hash, stage, user_id, username, webauthn_challenge, "
                     "attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'password', NULL, NULL, NULL, 0)",
-                    (hash_token(txn_id), client.client_id, self._settings.jarvis_redirect_uri, params.code_challenge,
+                    (hash_token(txn_id), client.client_id, redirect_uri, params.code_challenge,
                      params.state, json.dumps(scopes), params.resource, now, now + LOGIN_TXN_TTL_S),
                 )
         if full:  # raised outside tx(): AuthorizeError is a frozen dataclass, which a context manager cannot re-raise
@@ -291,6 +306,10 @@ class IntelliStockOAuthProvider:
             self._sessions.revoke(family_id, TOKEN_REVOKED_REASON)
 
     # --- Login transactions (the sign-in pages) -----------------------------------------------
+
+    def client_name(self, client_id: str) -> str:
+        """The name the sign-in pages show for a transaction's client."""
+        return self.registry.name(client_id) or client_id
 
     def get_txn(self, txn_id: str) -> Optional[LoginTxn]:
         """The transaction, or None when it is unknown or expired."""
@@ -418,10 +437,13 @@ class IntelliStockOAuthProvider:
             conn.execute("DELETE FROM auth_codes WHERE expires_at <= ?", (now,))
 
 
-def build_as_metadata(settings: Settings) -> OAuthMetadata:
-    """RFC 8414 metadata from plain strings: AnyHttpUrl(...) would append "/" to the bare issuer."""
+def build_as_metadata(settings: Settings, *, registration: bool = False) -> OAuthMetadata:
+    """RFC 8414 metadata from plain strings: AnyHttpUrl(...) would append "/" to the bare issuer.
+
+    registration_endpoint is there only while dynamic registration is on.
+    """
     base = settings.public_base
-    return OAuthMetadata.model_validate({
+    metadata = {
         "issuer": base,
         "authorization_endpoint": base + "/authorize",
         "token_endpoint": base + "/token",
@@ -430,19 +452,66 @@ def build_as_metadata(settings: Settings) -> OAuthMetadata:
         "grant_types_supported": list(GRANT_TYPES),
         "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"],
-    })
+    }
+    if registration:
+        metadata["registration_endpoint"] = base + REGISTER_PATH
+    return OAuthMetadata.model_validate(metadata)
 
 
 def _body_limited(handler: Callable[..., Any]) -> ASGIApp:
     return RequestBodyLimitMiddleware(request_response(handler), MAX_BODY_BYTES)
 
 
+_INACTIVE_TEXT = {
+    "pending": "{name} is waiting for approval. Approve it in IntelliStock's MCP settings, then start the "
+               "sign-in again from the app.",
+    "disabled": "{name} is turned off in IntelliStock's MCP settings.",
+}
+
+
 def build_auth_routes(provider: IntelliStockOAuthProvider, settings: Settings) -> List[Route]:
-    """Metadata, /authorize and /token on the SDK handlers. No /register, no /revoke, no CORS."""
+    """Metadata, /authorize, /token and /register on the SDK handlers. No /revoke, no CORS.
+
+    /authorize answers a known client that may not sign in (pending approval or
+    turned off) with a page saying so, and never redirects to it. /register
+    answers 404 while dynamic registration is off, 429 while too many
+    registrations wait or the hourly limit is reached.
+    """
+    registry = provider.registry
+    documents = {on: MetadataHandler(build_as_metadata(settings, registration=on)) for on in (False, True)}
+    authorize = AuthorizationHandler(provider).handle
+    register = RegistrationHandler(provider, ClientRegistrationOptions(
+        enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE])).handle
+
+    async def metadata(request: Request) -> Response:
+        return await documents[registry.dcr_enabled].handle(request)
+
+    async def authorize_or_explain(request: Request) -> Response:
+        params = request.query_params if request.method == "GET" else await request.form()
+        client_id = params.get("client_id")
+        reason = registry.inactive_reason(client_id)
+        if reason is not None:
+            from mcp_server.pages import message_html, render_page  # pages imports this module
+
+            text = _INACTIVE_TEXT[reason].format(name=registry.name(client_id) or "This app")
+            return render_page(settings, "Sign in", message_html(text, error=True), status=400)
+        return await authorize(request)
+
+    async def register_or_refuse(request: Request) -> Response:
+        if not registry.dcr_enabled:
+            return PlainTextResponse("Not Found", status_code=404)
+        refused = registry.admission()
+        if refused is not None:
+            return JSONResponse({"error": "temporarily_unavailable",
+                                 "error_description": "too many registrations are waiting for approval"
+                                 if refused == "full" else "too many registrations; try again later"},
+                                status_code=429, headers={"Retry-After": "3600", "Cache-Control": "no-store"})
+        return await register(request)
+
     return [
-        Route("/.well-known/oauth-authorization-server",
-              endpoint=_body_limited(MetadataHandler(build_as_metadata(settings)).handle), methods=["GET"]),
-        Route("/authorize", endpoint=_body_limited(AuthorizationHandler(provider).handle), methods=["GET", "POST"]),
+        Route("/.well-known/oauth-authorization-server", endpoint=_body_limited(metadata), methods=["GET"]),
+        Route("/authorize", endpoint=_body_limited(authorize_or_explain), methods=["GET", "POST"]),
         Route("/token", endpoint=_body_limited(TokenHandler(provider, ClientAuthenticator(provider)).handle),
               methods=["POST"]),
+        Route(REGISTER_PATH, endpoint=_body_limited(register_or_refuse), methods=["POST"]),
     ]

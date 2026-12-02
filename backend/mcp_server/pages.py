@@ -8,9 +8,15 @@ Every value placed into HTML goes through html.escape.
 
 Every page response carries security_headers(). The CSP lets a page load only
 its own script, stylesheet and data: images (the enrollment QR code), fetch only
-from this origin, and submit forms to this origin or to Jarvis's loopback
-callback: Chrome applies form-action to the redirect that follows a form POST,
-and POST /login/totp answers with a 303 to that callback.
+from this origin, and submit forms to this origin or to one client's callback:
+Chrome applies form-action to the redirect that follows a form POST, and POST
+/login/totp answers with a 303 to that callback. A sign-in page names the
+callback origin of its own transaction (the client that started it, on the port
+it asked for); every other page names Jarvis's, as it always did.
+
+A sign-in page also says which client is asking and where the sign-in goes back
+to (client_html), above the password and the second-factor forms, with a
+warning when that is a loopback address: anyone can name a loopback callback.
 
 Referrer-Policy is same-origin, not no-referrer. Under no-referrer a browser
 sends "Origin: null" with a form POST (Fetch, "append a request Origin header"),
@@ -26,6 +32,7 @@ import hmac
 from dataclasses import dataclass
 from html import escape
 from typing import Awaitable, Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, Response
@@ -34,7 +41,7 @@ from starlette.routing import Route
 from mcp_server.api_client import ApiClient
 from mcp_server.audit import AuditSink
 from mcp_server.authdb import AuthDB
-from mcp_server.config import Settings
+from mcp_server.config import LOOPBACK_REDIRECT_HOSTS, Settings
 from mcp_server.crypto import hash_token
 from mcp_server.oauth_provider import IntelliStockOAuthProvider
 from mcp_server.passkeys import PasskeyService
@@ -67,12 +74,22 @@ class WebDeps:
     refresh_enrollments: Optional[Callable[[], Awaitable[None]]] = None
 
 
-def security_headers(settings: Settings) -> Dict[str, str]:
-    """The headers on every page, redirect and JSON answer of the sign-in and enrollment routes."""
+def redirect_origin_of(redirect_uri: str) -> str:
+    """scheme://host[:port] of a transaction's redirect URI: the one other origin its pages may submit to."""
+    parts = urlsplit(redirect_uri)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def security_headers(settings: Settings, *, redirect_origin: Optional[str] = None) -> Dict[str, str]:
+    """The headers on every page, redirect and JSON answer of the sign-in and enrollment routes.
+
+    redirect_origin is the callback origin of the sign-in the response belongs to; Jarvis's without one.
+    """
     return {
         "Content-Security-Policy": (
             "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
-            f"form-action 'self' {settings.redirect_origin}; frame-ancestors 'none'; base-uri 'none'"
+            f"form-action 'self' {redirect_origin or settings.redirect_origin}; frame-ancestors 'none'; "
+            "base-uri 'none'"
         ),
         "X-Frame-Options": "DENY",
         "Referrer-Policy": REFERRER_POLICY,
@@ -81,7 +98,8 @@ def security_headers(settings: Settings) -> Dict[str, str]:
     }
 
 
-def render_page(settings: Settings, title: str, body_html: str, *, status: int = 200) -> HTMLResponse:
+def render_page(settings: Settings, title: str, body_html: str, *, status: int = 200,
+                redirect_origin: Optional[str] = None) -> HTMLResponse:
     """A whole page around body_html, which the caller has built with every value escaped."""
     page = (
         "<!DOCTYPE html>\n"
@@ -102,7 +120,7 @@ def render_page(settings: Settings, title: str, body_html: str, *, status: int =
         "</body>\n"
         "</html>\n"
     )
-    return HTMLResponse(page, status_code=status, headers=security_headers(settings))
+    return HTMLResponse(page, status_code=status, headers=security_headers(settings, redirect_origin=redirect_origin))
 
 
 def message_html(text: str, *, error: bool = False) -> str:
@@ -130,10 +148,23 @@ def cookie_matches(request: Request, name: str, cookie_hash: Optional[str]) -> b
     return hmac.compare_digest(hash_token(value), cookie_hash)
 
 
-def login_password_html(txn_id: str, *, username: str = "", error: Optional[str] = None) -> str:
-    """The password form, with the username typed so far and an error above it."""
+def client_html(name: str, redirect_uri: str) -> str:
+    """Which client is asking and the host[:port] its sign-in goes back to; a warning for a loopback one."""
+    parts = urlsplit(redirect_uri)
+    html = ('<p class="client"><strong>' + escape(name) + "</strong> is asking for access. The sign-in goes back to "
+            + "<strong>" + escape(parts.netloc) + "</strong>.</p>")
+    host = parts.netloc.rsplit(":", 1)[0] if not parts.netloc.endswith("]") else parts.netloc
+    if host in LOOPBACK_REDIRECT_HOSTS:
+        html += ('\n<p class="muted">That address is on this computer. Continue only if you started this sign-in '
+                 "from that app here.</p>")
+    return html
+
+
+def login_password_html(txn_id: str, *, username: str = "", error: Optional[str] = None, client: str = "") -> str:
+    """The password form, below the client_html it is for, with the username typed so far and an error above it."""
     return (
-        (message_html(error, error=True) + "\n" if error else "")
+        (client + "\n" if client else "")
+        + (message_html(error, error=True) + "\n" if error else "")
         + '<form method="post" action="/login">\n'
         + '<input type="hidden" name="txn" value="' + escape(txn_id) + '">\n'
         + '<label for="username">Username</label>\n'
@@ -146,11 +177,12 @@ def login_password_html(txn_id: str, *, username: str = "", error: Optional[str]
     )
 
 
-def login_second_factor_html(txn_id: str, username: str, *, error: Optional[str] = None) -> str:
-    """The passkey button (mcp-auth.js drives it) and the TOTP form."""
+def login_second_factor_html(txn_id: str, username: str, *, error: Optional[str] = None, client: str = "") -> str:
+    """The passkey button (mcp-auth.js drives it) and the TOTP form, below the client_html they are for."""
     txn = escape(txn_id)
     return (
-        (message_html(error, error=True) + "\n" if error else "")
+        (client + "\n" if client else "")
+        + (message_html(error, error=True) + "\n" if error else "")
         + '<p class="muted">Password accepted for <strong>' + escape(username) + "</strong>. "
         + "Finish with your passkey, or with a code from your authenticator app.</p>\n"
         + '<button type="button" data-webauthn="get" data-options-url="/login/passkey/options" '
