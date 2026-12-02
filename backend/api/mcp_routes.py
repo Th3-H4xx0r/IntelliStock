@@ -46,16 +46,24 @@ from pydantic import BaseModel
 import auth_utils
 import mcp_approvals
 import notifications
-from api.mcp_gate import CLIENT_RE, NOT_AVAILABLE_DETAIL, UNPROCESSABLE_SUMMARY, require_mcp_service
+from api.mcp_gate import (
+    CLIENT_RE, NOT_AVAILABLE_DETAIL, UNPROCESSABLE_SUMMARY, match_route, require_mcp_service, route_policy,
+)
 from api.mcp_replay import replay_approved_request
 from mcp_audit import redact_secrets, summarize_args, write_audit
-from mcp_policy import McpConfig, canonical_json, mcp_policy, validate_policy
+from mcp_policy import (
+    McpConfig, approval_reason, canonical_json, mcp_policy, resolve_money_state, validate_policy,
+)
 
 _log = logging.getLogger("uvicorn.error")
 
 LIST_LIMIT_MIN = 1
 LIST_LIMIT_MAX = 200
 NOT_FOUND_DETAIL = mcp_approvals.NOT_FOUND_DETAIL
+# The money states an approval's summary can show, lowest first.
+_APPROVED_MONEY_RANK = {"protected": 0, "unknown": 1, "live": 2}
+MONEY_STATE_ROSE_DETAIL = ("mcp: the target's money state is {now} now, above the {approved} this approval "
+                           "showed; nothing ran")
 DEVICE_NOT_FOUND_DETAIL = "device not found"
 
 # -- internal routes (contract §4) ------------------------------------------------
@@ -221,6 +229,29 @@ def _utf8_encodable(text: str) -> bool:
     return True
 
 
+def _money_state_rose(app, row: dict, cfg: McpConfig) -> str | None:
+    """The money state of an approved money call's target now, when it is above
+    the one its summary showed the human; else None.
+
+    A target can change between the hold and the decision: an instance held as
+    protected paper relinked to the live account would otherwise run live under
+    a "— PROTECTED PAPER" approval. Only a call held for its money state is
+    checked; the replay itself refuses a route that is gone or "never".
+    """
+    approved = row.get("money_state")
+    if approved not in _APPROVED_MONEY_RANK:
+        return None
+    route, path_params = match_route(app, {"type": "http", "method": row.get("method"),
+                                           "path": row.get("path"), "root_path": ""})
+    policy = route_policy(route)
+    if policy is None or policy["class"] != "money":
+        return None
+    now = approval_reason(policy, resolve_money_state(policy, path_params, row.get("body"), cfg))
+    if now not in _APPROVED_MONEY_RANK or _APPROVED_MONEY_RANK[now] <= _APPROVED_MONEY_RANK[approved]:
+        return None
+    return now
+
+
 def _refuse_mcp_principal(current_user: dict) -> None:
     if current_user.get("via") == "mcp":
         raise HTTPException(status_code=403, detail=NOT_AVAILABLE_DETAIL)
@@ -264,11 +295,18 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         except mcp_approvals.DecisionError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail) from None
         if row["status"] == "approved":
-            principal = {"id": current_user["id"], "username": current_user.get("username"), "via": "mcp",
-                         "client": row["client"]}
-            result = await replay_approved_request(request.app, row, principal)
+            rose = await run_in_threadpool(_money_state_rose, request.app, row, cfg)
+            if rose is not None:
+                # Nothing runs: the approval showed a lower money state.
+                status_code, body = None, {"detail": MONEY_STATE_ROSE_DETAIL.format(
+                    now=rose, approved=row["money_state"])}
+            else:
+                principal = {"id": current_user["id"], "username": current_user.get("username"), "via": "mcp",
+                             "client": row["client"]}
+                result = await replay_approved_request(request.app, row, principal)
+                status_code, body = result.status, result.body
             recorded = await run_in_threadpool(mcp_approvals.record_result, row["id"],
-                                               status_code=result.status, result=result.body)
+                                               status_code=status_code, result=body)
             if recorded is None:
                 # A read settled the execution first (stale): answer the row as it stands.
                 recorded = await run_in_threadpool(mcp_approvals.get_visible, row["id"],

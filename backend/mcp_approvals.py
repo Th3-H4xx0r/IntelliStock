@@ -768,13 +768,14 @@ def claim_execution(approval_id: str, *, now: datetime | None = None) -> dict | 
     return store.replace_if(APPROVALS_TABLE, approval_id, when=when, doc=new)
 
 
-def record_result(approval_id: str, *, status_code: int, result: object,
+def record_result(approval_id: str, *, status_code: int | None, result: object,
                   now: datetime | None = None) -> dict | None:
     """Record the replay's outcome on an approved row and return it.
 
     "executed" when 200 <= status_code < 300, else "failed"; either is terminal,
-    so the body is scrubbed. None when the row is not approved any more (a read
-    already settled a stale execution as failed).
+    so the body is scrubbed. status_code None records a call that was not run
+    ("failed", result_status null). None when the row is not approved any more
+    (a read already settled a stale execution as failed).
     """
     if not is_approval_id(approval_id):
         return None
@@ -782,7 +783,7 @@ def record_result(approval_id: str, *, status_code: int, result: object,
     if row is None or row.get("status") != "approved":
         return None
     patch = {
-        "status": "executed" if 200 <= status_code < 300 else "failed",
+        "status": "executed" if status_code is not None and 200 <= status_code < 300 else "failed",
         "result_status": status_code,
         "result": result,
         "executed_at": iso_utc(now or utc_now()),

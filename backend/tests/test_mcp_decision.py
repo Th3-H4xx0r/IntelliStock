@@ -147,6 +147,34 @@ def test_replay_keeps_the_client_that_asked(store, probe, device, human):
     assert calls["principal"]["client"] == "other-agent"
 
 
+def test_an_approval_does_not_run_once_its_target_money_state_rose(store, probe, device, human):
+    """The human approved "— PROTECTED PAPER", and the instance was relinked to the
+    live account before the decision: the call ran live under that summary."""
+    app, calls = probe
+    row = _hold(app, store, path="/probe/instances/f14-paper/act")
+    assert row["money_state"] == "protected" and row["summary"].endswith("PROTECTED PAPER")
+    store.update("Instances", "f14-paper", {"brokerage_id": "b-live"})
+    res = _post(app, row, decide_json(row, device), human)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert (body["status"], body["result_status"]) == ("failed", None)
+    assert body["result"] == {"detail": "mcp: the target's money state is live now, above the protected "
+                                        "this approval showed; nothing ran"}
+    assert calls["count"].get("probe_act", 0) == 0
+    assert _post(app, row, decide_json(row, device), human).status_code == 409
+    assert calls["count"].get("probe_act", 0) == 0 and _status(store, row) == "failed"
+
+
+def test_an_approval_runs_when_its_target_money_state_held_or_fell(store, probe, device, human):
+    app, calls = probe
+    live = _hold(app, store)                                     # alpaca-main, live
+    store.update("Instances", "alpaca-main", {"brokerage_id": "b-paper"})
+    assert _post(app, live, decide_json(live, device), human).json()["status"] == "executed"
+    protected = _hold(app, store, path="/probe/instances/f14-paper/act")
+    assert _post(app, protected, decide_json(protected, device), human).json()["status"] == "executed"
+    assert calls["count"]["probe_act"] == 2
+
+
 def test_ts_at_the_skew_bound_is_accepted(store, probe, device, human, monkeypatch):
     app, calls = probe
     row = _hold(app, store)
