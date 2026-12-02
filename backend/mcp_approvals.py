@@ -10,7 +10,7 @@ A row changes status only by compare-and-swap on that status (cas_status), so a
 lazy expiry, a decision and an execution can never all win. Reads refresh
 lazily: a pending row past expires_at becomes "expired", and an approved row
 whose execution was claimed but never recorded becomes "failed" (plan
-Decision 8). Every terminal transition scrubs secret-named body fields
+Decision 8). Every terminal transition scrubs secret-named body and query fields
 (Decision 9); a pending row is never altered, so it always re-hashes to
 body_sha256.
 
@@ -217,10 +217,18 @@ def approval_public(row: dict) -> dict:
 
 
 def terminal_scrub(row: dict) -> dict:
-    """A copy of the row with every secret-named body field "[redacted]" (Decision 9)."""
+    """A copy of the row with every secret-named body and query field "[redacted]"
+    (Decision 9)."""
     out = dict(row)
     out["body"] = redact_secrets(row.get("body"))
+    out["query"] = redact_secrets(row.get("query"))
     return out
+
+
+def _scrubbed(row: dict) -> dict:
+    """The fields a terminal transition rewrites, as a cas_status patch."""
+    scrubbed = terminal_scrub(row)
+    return {"body": scrubbed["body"], "query": scrubbed["query"]}
 
 
 def cas_status(approval_id: str, *, expect: str, patch: dict) -> dict | None:
@@ -270,10 +278,10 @@ def refresh_lazily(row: dict, *, cfg: McpConfig, now: datetime | None = None) ->
     now = now or utc_now()
     status = row.get("status")
     if status == "pending" and _expired(row, now):
-        patch = {"status": "expired", "body": terminal_scrub(row)["body"]}
+        patch = {"status": "expired", **_scrubbed(row)}
     elif status == "approved" and _execution_stale(row, cfg, now):
         patch = {"status": "failed", "result": {"detail": STALE_EXECUTION_DETAIL},
-                 "body": terminal_scrub(row)["body"]}
+                 **_scrubbed(row)}
     else:
         return row
     new = cas_status(row["id"], expect=status, patch=patch)
@@ -625,7 +633,7 @@ def decide(approval_id: str, payload: dict, *, user: dict, cfg: McpConfig,
     now = now or utc_now()
     if _expired(row, now):
         expired = cas_status(approval_id, expect="pending",
-                             patch={"status": "expired", "body": terminal_scrub(row)["body"]})
+                             patch={"status": "expired", **_scrubbed(row)})
         if expired is None:
             raise DecisionError(409, NOT_PENDING_DETAIL)
         raise DecisionError(410, "approval expired")
@@ -648,7 +656,7 @@ def decide(approval_id: str, payload: dict, *, user: dict, cfg: McpConfig,
         # The kill switch stops pending agent actions too (lead ruling): a valid
         # approval is recorded, terminal and scrubbed, and nothing is replayed.
         patch.update(status="failed", result=dict(MCP_DISABLED_RESULT), result_status=None,
-                     body=terminal_scrub(row)["body"])
+                     **_scrubbed(row))
         if cas_status(approval_id, expect="pending", patch=patch) is None:
             raise DecisionError(409, NOT_PENDING_DETAIL)
         raise DecisionError(409, MCP_DISABLED_DETAIL)
@@ -657,7 +665,7 @@ def decide(approval_id: str, payload: dict, *, user: dict, cfg: McpConfig,
         # leave an approved row that no read would ever settle.
         patch.update(status="approved", exec_claimed_at=stamp)
     else:
-        patch.update(status="denied", body=terminal_scrub(row)["body"])
+        patch.update(status="denied", **_scrubbed(row))
     new = cas_status(approval_id, expect="pending", patch=patch)
     if new is None:
         raise DecisionError(409, NOT_PENDING_DETAIL)
@@ -702,6 +710,6 @@ def record_result(approval_id: str, *, status_code: int, result: object,
         "result_status": status_code,
         "result": result,
         "executed_at": iso_utc(now or utc_now()),
-        "body": terminal_scrub(row)["body"],
+        **_scrubbed(row),
     }
     return cas_status(approval_id, expect="approved", patch=patch)

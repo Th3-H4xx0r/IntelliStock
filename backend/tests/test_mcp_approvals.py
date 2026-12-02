@@ -335,6 +335,15 @@ def test_sweep_expires_and_scrubs_a_pending_row_nobody_read(store):
     assert "SECRET" not in json.dumps(stored)
 
 
+def test_a_terminal_row_scrubs_secret_named_query_values_too(store):
+    # DELETE /x?token=... is held with its query; body-only scrubbing kept it for good.
+    row = _make(method="DELETE", body=None, query={"token": "QSECRET", "page": "2"})
+    mcp_approvals.sweep_expired(cfg=CFG, now=T0 + timedelta(hours=1))
+    stored = _stored(store, row["id"])
+    assert stored["query"] == {"token": "[redacted]", "page": "2"} and stored["body"] is None
+    assert stored["body_sha256"] == row["body_sha256"]
+
+
 def test_sweep_leaves_a_live_pending_row_alone(store):
     row = _make(body={"api_key": "AKSECRET"})
     assert mcp_approvals.sweep_expired(cfg=CFG, now=T0 + timedelta(seconds=CFG.approval_ttl_s - 1)) == 0
