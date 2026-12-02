@@ -29,12 +29,17 @@ ways the rules cannot see, and each is handled here, live only:
     should not be: at or after the flatten time, before the first decision of
     a session, or when no sleeve's state knows about them (stray_noise_legs).
 
+  * Log. A slot that sends nothing is summarised in one line (slot_summary),
+    and a tick's notes are logged once per decision slot, not every tick
+    (log_signature).
+
 Pure except verify_paper_account (two point reads) and fetch_live_bars (the
 fetch callable it is given).
 """
 from __future__ import annotations
 
 import math
+import re
 from datetime import timedelta
 from urllib.parse import urlparse
 
@@ -565,3 +570,42 @@ def retry_pending(pending, *, day, minute, positions, prices, nav, cash, cfg,
         left[sym] = entry      # kept until the broker shows the order (ordered_today)
         notes.append("retrying held buy %s $%s" % (sym, format(send, ",.0f")))
     return decisions, sizes, left, notes
+
+
+# ── the live log ──────────────────────────────────────────────────────────
+
+def slot_summary(row, had_orders=False) -> str:
+    """The line a decision slot that sends nothing leaves in the live log, so a
+    quiet slot is explained: "12:30 slot: no trade (FLAT QQQ px ... band
+    [...]; nothing to change)". row: the lane's decision row for the slot
+    (slot key, notes, refused). had_orders: the slot asked for orders that the
+    live guards then dropped or held (their own notes say why)."""
+    row = row if isinstance(row, dict) else {}
+    key = str(row.get("slot") or "")
+    times = sorted(set(re.findall(r"\b\d{2}:\d{2}\b", key)))
+    label = ("%s slot" % ", ".join(times)) if times else ("slot %s" % (key or "?"))
+    refused = str(row.get("refused") or "")
+    notes = row.get("notes") if isinstance(row.get("notes"), list) else []
+    why = " | ".join(str(x) for x in [refused, *notes] if x)
+    if not refused:
+        tail = "its orders were not sent" if had_orders else "nothing to change"
+        why = "%s; %s" % (why, tail) if why else tail
+    return "%s: no trade (%s)" % (label, why)
+
+
+_NUMBERS = re.compile(r"\d+(?:[.,:]\d+)*")
+
+
+def log_signature(day, slot, notes, decisions) -> str:
+    """What a live tick's log line says, without the numbers that move every
+    tick (the clock, prices, dollars), or "" when the tick has nothing to say.
+    The line is logged only when this differs from the last logged one, so a
+    state that lasts several ticks (a leg still to flatten, a held buy still
+    waiting for its cash) is logged once per decision slot, not every five
+    minutes. slot: the last slot key the lane acted on; a new slot logs a
+    lasting state once more."""
+    if not notes and not decisions:
+        return ""
+    said = [_NUMBERS.sub("#", str(n)) for n in (notes or [])]
+    orders = ["%s %s" % (s, "BUY" if d == 1 else "SELL") for s, d in sorted((decisions or {}).items())]
+    return " | ".join([str(day or ""), str(slot or "")] + said + orders)
