@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import secrets
+from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -141,6 +142,25 @@ class _SlowPasswords:
         if known is None or known[0] != body["password"]:
             return httpx.Response(401, json={"detail": "invalid credentials"})
         return httpx.Response(200, json={"user_id": known[1], "username": body["username"]})
+
+
+class _ScriptTags(HTMLParser):
+    """The attributes of every script element in a page, as a browser's parser sees them (any case, any spacing)."""
+
+    def __init__(self):
+        super().__init__()
+        self.found = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.found.append(attrs)
+
+
+def _script_tags(page):
+    parser = _ScriptTags()
+    parser.feed(page)
+    parser.close()
+    return parser.found
 
 
 def _origin(settings):
@@ -548,7 +568,7 @@ async def test_security_headers_on_pages(browser, deps, settings, enrolled, cloc
         page = responses[name].text
         assert responses[name].headers["content-type"] == "text/html; charset=utf-8", name
         # The one script and the one stylesheet, both from /static; no inline code, no other resource.
-        assert re.findall(r"<script\b[^>]*>", page) == ['<script src="/static/mcp-auth.js" defer>'], name
+        assert _script_tags(page) == [[("src", "/static/mcp-auth.js"), ("defer", None)]], name
         assert re.findall(r'\b(?:src|href)="([^"]*)"', page) == ["/static/mcp-auth.css", "/static/mcp-auth.js"], name
         assert "<style" not in page and " style=" not in page, name
         assert re.search(r"\son[a-z]+=", page) is None, name

@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import secrets
+from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -128,6 +129,25 @@ async def browser(app, settings):
 def device(settings):
     """The operator's authenticator, playing this server's RP ID and origin."""
     return SoftAuthenticator(settings.rp_id, settings.public_origin)
+
+
+class _ScriptTags(HTMLParser):
+    """The attributes of every script element in a page, as a browser's parser sees them (any case, any spacing)."""
+
+    def __init__(self):
+        super().__init__()
+        self.found = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.found.append(attrs)
+
+
+def _script_tags(page):
+    parser = _ScriptTags()
+    parser.feed(page)
+    parser.close()
+    return parser.found
 
 
 def _origin(settings):
@@ -782,7 +802,7 @@ async def test_security_headers_on_enroll_pages(browser, deps, settings, device,
         page = responses[name].text
         assert responses[name].headers["content-type"] == "text/html; charset=utf-8", name
         # The one script and the one stylesheet, both from /static, and on the TOTP page the QR as a data: image.
-        assert re.findall(r"<script\b[^>]*>", page) == ['<script src="/static/mcp-auth.js" defer>'], name
+        assert _script_tags(page) == [[("src", "/static/mcp-auth.js"), ("defer", None)]], name
         resources = re.findall(r'\b(?:src|href)="([^"]*)"', page)
         expected = ["/static/mcp-auth.css", "/static/mcp-auth.js"] + (["data:"] if name == "totp_page" else [])
         assert [url[:5] if url.startswith("data:") else url for url in resources] == expected, name
