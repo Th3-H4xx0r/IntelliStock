@@ -1016,6 +1016,9 @@ class CreateUserBody(BaseModel):
 class UpdateUserBody(BaseModel):
     password: Optional[str] = Field(None, min_length=MIN_PASSWORD_LENGTH)
     email: Optional[str] = None
+    # The CALLER's own password, required whenever ``password`` is set,
+    # whoever the target is. Ignored when ``password`` is absent.
+    current_password: Optional[str] = None
 
 
 class EndTrendBody(BaseModel):
@@ -1690,6 +1693,61 @@ def api_get_auth_user(
     return user_doc_to_public(user)
 
 
+# A password change is checked against the caller's own password over the
+# login limiter, keyed (caller's username, PASSWORD_CHANGE_LIMITER_HOST): a
+# bucket of its own, so wrong guesses here never lock the caller out of
+# POST /auth/login, and keyed by account rather than address, so a stolen
+# session cannot spread its guesses across client addresses.
+PASSWORD_CHANGE_LIMITER_HOST = "password-change"
+CURRENT_PASSWORD_REQUIRED = {
+    "code": "current_password_required",
+    "message": "Enter your current password to change a password.",
+}
+CURRENT_PASSWORD_INCORRECT = {
+    "code": "current_password_incorrect",
+    "message": "Your current password is incorrect.",
+}
+
+
+def _require_callers_password(conn, current_user: dict, password: Optional[str]) -> None:
+    """Return when ``password`` is the signed-in caller's own; raise otherwise.
+
+    403, not 401, for a missing or wrong password: the clients read a 401 as
+    an expired session and sign out. 429 once the caller has used up the login
+    limit's attempts in its window. The attempt is charged before bcrypt runs
+    and the charge cleared on success (the verify-password pattern), so
+    guesses sent together each take one slot.
+    """
+    import logging
+
+    if not isinstance(password, str) or not password:
+        raise HTTPException(status_code=403, detail=CURRENT_PASSWORD_REQUIRED)
+    user_id = str(current_user.get("id") or "")
+    username = str(current_user.get("username") or "").strip().lower()
+    max_attempts, window = login_rate_limit_config()
+    limited = HTTPException(
+        status_code=429,
+        detail="Too many password attempts. Try again in a few minutes.",
+        headers={"Retry-After": str(window)},
+    )
+    if login_is_rate_limited(username, PASSWORD_CHANGE_LIMITER_HOST, per_ip=False):
+        raise limited
+    if record_failed_login(username, PASSWORD_CHANGE_LIMITER_HOST, per_ip=False) > max_attempts:
+        raise limited
+    caller = get_user_by_id(conn, user_id) if user_id else None
+    stored = caller.get("password_hash") if isinstance(caller, dict) else None
+    if isinstance(stored, str) and stored:
+        ok = verify_password(password, stored)
+    else:
+        burn_password_check(password)
+        ok = False
+    if not ok:
+        logging.getLogger("uvicorn.error").warning(
+            "Password change refused: wrong current password for %s", username)
+        raise HTTPException(status_code=403, detail=CURRENT_PASSWORD_INCORRECT)
+    clear_login_attempts(username, PASSWORD_CHANGE_LIMITER_HOST)
+
+
 @app.put("/auth/users/{user_id}", response_class=JSONResponse,
          operation_id="update_auth_user", openapi_extra=mcp_policy("never"))
 def api_update_auth_user(
@@ -1701,11 +1759,19 @@ def api_update_auth_user(
     """Update a user's password or email. Any authenticated user.
 
     This deployment has one class of user, so user administration is not a
-    separate privilege (operator decision 2026-09-11). A password change still
-    bumps the row's token_version in ``update_user``, so every token minted
-    against the old password stops authenticating -- including the caller's
-    own, when they change their own.
+    separate privilege (operator decision 2026-09-11). Changing a password,
+    your own or anyone's, needs the CALLER's current password in
+    ``current_password`` (``_require_callers_password``): without it a
+    stolen session could set the operator's password and then pass every
+    check that asks for that password again. An email change needs none.
+
+    A password change bumps the row's token_version in ``update_user``, so
+    every token minted against the old password stops authenticating --
+    including the caller's own, when they change their own. Recovery without
+    any working password bypasses this route (docs/runbooks/users-and-login.md).
     """
+    if body.password is not None:
+        _require_callers_password(conn, current_user, body.current_password)
     try:
         user = update_user(conn, user_id, password=body.password, email=body.email)
         return user

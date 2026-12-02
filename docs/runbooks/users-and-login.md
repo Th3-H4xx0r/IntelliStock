@@ -40,9 +40,33 @@ Two deletes are refused, by the server and greyed out in the UI:
 To hand a deployment over, create the new account first, sign in as it,
 then delete the old one.
 
-Changing a password (`PUT /auth/users/{id}`) bumps that row's
-`token_version`, so every token minted against the old password stops
-working immediately — including your own, if you change your own.
+## Changing a password
+
+Changing a password (`PUT /auth/users/{id}`), your own or another
+account's, needs **your** current password in the same request, as
+`current_password`. Without it, or with a wrong one, the API answers 403
+(`detail.code` is `current_password_required` or
+`current_password_incorrect`), and nothing changes. A signed-in session
+alone is not enough: a stolen session could otherwise set the operator's
+password and then pass every check that asks for it again. An email change
+needs no password.
+
+The web UI and the iOS app have no form for this yet. With curl:
+
+```bash
+curl -sX PUT "$INTELLISTOCK_API_URL/auth/users/<user id>" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"password": "<new password>", "current_password": "<your password>"}'
+```
+
+A successful change bumps that row's `token_version`, so every token
+minted against the old password stops working immediately: every session of
+the account whose password changed, including your own if you change your
+own. Sign in again with the new password.
+
+To reset the password of someone who forgot theirs, sign in as any other
+account and change it with that account's password. With no working
+password at all, see the last entry under Troubleshooting.
 
 ## API client credentials
 
@@ -100,8 +124,11 @@ The API counts failed attempts in memory, per process:
 | Failed logins per username and client IP | 10 per 15 minutes | `LOGIN_RATE_LIMIT_MAX_ATTEMPTS`, `LOGIN_RATE_LIMIT_WINDOW_SECONDS` |
 | Failed logins per client IP, across usernames | 30 per 15 minutes, **only through a proxy `FORWARDED_ALLOW_IPS` names** (or from loopback) | `LOGIN_RATE_LIMIT_PER_IP_MAX_ATTEMPTS` |
 | Signups per client IP | 5 per hour | `SIGNUP_RATE_LIMIT_MAX_ATTEMPTS`, `SIGNUP_RATE_LIMIT_WINDOW_SECONDS` |
+| Wrong current passwords on a password change, per signed-in account | 10 per 15 minutes, then 429 | `LOGIN_RATE_LIMIT_MAX_ATTEMPTS`, `LOGIN_RATE_LIMIT_WINDOW_SECONDS` |
 
-A correct password clears that username and IP's count.
+A correct password clears that username and IP's count. The password-change
+count is kept apart from the login counts, so wrong guesses there never stop
+the account from signing in; a correct current password clears it.
 
 ### Why `FORWARDED_ALLOW_IPS` must name every proxy hop
 
@@ -203,3 +230,4 @@ longer exists, or with the old keys and no fallback. Set the
 **Nobody can log in and the table has rows.** There is no reset path from
 the environment by design. Reset a password directly against Postgres with
 a bcrypt hash, or delete the rows and let the bootstrap path run again.
+Both go around the API, so neither needs a current password.
