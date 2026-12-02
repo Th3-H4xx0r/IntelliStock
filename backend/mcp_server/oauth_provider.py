@@ -143,15 +143,19 @@ class IntelliStockOAuthProvider:
     """OAuthAuthorizationServerProvider[McpAuthCode, McpRefreshToken, AccessToken]; see the module docstring."""
 
     def __init__(self, settings: Settings, db: AuthDB, sessions: SessionService, verifier: McpTokenVerifier, *,
-                 clock: Callable[[], float]) -> None:
+                 clock: Callable[[], float], disabled: Optional[Callable[[], bool]] = None) -> None:
         self._settings = settings
         self._db = db
         self._sessions = sessions
         self._verifier = verifier
         self._clock = clock
         self._client = jarvis_client(settings)
+        self._disabled_check = disabled
 
     def _disabled(self) -> bool:
+        """The kill switch, and with build_deps' check also MCP off in the app's settings."""
+        if self._disabled_check is not None:
+            return self._disabled_check()
         return self._db.get_flag(DISABLED_FLAG)
 
     # --- SDK protocol -------------------------------------------------------------------------

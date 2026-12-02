@@ -25,7 +25,7 @@ they bind. Only their hash is stored, so cookie_matches compares hashes.
 import hmac
 from dataclasses import dataclass
 from html import escape
-from typing import Callable, Dict, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, Response
@@ -62,6 +62,9 @@ class WebDeps:
     audit: AuditSink
     sessions: SessionService
     clock: Callable[[], float]
+    # Asks the api for pending work now (settings_sync.SettingsSync.sync_soon): a link the operator made in
+    # the app a moment ago may not have reached this server's store yet.
+    refresh_enrollments: Optional[Callable[[], Awaitable[None]]] = None
 
 
 def security_headers(settings: Settings) -> Dict[str, str]:
