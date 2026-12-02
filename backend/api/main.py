@@ -1868,7 +1868,9 @@ def api_mcp_tool_call(
     from chatbot.mcp_bridge import dispatch_mcp_tool_call
     return dispatch_mcp_tool_call(
         conn=conn,
-        user_id=sess.user_id or body.user_id or "",
+        # The session's user only: the token is the sole credential here, so
+        # a user id in the body is the caller's claim, not an identity.
+        user_id=sess.user_id or "",
         conversation_id=body.conversation_id,
         tool_name=body.tool_name,
         arguments=body.arguments,

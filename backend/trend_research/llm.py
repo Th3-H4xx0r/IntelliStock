@@ -285,9 +285,10 @@ def cli_extra_args(raw) -> list:
 
 
 def _default_cli_help(cli_path: str) -> str:
-    from chatbot.claude_cli_provider import _resolve_cli_path
+    from chatbot.claude_cli_provider import _claude_child_env, _resolve_cli_path
     proc = subprocess.run([_resolve_cli_path(cli_path or "claude"), "--help"],
-                          capture_output=True, text=True, timeout=60, check=False)
+                          capture_output=True, text=True, timeout=60, check=False,
+                          env=_claude_child_env())
     return (proc.stdout or "") + (proc.stderr or "")
 
 
