@@ -112,7 +112,7 @@ struct ApprovalDetailView: View {
 
     private func requestSection(_ model: ApprovalDetailModel, _ approval: McpApproval) -> some View {
         DSSection("Request", rowMinHeight: 44) {
-            ApprovalMonoRow("Action", "\(approval.method) \(approval.path)")
+            ApprovalMonoRow("Action", approvalVisibleText("\(approval.method) \(approval.path)"))
             DSKeyValueRow("From", approval.client)
             if let createdAt = approval.createdAt {
                 DSKeyValueRow("Asked", Self.time(createdAt))

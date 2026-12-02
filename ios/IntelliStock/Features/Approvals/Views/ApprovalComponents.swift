@@ -13,7 +13,7 @@ struct ApprovalRow: View {
 
     var body: some View {
         let display = approvalDisplayStatus(approval, now: now)
-        EntityRow(approval.summary, subtitle: "\(approval.method) \(approval.path)") {
+        EntityRow(approval.summary, subtitle: approvalVisibleText("\(approval.method) \(approval.path)")) {
             if display == "pending", let expiresAt = approval.expiresAt {
                 Text(verbatim: expiryLabel(remaining: expiresAt.timeIntervalSince(now)))
                     .font(DS.Font.caption)

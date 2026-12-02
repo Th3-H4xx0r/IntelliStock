@@ -73,8 +73,48 @@ nonisolated func approvalParametersAreEmpty(_ json: JSON) -> Bool {
 }
 
 /// A request's query, body or result as 2-space pretty JSON in the
-/// server's key order; "None" when there is nothing.
+/// server's key order; "None" when there is nothing. Hidden characters in
+/// it are spelled out (`approvalVisibleText`).
 nonisolated func approvalParametersText(_ json: JSON) -> String {
     if approvalParametersAreEmpty(json) { return "None" }
-    return (try? json.dartEncoded(indent: "  ")) ?? json.dartDescription
+    return approvalVisibleText((try? json.dartEncoded(indent: "  ")) ?? json.dartDescription)
+}
+
+/// Text Jarvis chose, as the operator has to read it before signing: every
+/// character that draws nothing, moves the text around it or breaks the line
+/// (zero-width and bidi controls, U+2028, no-break and other odd spaces,
+/// fillers, control and unassigned code points) is written as `\u202e`, or
+/// `\u{e0041}` past U+FFFF. A newline and an ordinary space stay.
+///
+/// The fingerprint covers the real bytes either way; this is so a value
+/// such as "TQQQ" + U+200B, or a path with a right-to-left override, can't
+/// read as something other than what runs.
+nonisolated func approvalVisibleText(_ text: String) -> String {
+    guard text.unicodeScalars.contains(where: approvalScalarIsHidden) else { return text }
+    var out = String.UnicodeScalarView()
+    for scalar in text.unicodeScalars {
+        guard approvalScalarIsHidden(scalar) else {
+            out.append(scalar)
+            continue
+        }
+        let hex = String(scalar.value, radix: 16)
+        let escape = scalar.value <= 0xFFFF
+            ? "\\u" + String(repeating: "0", count: 4 - hex.count) + hex
+            : "\\u{" + hex + "}"
+        out.append(contentsOf: escape.unicodeScalars)
+    }
+    return String(out)
+}
+
+private nonisolated func approvalScalarIsHidden(_ scalar: Unicode.Scalar) -> Bool {
+    if scalar == " " || scalar == "\n" { return false }
+    switch scalar.properties.generalCategory {
+    case .control, .format, .lineSeparator, .paragraphSeparator, .spaceSeparator,
+         .privateUse, .surrogate, .unassigned:
+        return true
+    default:
+        // Fillers and joiners outside those categories (U+3164, U+115F,
+        // U+034F), and the blank Braille cell.
+        return scalar.properties.isDefaultIgnorableCodePoint || scalar.value == 0x2800
+    }
 }

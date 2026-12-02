@@ -49,6 +49,17 @@ struct ApprovalPresentationTests {
         #expect(approvalParametersText(.object(JSONObject())) == "None")
     }
 
+    /// A value Jarvis chose can carry characters that draw nothing (zero-width,
+    /// Hangul filler), reorder the text around them (bidi overrides) or break
+    /// the line (U+2028). The operator must see every one of them.
+    @Test func hiddenAndReorderingCharactersAreSpelledOut() {
+        let body: JSON = ["symbol": "TQ\u{200B}QQ\u{202E}x\u{2028}y\u{00A0}z\u{3164}"]
+        #expect(approvalParametersText(body) == "{\n  \"symbol\": \"TQ\\u200bQQ\\u202ex\\u2028y\\u00a0z\\u3164\"\n}")
+        #expect(approvalVisibleText("POST /a\u{FEFF}b\u{E0041}/\u{7F}") == "POST /a\\ufeffb\\u{e0041}/\\u007f")
+        #expect(approvalVisibleText("POST /strategies/doc 7 é ☕\nnext") == "POST /strategies/doc 7 é ☕\nnext")
+        #expect(approvalVisibleText("a\u{200D}b\u{2066}c\u{2800}d") == "a\\u200db\\u2066c\\u2800d")
+    }
+
     @Test func aLongLineIsSplitSoNoLineIsWiderThanTheLimit() {
         let long = String(repeating: "a", count: ApprovalJSONBlock.maxColumns * 2 + 5)
         let lines = ApprovalJSONBlock.lines("{\n  \"k\": \"\(long)\"\n}")
