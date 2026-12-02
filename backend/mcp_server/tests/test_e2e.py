@@ -32,7 +32,7 @@ from mcp_server.app import build_app, build_deps
 from mcp_server.config import load_settings
 from mcp_server.oauth_provider import jarvis_client
 from mcp_server.results import REDACTED
-from mcp_server.tools import BUILTIN_TOOLS
+from mcp_server.tools import BUILTIN_TOOLS, wire_idempotency_key
 from webauthn_fake import SoftAuthenticator
 
 PUBLIC_BASE = "https://mcp.test:8443"
@@ -283,7 +283,9 @@ async def test_e2e_enroll_sign_in_and_use_tools(app, deps, settings, fake):
         assert _api_calls(fake, "/backtests") == []
         created = await client.call_tool("create_backtest", {"body": BACKTEST_BODY, "idempotency_key": KEY})
         assert created.is_error is False, created.content
-        assert [request.headers["idempotency-key"] for request in _api_calls(fake, "/backtests")] == [KEY]
+        # The key goes out bound to the acting user, never as the agent wrote it.
+        assert [request.headers["idempotency-key"] for request in _api_calls(fake, "/backtests")] == [
+            wire_idempotency_key(USER, KEY)]
 
         # A live-money command waits for the operator's approval: not an error.
         live = await client.call_tool("live_command", {"instance_id": "abc", "body": {"type": "halt"},

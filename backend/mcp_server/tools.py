@@ -15,8 +15,10 @@ call() validates the tool's arguments (and call_endpoint's nested arguments)
 with jsonschema before any request, then sends one request to the API as the
 acting user, the verified token subject. Annotations are client UX only: the
 API enforces every policy. An idempotency key goes out only on non-read
-calls, since a replayed read would return stale data.
+calls, since a replayed read would return stale data, and it goes out bound
+to the acting user (wire_idempotency_key), so two users' keys never meet.
 """
+import hashlib
 import json
 import logging
 import re
@@ -32,9 +34,17 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.lowlevel import Server
 
 from mcp_server import __version__
-from mcp_server.api_client import ApiClient, ApiResponse, ApiUnavailable, PathParamError, build_path
+from mcp_server.api_client import (
+    IDEMPOTENCY_KEY_RE,
+    ApiClient,
+    ApiResponse,
+    ApiUnavailable,
+    PathParamError,
+    ResponseTooLarge,
+    build_path,
+)
 from mcp_server.catalog import CLASSES, Catalog, Operation
-from mcp_server.config import MAX_DIRECT_TOOLS
+from mcp_server.config import API_MAX_RESPONSE_BYTES, MAX_DIRECT_TOOLS
 from mcp_server.results import (
     api_error_result,
     pending_result,
@@ -74,6 +84,11 @@ IDEMPOTENCY_REQUIRED = ("idempotency_key is required for write, money and irreve
                         "key per action and reuse it to retry the same action.")
 UNEXPECTED_STATUS = "The IntelliStock API answered with unexpected status {status}. Correlation id: {cid}."
 NOT_AUTHENTICATED = "Not authenticated."
+IDEMPOTENCY_KEY_INVALID = "idempotency_key must be 1-128 characters from A-Z a-z 0-9 . _ : -"
+RESPONSE_TOO_LARGE = ("The IntelliStock API's answer was larger than {limit} bytes and was dropped. Narrow the request "
+                      "(filters or paging). Correlation id: {cid}.")
+RESPONSE_TOO_LARGE_NON_READ = (" The action may already have been carried out: check its state before repeating it; "
+                               "a repeat with the same idempotency_key is safe.")
 INTERNAL_ERROR = "The MCP server failed while running this tool; the operator can find the details in its log."
 
 # (read_only, destructive, idempotent, open_world) per class.
@@ -372,6 +387,9 @@ class ToolRegistry:
         idempotency_key, is not sent), and send the operation's request."""
         if op.needs_idempotency_key and idempotency_key is None:
             return tool_error(IDEMPOTENCY_REQUIRED)
+        if op.needs_idempotency_key and not (isinstance(idempotency_key, str)
+                                             and IDEMPOTENCY_KEY_RE.fullmatch(idempotency_key)):
+            return tool_error(IDEMPOTENCY_KEY_INVALID)  # the schema's "$" lets a trailing newline through
         try:
             path = build_path(op.path, {name: args[name] for name in op.path_params if name in args})
         except PathParamError as exc:
@@ -380,7 +398,7 @@ class ToolRegistry:
         body = args.get("body") if op.has_body else None
         return await self._request(
             op.operation_id, op.method, path, acting_user=acting_user, query=query or None, json_body=body,
-            idempotency_key=idempotency_key if op.needs_idempotency_key else None,
+            idempotency_key=wire_idempotency_key(acting_user, idempotency_key) if op.needs_idempotency_key else None,
             non_read=op.needs_idempotency_key, paging_params=op.paging_params)
 
     async def _request(self, operation_id: str, method: str, path: str, *, acting_user: str,
@@ -390,11 +408,27 @@ class ToolRegistry:
         try:
             resp = await self._api.request(method, path, acting_user=acting_user, query=query, json_body=json_body,
                                            idempotency_key=idempotency_key)
+        except ResponseTooLarge as exc:  # the API answered; "unreachable, retry" would loop on the same answer
+            return tool_error(RESPONSE_TOO_LARGE.format(limit=API_MAX_RESPONSE_BYTES, cid=exc.correlation_id)
+                              + (RESPONSE_TOO_LARGE_NON_READ if non_read else ""))
         except ApiUnavailable as exc:
             return unavailable_result(exc.correlation_id, non_read=non_read)
         except ValueError as exc:  # the client refused the request before any I/O
             return tool_error(str(exc))
         return _api_result(operation_id, resp, paging_params)
+
+
+def wire_idempotency_key(acting_user: str, key: str) -> str:
+    """The Idempotency-Key sent to the API for the caller's key: sha256 hex of the (user, key) pair.
+
+    The API keeps its idempotency records per client, and every user's calls
+    reach it as the one client "jarvis". Sent as written, user B's key could
+    meet user A's: the same request would be answered with A's stored response,
+    and a different one refused with a 409. The same user and key always give
+    the same value, so a retry still replays.
+    """
+    pair = json.dumps([acting_user, key], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(pair.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _frames(exc: BaseException) -> str:

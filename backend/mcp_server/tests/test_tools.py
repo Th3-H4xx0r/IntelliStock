@@ -16,7 +16,8 @@ from mcp_server import __version__
 from mcp_server.catalog import CLASSES, build_catalog
 from mcp_server.config import MAX_DIRECT_TOOLS
 from mcp_server.results import ERROR_UNTRUSTED_NOTICE, REDACTED, UNTRUSTED_NOTICE
-from mcp_server.tools import BUILTIN_TOOLS, INSTRUCTIONS, ToolRegistry, make_server
+from mcp_server.api_client import IDEMPOTENCY_KEY_RE
+from mcp_server.tools import BUILTIN_TOOLS, INSTRUCTIONS, ToolRegistry, make_server, wire_idempotency_key
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 USER = "u-123"
@@ -332,7 +333,7 @@ async def test_non_read_requires_idempotency_key(registry, fake):
                                                    "arguments": {"instance_id": "abc"}, "idempotency_key": KEY})
     assert read.is_error is False
     write_request, read_request = fake.requests
-    assert write_request.headers["idempotency-key"] == KEY
+    assert write_request.headers["idempotency-key"] == wire_idempotency_key(USER, KEY)
     assert "idempotency-key" not in read_request.headers
 
 
@@ -367,7 +368,7 @@ async def test_call_routes_path_query_body(api, fake):
         assert (request.method, _raw_path(request)) == ("POST", "/instances/abc/notes")
         assert dict(request.url.params) == {"limit": "5"}
         assert json.loads(request.content) == {"text": "hi"}  # the idempotency key is not part of the body
-        assert request.headers["idempotency-key"] == KEY
+        assert request.headers["idempotency-key"] == wire_idempotency_key(USER, KEY)
         assert request.headers["x-mcp-acting-user"] == USER
         assert "x-trace-id" not in request.headers
 
@@ -603,3 +604,41 @@ async def test_make_server_hides_unexpected_failures(registry, caplog):
     assert "internal detail" not in result.content[0].text
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert "RuntimeError" in logged and "abcdef123456" not in logged
+
+
+# --- security review 2026-12-01 --------------------------------------------
+
+async def test_oversized_response_is_named_not_reported_as_unreachable(registry, fake, monkeypatch):
+    monkeypatch.setattr("mcp_server.api_client.API_MAX_RESPONSE_BYTES", 1000)
+    monkeypatch.setattr("mcp_server.tools.API_MAX_RESPONSE_BYTES", 1000)
+    fake.set_route("GET", "/instances/abc", 200, {"rows": ["x" * 100] * 50})
+    read = _error(await _call(registry, "get_instance", {"instance_id": "abc"}))
+    assert "could not be reached" not in read["message"] and "retry" not in read
+    assert "larger than 1000 bytes" in read["message"] and "Narrow the request" in read["message"]
+    assert fake.requests[-1].headers["x-mcp-correlation-id"] in read["message"]
+
+    fake.set_route("POST", "/backtests", 200, {"rows": ["x" * 100] * 50})
+    write = _error(await _call(registry, "create_backtest", {"body": BACKTEST_BODY, "idempotency_key": KEY}))
+    assert "larger than 1000 bytes" in write["message"]
+    assert "may already have been carried out" in write["message"]  # the route ran; only its answer was dropped
+
+
+async def test_idempotency_key_is_bound_to_the_acting_user(registry, fake):
+    # The API keeps idempotency records per client, and every user's calls arrive as the one client
+    # "jarvis": without the binding, user B repeating user A's key and request would be answered with
+    # A's stored response.
+    fake.set_route("POST", "/backtests", 200, {"id": 7})
+    arguments = {"body": BACKTEST_BODY, "idempotency_key": KEY}
+    await registry.call("create_backtest", arguments, acting_user="u-a")
+    await registry.call("create_backtest", arguments, acting_user="u-a")
+    await registry.call("create_backtest", arguments, acting_user="u-b")
+    await registry.call("call_endpoint", {"operation_id": "create_backtest", "arguments": {"body": BACKTEST_BODY},
+                                          "idempotency_key": KEY}, acting_user="u-b")
+    a1, a2, b1, b2 = (request.headers["idempotency-key"] for request in fake.requests[-4:])
+    assert a1 == a2 == wire_idempotency_key("u-a", KEY)  # a retry by the same user still replays
+    assert b1 == b2 == wire_idempotency_key("u-b", KEY)
+    assert a1 != b1
+    assert IDEMPOTENCY_KEY_RE.fullmatch(a1) and KEY not in a1
+    # No separator trick makes two (user, key) pairs meet.
+    assert wire_idempotency_key("u", "a:b") != wire_idempotency_key("u:a", "b")
+    assert wire_idempotency_key("u\x00a", "b") != wire_idempotency_key("u", "a\x00b")
