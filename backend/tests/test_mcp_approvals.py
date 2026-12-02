@@ -192,6 +192,20 @@ def test_stored_approval_rehashes_to_body_sha256(store, monkeypatch):    # the o
     assert a["method"] == "POST"
 
 
+def test_a_stored_body_is_the_one_postgres_hands_back(store):
+    # jsonb renders a number without an exponent, so a float Python writes as
+    # 1e+16 came back from Postgres as the int 10000000000000000 and the pending
+    # row no longer re-hashed to body_sha256: the iOS app re-hashes the Approval
+    # object before it signs. 2.0 and 1.5e-07 come back as they went in.
+    row = _make(body={"qty": 1e16, "px": 2.0, "n": [1.5e-07, -2.5e20, {"m": 1e300}], "ok": True})
+    stored = store.get(APPROVALS_TABLE, row["id"])
+    assert stored["body"] == {"qty": 10**16, "px": 2.0, "n": [1.5e-07, -25 * 10**19, {"m": 10**300}], "ok": True}
+    assert type(stored["body"]["qty"]) is int and type(stored["body"]["px"]) is float
+    assert stored["body"]["ok"] is True
+    assert canonical_request_sha256(stored["method"], stored["path"], stored["query"], stored["body"]) == \
+        stored["body_sha256"]
+
+
 # -- lazy transitions ---------------------------------------------------------
 
 def test_pending_past_expiry_reads_expired_and_is_scrubbed(store, monkeypatch):

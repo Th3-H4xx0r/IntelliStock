@@ -193,13 +193,36 @@ def build_summary(operation_id: str, method: str, path: str, path_params: Mappin
 
 # -- the row ------------------------------------------------------------------
 
+def _as_jsonb_returns(value: object) -> object:
+    """value as Postgres hands it back from jsonb.
+
+    jsonb renders a number without an exponent, so a float whose JSON (its
+    repr) has one comes back as the number written out: 1e+16 as the int
+    10000000000000000, 1e+300 as 10**300 (not int(1e300), the float's binary
+    value), 1.5e-07 as 0.00000015, the same float. A float written without one
+    (2.0) keeps it.
+    """
+    if isinstance(value, float) and value.is_integer() and "e" in repr(value):
+        return int(Decimal(repr(value)))
+    if isinstance(value, dict):
+        return {k: _as_jsonb_returns(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_as_jsonb_returns(v) for v in value]
+    return value
+
+
 def create_approval(*, principal: dict, operation_id: str, method: str, path: str, query: dict,
                     body: object, money_state: str, summary: str, idempotency_key: str | None,
                     correlation_id: str | None, cfg: McpConfig, now: datetime | None = None) -> dict:
-    """Insert a pending approval for the principal's call and return the row."""
+    """Insert a pending approval for the principal's call and return the row.
+
+    The body is stored, and hashed, as Postgres will hand it back, so the
+    pending row re-hashes to body_sha256 after the round trip (the iOS app
+    re-hashes the Approval object before it signs)."""
     now = now or utc_now()
     method = method.upper()          # the iOS app hashes the method as stored
     query = dict(query)
+    body = _as_jsonb_returns(body)
     row = {
         "id": uuid.uuid4().hex,
         "created_at": iso_utc(now),
