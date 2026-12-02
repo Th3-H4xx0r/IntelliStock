@@ -61,9 +61,12 @@ from auth_utils import (
     verify_password,
     verify_secret_auth_key,
     clear_login_attempts,
+    burn_password_check,
     create_access_token,
     login_is_rate_limited,
     record_failed_login,
+    record_failed_login_host,
+    login_rate_limit_config,
     record_signup_attempt,
     signup_is_rate_limited,
     token_version_of,
@@ -1579,21 +1582,33 @@ def api_login(body: LoginBody, request: Request = None, conn=Depends(conn_depend
             detail="Too many login attempts. Try again in a few minutes.",
         )
     user = get_user_by_username(conn, username)
+    if not user and _no_users_exist(conn):
+        # A deployment with no accounts has no password to guess, so this
+        # is not a failed attempt and is not counted as one -- it is the
+        # login page asking whether to offer the first-run bootstrap. The
+        # answer is a structured detail so the client can branch on the
+        # code rather than on a message string.
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "no_users",
+                "message": "No accounts exist yet. Create the first account.",
+            },
+        )
+    # The attempt is charged before the password is checked, and the charge is
+    # cleared on success. Checked first and counted after, guesses sent
+    # together all passed the check above while bcrypt ran for each of them.
+    if record_failed_login(username, client_host, per_ip=False) > login_rate_limit_config()[0]:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts. Try again in a few minutes.",
+        )
+    if not user:
+        # Same bcrypt cost as a wrong password, so timing names no usernames.
+        burn_password_check(body.password)
     if not user or not verify_password(body.password, user.get("password_hash", "")):
-        if _no_users_exist(conn):
-            # A deployment with no accounts has no password to guess, so this
-            # is not a failed attempt and is not counted as one -- it is the
-            # login page asking whether to offer the first-run bootstrap. The
-            # answer is a structured detail so the client can branch on the
-            # code rather than on a message string.
-            raise HTTPException(
-                status_code=401,
-                detail={
-                    "code": "no_users",
-                    "message": "No accounts exist yet. Create the first account.",
-                },
-            )
-        record_failed_login(username, client_host, per_ip=per_ip)
+        if per_ip:
+            record_failed_login_host(client_host)
         raise HTTPException(status_code=401, detail="Invalid username or password")
     clear_login_attempts(username, client_host)
     user_public = user_doc_to_public(user)
@@ -2142,7 +2157,10 @@ def _llm_test_key(conn, body: LlmConfigTestBody, provider: str) -> tuple[str, st
         except Exception:
             row = None
         saved = str((row or {}).get("api_key") or "").strip()
-        if saved:
+        # A row's key belongs to that row's provider; it is never sent to
+        # another provider's host because the request named a different one.
+        row_provider = str((row or {}).get("provider") or "").strip().lower()
+        if saved and row_provider == provider:
             return saved, "saved", row
     return resolve_api_key_for_provider(provider, ""), "env", row
 
@@ -3305,7 +3323,7 @@ async def api_ollama_list_models(
     import logging
     logging.getLogger("uvicorn.error").warning(
         "Ollama list-models for host %r failed: %r (cause: %r)",
-        host, str(failure), failure.__cause__)
+        host, str(failure)[:500], repr(failure.__cause__)[:500])
     return JSONResponse(status_code=status, content={"error": error})
 
 

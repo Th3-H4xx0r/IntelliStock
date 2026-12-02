@@ -135,3 +135,22 @@ def test_explicitly_allowed_non_official_hosts_still_accept_http():
                                env={"OLLAMA_BASE_URL": "http://192.168.1.50:11434"})
     row = {"provider": "openai", "openai_base_url": "http://llm.lan/v1"}
     assert is_allowed_base_url("openai", "http://llm.lan/v1", saved_row=row, env=NOENV)
+
+
+# inet_aton forms of 169.254.169.254, its IPv4-mapped and NAT64 spellings, and a
+# trailing dot: getaddrinfo reads each as the metadata address without a lookup.
+@pytest.mark.parametrize("url", [
+    "http://2852039166/", "http://0xa9fea9fe/", "http://0251.0376.0251.0376/",
+    "http://169.254.43518/", "http://169.254.169.254./latest",
+    "http://[::ffff:169.254.169.254]/", "http://[::ffff:a9fe:a9fe]/",
+    "http://[64:ff9b::a9fe:a9fe]/"])
+def test_parse_rejects_other_spellings_of_a_link_local_address(url):
+    with pytest.raises(BaseUrlInvalid):
+        parse_base_url(url)
+
+
+def test_parse_still_accepts_ordinary_hosts_that_look_numeric():
+    assert parse_base_url("http://10.0.0.5:11434") == ("http", "10.0.0.5")
+    assert parse_base_url("http://2130706433:11434") == ("http", "2130706433")  # 127.0.0.1, not link-local
+    assert parse_base_url("https://api.openai.com./v1") == ("https", "api.openai.com.")
+    assert parse_base_url("http://[::ffff:10.0.0.5]/") == ("http", "::ffff:10.0.0.5")

@@ -354,3 +354,105 @@ def test_signup_route_limits_attempts_per_ip(monkeypatch):
         main.api_signup(body=body("right-key"), request=_FakeRequest("1.2.3.4"), conn=None)
     assert e.value.status_code == 429 and e.value.detail == "Too many signup attempts. Try again later."
     assert main.api_signup(body=body("right-key"), request=_FakeRequest("9.9.9.9"), conn=None)["access_token"]
+
+
+# --- the buckets stay bounded while attempts are still inside the window ------
+
+
+def test_a_spray_of_fresh_keys_cannot_grow_a_bucket_past_its_cap():
+    buckets = auth_utils._AttemptBuckets(max_keys=100)
+    for i in range(1000):                                  # all inside one window: nothing ages out
+        buckets.record(("user%d" % i, "1.2.3.4"), T0 + i * 0.001, 900)
+    assert len(buckets._attempts) <= 100
+    # The newest keys are the ones kept.
+    assert buckets.count(("user999", "1.2.3.4"), T0 + 1, 900) == 1
+
+
+def test_a_full_bucket_still_counts_the_key_being_guessed():
+    buckets = auth_utils._AttemptBuckets(max_keys=100)
+    for i in range(100):
+        buckets.record(("filler%d" % i, "9.9.9.9"), T0, 900)
+    for i in range(10):
+        buckets.record(("root", "1.2.3.4"), T0 + 1 + i, 900)
+    assert buckets.count(("root", "1.2.3.4"), T0 + 20, 900) == 10
+
+
+def test_a_huge_username_or_host_is_not_stored_whole():
+    auth_utils.record_failed_login("a" * 1_000_000, "h" * 1_000_000, now=T0)
+    stored = sum(len(part) for key in auth_utils._LOGIN_ATTEMPTS._attempts for part in key)
+    stored += sum(len(key) for key in auth_utils._LOGIN_IP_ATTEMPTS._attempts)
+    assert stored < 2048
+    assert auth_utils.login_is_rate_limited("a" * 1_000_000, "h" * 1_000_000, now=T0 + 1) is False
+    for i in range(9):
+        auth_utils.record_failed_login("a" * 1_000_000, "h" * 1_000_000, now=T0 + 1 + i)
+    assert auth_utils.login_is_rate_limited("a" * 1_000_000, "h" * 1_000_000, now=T0 + 11, per_ip=False)
+
+
+# --- an unknown username costs the same password check as a known one --------
+
+
+def test_an_unknown_username_still_pays_for_a_password_check(root_login, monkeypatch):
+    burned: list = []
+    monkeypatch.setattr(main, "burn_password_check", burned.append)
+    with pytest.raises(HTTPException) as e:
+        root_login("nobody", "guess", "203.0.113.5")
+    assert e.value.status_code == 401 and burned == ["guess"]
+    with pytest.raises(HTTPException):
+        root_login("root", "wrong", "203.0.113.5")          # a known user is checked once, for real
+    assert burned == ["guess"]
+
+
+def test_burn_password_check_runs_one_real_bcrypt_comparison(monkeypatch):
+    import bcrypt
+    calls: list = []
+    real = bcrypt.checkpw
+    monkeypatch.setattr(bcrypt, "checkpw", lambda pw, hashed: calls.append(pw) or real(pw, hashed))
+    assert auth_utils.burn_password_check("guess") is None
+    assert calls == [b"guess"]
+
+
+def test_guesses_sent_together_cannot_outrun_the_limit(root_login, monkeypatch):
+    # Checked first and counted after, every guess in flight passed the check
+    # while bcrypt ran for the others.
+    import threading
+    import time
+    monkeypatch.setenv("LOGIN_RATE_LIMIT_MAX_ATTEMPTS", "3")
+    checks = []
+
+    def slow_verify(password, stored):
+        checks.append(password)
+        time.sleep(0.2)
+        return False
+    monkeypatch.setattr(main, "verify_password", slow_verify)
+    statuses = []
+
+    def guess(i):
+        try:
+            root_login("root", f"guess{i}", "1.2.3.4")
+        except HTTPException as exc:
+            statuses.append(exc.status_code)
+    threads = [threading.Thread(target=guess, args=(i,)) for i in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(checks) == 3
+    assert sorted(statuses) == [401] * 3 + [429] * 9
+
+
+def test_a_correct_password_after_wrong_ones_still_clears_the_count(root_login, monkeypatch):
+    monkeypatch.setenv("LOGIN_RATE_LIMIT_MAX_ATTEMPTS", "3")
+    for _ in range(2):
+        with pytest.raises(HTTPException):
+            root_login("root", "wrong", "1.2.3.4")
+    assert root_login("root", "right", "1.2.3.4")["token_type"] == "bearer"
+    for _ in range(3):                      # the third try is still allowed
+        with pytest.raises(HTTPException) as exc:
+            root_login("root", "wrong", "1.2.3.4")
+        assert exc.value.status_code == 401
+
+
+def test_a_successful_login_does_not_count_against_the_host(root_login, monkeypatch):
+    for _ in range(40):
+        root_login("root", "right", "127.0.0.1")
+    assert not auth_utils.login_is_rate_limited("someone", "127.0.0.1")

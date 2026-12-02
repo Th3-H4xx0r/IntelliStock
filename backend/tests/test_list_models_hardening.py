@@ -163,3 +163,24 @@ def test_openrouter_blank_base_url_is_not_refused(app_client, monkeypatch):
     r = app_client.post("/openrouter/list-models", json={"base_url": "   "})
     assert r.status_code == 200
     called.assert_called_once()
+
+
+def test_ollama_failure_log_is_bounded(app_client, monkeypatch):
+    records: list = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = _Keep(level=logging.WARNING)
+    log = logging.getLogger("uvicorn.error")
+    log.addHandler(handler)
+    try:
+        monkeypatch.setattr("api.main.ollama_client.list_models", AsyncMock(
+            side_effect=OllamaProviderError("boom-detail " + "A" * 200_000)))
+        r = app_client.post("/ollama/list-models", json={"base_url": "http://10.9.9.9:11434"})
+    finally:
+        log.removeHandler(handler)
+    assert r.status_code == 502
+    logged = " ".join(rec.getMessage() for rec in records if rec.levelno == logging.WARNING)
+    assert "boom-detail" in logged and len(logged) < 2000

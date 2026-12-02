@@ -186,3 +186,16 @@ def test_saved_key_is_withheld_from_an_unlisted_ollama_url(llm_test):
     r = llm_test.post({"provider": "ollama", "model": "m", "api_key": "sk-****abcd", "model_id": "m1",
                        "ollama_base_url": "http://10.9.9.9:11434"})
     assert r.status_code == 200 and llm_test.calls[0][0] == ""
+
+
+def test_a_saved_key_is_not_reused_for_another_provider(llm_test):
+    # The row is an openai model; testing "deepseek" with its id must not send the openai key there.
+    r = llm_test.post({"provider": "deepseek", "model": "deepseek-chat", "api_key": "sk-****abcd", "model_id": "m1"})
+    assert r.status_code == 400 and "No API key" in r.json()["detail"]
+    assert llm_test.calls == []
+
+
+def test_a_saved_key_is_still_reused_when_the_provider_differs_only_in_case(llm_test):
+    llm_test.saved_row["provider"] = " OpenAI "
+    assert llm_test.post(EDIT).status_code == 200
+    assert llm_test.calls[0][0] == "saved-secret"
