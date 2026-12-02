@@ -298,3 +298,48 @@ commands, poll_s}. The container syncs every 5 s; it serves 503 on its sign-in a
 paths until a sync says on, at once on a 401/403, and when the last good sync is 15 s old.
 A field the operator saved in the app overrides the container's environment; when the
 result differs from what it runs, the container exits (code 75) and Docker restarts it.
+
+## 9. OAuth clients besides Jarvis (added 2026-12-02)
+
+Standards: the MCP authorization spec (2025-11-25) names three ways a client gets a
+client_id. Pre-registration and RFC 7591 dynamic registration are supported; Client ID
+Metadata Documents are not (the SDK pinned here, mcp 2.1.1, has no server-side CIMD, and a
+safe fetcher needs DNS-pinned SSRF guards; the AS metadata does not advertise it).
+
+- Jarvis is unchanged: built from MCP_JARVIS_CLIENT_ID / MCP_JARVIS_REDIRECT_URI (or the
+  app's values, §8), one exact redirect URI, and its tokens carry client_id "jarvis" as before.
+- The registry is the McpSettings row "clients" (own revision). An entry: client_id (1-64 of
+  A-Z a-z 0-9 . _ -, starting alphanumeric, never Jarvis's), name (1-80), redirect_uris
+  (1-5), enabled, status approved|pending, origin operator|dcr, created/approved by and at.
+  It reaches the container on every sync (`clients`, `dcr_enabled`) and applies there at
+  once: no restart.
+- Redirects (RFC 8252 §7.3/§8.4): a loopback URI (http on 127.0.0.1, [::1] or localhost,
+  plain path) matches the same scheme, host and path on any port; an https URI matches only
+  itself. No query, fragment or credentials. The code keeps the exact URI used, and /token
+  must repeat it.
+- Only an approved, enabled client exists to /authorize, /token and the token verifier.
+  Codes, refresh families and access tokens carry their client and are refused to any other.
+  A known pending or turned-off client gets a 400 page at /authorize, never a redirect.
+- The sign-in pages name the client and the host:port its sign-in returns to (with a warning
+  for loopback), and their CSP form-action names only that transaction's callback origin.
+- Human-only routes (password as in §8, all audited and notified):
+  POST /mcp/settings/clients {name, client_id, redirect_uris, password} -> 201 + view;
+  PUT /mcp/settings/clients/{id} {name?, redirect_uris?, enabled?, password?} -> view
+  (password for everything but turning a client off; enabled true on a pending client
+  approves it); DELETE /mcp/settings/clients/{id} -> view, no password. Turning a client
+  off or removing it queues revoke_client, which revokes that client's sessions.
+  PUT /mcp/settings {dcr_enabled} (password to turn it on). GET /mcp/settings adds
+  dcr_enabled, mcp_url, clients (Jarvis first, with last_used_at, active_sessions and, for
+  an http://localhost[:port]/callback client, add_command: `claude mcp add --transport http
+  --client-id <id> [--callback-port <port>] intellistock <public base>/mcp`), client_presets
+  (Claude Code: claude-code, http://localhost/callback) and status.sessions[].client_name.
+- Dynamic registration: off by default; while off /register is 404 and the AS metadata has
+  no registration_endpoint. While on, POST /register (the SDK's RegistrationHandler) takes a
+  public client only (token_endpoint_auth_method "none", scope mcp, code + refresh grants,
+  1-5 loopback or https redirects), at most 10 waiting and 10 per hour (429 beyond). The
+  container keeps it pending and reports it on the next sync (`registrations`); the api adds
+  it to the registry as pending (`registrations_received`), audits client_registered and
+  notifies. It cannot sign in until the operator approves it. A name that matches a known
+  client's gets " (self-registered)" appended.
+- No MCP caller can reach any of this: /mcp/settings* is denied on :8012 (§8) and the
+  sync route is service-level and never in the tool schema.

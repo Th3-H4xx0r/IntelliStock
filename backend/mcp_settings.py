@@ -10,6 +10,9 @@ human-only routes in api/mcp_settings_routes.py:
   deployment configured by environment keeps working untouched until someone
   saves a value in the app, which then wins.
 - row "status": the MCP container's last report (POST /internal/mcp/sync).
+- row "clients": the OAuth client registry besides Jarvis (see "the client
+  registry" below), with its own revision, so a registry change never races a
+  settings save.
 
 McpAdminCommands holds what the operator asked the MCP container to do
 (enroll, revoke sessions, clear lockouts). The container owns that state in its
@@ -28,6 +31,18 @@ value, which could turn back on something the operator turned off.
 
 The sign-in rules are imported from mcp_server.config, the module the MCP
 container validates its own settings with, so both apply the same code.
+
+The client registry. Jarvis stays the client the sign-in settings build, and
+the view lists it first. Every other client is a registry entry: name, client
+id, 1 to 5 redirect URIs (loopback ones match any port at sign-in, RFC 8252;
+https ones match exactly), enabled, and status "approved" or "pending". The
+operator adds clients in the app (approved at once, with the password); a
+client that registered itself (RFC 7591, only while dcr_enabled is on, which it
+is not by default) arrives through the container's report as "pending" and
+cannot sign in until the operator approves it, with the password. Turning a
+client off or removing it needs no password and revokes its sessions (a
+revoke_client command). The registry and the switch reach the container with
+every sync and apply there at once, without a restart.
 """
 from __future__ import annotations
 
@@ -58,10 +73,11 @@ SETTINGS_TABLE = "McpSettings"
 COMMANDS_TABLE = "McpAdminCommands"
 SETTINGS_ID = "settings"
 STATUS_ID = "status"
+CLIENTS_ID = "clients"
 
 # The four fields the MCP container is built from (a change restarts it), then the switch and the chatbot expiry.
 SIGNIN_FIELDS = ("public_base", "jarvis_client_id", "jarvis_callback_port", "extra_allowed_hosts")
-STORED_FIELDS = ("enabled",) + SIGNIN_FIELDS + ("chatbot_approval_ttl_min",)
+STORED_FIELDS = ("enabled",) + SIGNIN_FIELDS + ("chatbot_approval_ttl_min", "dcr_enabled")
 # Effective values whose change means a different sign-in server.
 _SIGNIN_EFFECTIVE = ("public_base", "rp_id", "jarvis_client_id", "jarvis_redirect_uri", "extra_allowed_hosts")
 
@@ -77,7 +93,14 @@ ENROLL_TTL_S = signin.ENROLL_TTL_S   # an enrolment link's life, as the MCP cont
 RECENT_COMMANDS = 20
 RESULT_MAX_CHARS = 200
 ENROLL_TOKEN_PREFIX = "mcpen_"   # mcp_server.admin.ENROLL_TOKEN_PREFIX
-COMMAND_KINDS = ("enroll", "revoke_session", "revoke_all", "clear_lockout")
+COMMAND_KINDS = ("enroll", "revoke_session", "revoke_all", "clear_lockout", "revoke_client")
+MAX_CLIENTS = 50              # registry entries besides Jarvis
+MAX_PENDING_CLIENTS = 10      # self-registered clients waiting for approval (mcp_server.clients.MAX_PENDING)
+JARVIS_NAME = "Jarvis"
+CLIENT_PRESETS = (
+    {"key": "claude-code", "name": "Claude Code", "client_id": "claude-code",
+     "redirect_uris": ["http://localhost/callback"]},
+)
 
 SECRETS_DIR_ENV = "MCP_SECRETS_DIR"
 SERVICE_TOKEN_FILE = "service_token"
@@ -101,6 +124,10 @@ class SettingsConflict(Exception):
     """The settings row changed between the read a change was planned on and its save."""
 
 
+class ClientNotFound(LookupError):
+    """No registry client has that id."""
+
+
 class SettingsInvalid(ValueError):
     """A settings change broke a rule; errors lists every problem."""
 
@@ -120,6 +147,7 @@ class Effective:
     jarvis_redirect_uri: str | None
     extra_allowed_hosts: tuple[str, ...]
     chatbot_approval_ttl_min: int | None
+    dcr_enabled: bool = False
     sources: dict = field(default_factory=dict, compare=False)
 
     def signin_payload(self) -> dict:
@@ -215,9 +243,13 @@ def effective(stored: Mapping, env: Mapping[str, str] | None = None) -> Effectiv
     ttl = ttl if ttl is not None and ttl > 0 else None
     sources["chatbot_approval_ttl_min"] = "app" if ttl is not None else "default"
 
+    # Dynamic client registration: the app's value, else off. No environment fallback.
+    dcr_enabled = stored.get("dcr_enabled") is True
+    sources["dcr_enabled"] = "app" if isinstance(stored.get("dcr_enabled"), bool) else "default"
+
     return Effective(enabled=enabled, public_base=public_base, rp_id=rp_id, jarvis_client_id=client_id,
                      jarvis_callback_port=port, jarvis_redirect_uri=redirect_uri, extra_allowed_hosts=extra_hosts,
-                     chatbot_approval_ttl_min=ttl, sources=sources)
+                     chatbot_approval_ttl_min=ttl, dcr_enabled=dcr_enabled, sources=sources)
 
 
 # A request may read the switch from a copy at most CACHE_TTL_S old; the api's
@@ -460,13 +492,16 @@ def _check_public_base(value: object, errors: list[str]) -> str | None:
     return value.strip()
 
 
-def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = None) -> Plan:
+def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = None, *,
+                registry_ids: Sequence[str] = ()) -> Plan:
     """Validate a PUT /mcp/settings body against the saved row; SettingsInvalid listing every problem.
 
     Only the fields present in body change. None clears a field (the
     environment's value applies again); for the chatbot expiry None and 0 both
-    mean "never expire". The password is required when MCP goes from off to on
-    or a sign-in setting in force changes.
+    mean "never expire". The password is required when MCP goes from off to on,
+    dynamic client registration goes from off to on, or a sign-in setting in
+    force changes. Jarvis's client id may not be one a registry client has
+    (registry_ids).
     """
     env = os.environ if env is None else env
     errors: list[str] = []
@@ -514,6 +549,11 @@ def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = 
         else:
             errors.append(f"Chatbot approval expiry must be a whole number of minutes from 0 to {TTL_MAX_MIN} "
                           "(0 or empty: never expire)")
+    if "dcr_enabled" in body:
+        if isinstance(body["dcr_enabled"], bool):
+            changes["dcr_enabled"] = body["dcr_enabled"]
+        else:
+            errors.append("dcr_enabled must be true or false")
     if errors:
         raise SettingsInvalid(errors)
 
@@ -536,6 +576,8 @@ def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = 
             errors.append("The client id in force is not valid: set it here")
         if not all(signin.valid_extra_host(item) for item in after.extra_allowed_hosts):
             errors.append("The extra allowed hosts in force are not valid: set them here")
+    if after.jarvis_client_id != before.jarvis_client_id and after.jarvis_client_id in registry_ids:
+        errors.append("Another MCP client already has that client id")
     if errors:
         raise SettingsInvalid(errors)
     changed = tuple(name for name in _SIGNIN_EFFECTIVE if getattr(before, name) != getattr(after, name))
@@ -543,7 +585,10 @@ def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = 
         changed = ("enabled",) + changed
     if before.chatbot_approval_ttl_min != after.chatbot_approval_ttl_min:
         changed += ("chatbot_approval_ttl_min",)
-    needs_password = (after.enabled and not before.enabled) or any(name in _SIGNIN_EFFECTIVE for name in changed)
+    if before.dcr_enabled != after.dcr_enabled:
+        changed += ("dcr_enabled",)
+    needs_password = ((after.enabled and not before.enabled) or (after.dcr_enabled and not before.dcr_enabled)
+                      or any(name in _SIGNIN_EFFECTIVE for name in changed))
     rev = stored.get("rev") if isinstance(stored.get("rev"), str) else None
     return Plan(stored=new_stored, before=before, after=after, needs_password=needs_password, changed=changed,
                 rev=rev)
@@ -572,6 +617,245 @@ def save(plan: Plan, *, user: Mapping) -> None:
         invalidate_cache()
 
 
+# -- the client registry --------------------------------------------------------------
+
+
+def read_clients() -> tuple[list[dict], str | None]:
+    """(the registry's clients, the row's revision); SettingsUnavailable when it cannot be read."""
+    try:
+        doc = store.get(SETTINGS_TABLE, CLIENTS_ID)
+    except Exception as exc:
+        raise SettingsUnavailable(type(exc).__name__) from None
+    if not isinstance(doc, Mapping):
+        return [], None
+    clients = [dict(item) for item in (doc.get("clients") or []) if isinstance(item, Mapping)]
+    rev = doc.get("rev") if isinstance(doc.get("rev"), str) else None
+    return clients, rev
+
+
+def save_clients(clients: Sequence[Mapping], rev: str | None, *, user: Mapping | None) -> None:
+    """Write the registry over the revision it was read at; SettingsConflict when another save came first."""
+    doc = {"id": CLIENTS_ID, "clients": [dict(item) for item in clients], "updated_at": iso_utc(utc_now()),
+           "updated_by": (user or {}).get("username"), "rev": uuid.uuid4().hex}
+    if store.get(SETTINGS_TABLE, CLIENTS_ID) is None:
+        try:
+            store.insert(SETTINGS_TABLE, {"id": CLIENTS_ID})
+        except Exception:
+            pass                                                 # another save created it first
+    when = P.field("rev").is_null() if rev is None else P.field("rev").eq(rev)
+    if store.replace_if(SETTINGS_TABLE, CLIENTS_ID, when=when, doc=doc) is None:
+        raise SettingsConflict()
+
+
+def _redirect_uris(value: object, errors: list[str]) -> list[str] | None:
+    if (not isinstance(value, list) or not 1 <= len(value) <= signin.MAX_REDIRECT_URIS
+            or not all(isinstance(item, str) for item in value)):
+        errors.append(f"Give 1 to {signin.MAX_REDIRECT_URIS} redirect URIs")
+        return None
+    uris = [signin.canonical_redirect_uri(item) for item in value]
+    if None in uris:
+        errors.append("Each redirect URI must be http://127.0.0.1, http://[::1] or http://localhost (any port), "
+                      "or https://, followed by a plain path, with no query, fragment or credentials")
+        return None
+    return list(dict.fromkeys(uris))
+
+
+def _client_name(value: object, errors: list[str]) -> str | None:
+    name = signin.clean_client_name(value)
+    if name is None:
+        errors.append(f"Name must be 1 to {signin.MAX_CLIENT_NAME_CHARS} characters")
+    return name
+
+
+def plan_client_create(body: Mapping, clients: Sequence[Mapping], eff: Effective, *,
+                       user: Mapping | None = None) -> dict:
+    """The registry entry a POST /mcp/settings/clients body makes (approved and enabled); SettingsInvalid."""
+    errors: list[str] = []
+    unknown = sorted(str(key) for key in body if key not in ("name", "client_id", "redirect_uris"))
+    if unknown:
+        errors.append("Unknown fields: " + ", ".join(unknown[:10]))
+    name = _client_name(body.get("name"), errors)
+    client_id = body.get("client_id")
+    client_id = client_id.strip() if isinstance(client_id, str) else client_id
+    if not signin.valid_registry_client_id(client_id):
+        errors.append("Client id must be 1-64 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit")
+    elif client_id == eff.jarvis_client_id or any(item.get("client_id") == client_id for item in clients):
+        errors.append("Another MCP client already has that client id")
+    uris = _redirect_uris(body.get("redirect_uris"), errors)
+    if len(clients) >= MAX_CLIENTS:
+        errors.append(f"There can be at most {MAX_CLIENTS} clients; remove one first")
+    if errors:
+        raise SettingsInvalid(errors)
+    now = iso_utc(utc_now())
+    username = (user or {}).get("username")
+    return {"client_id": client_id, "name": name, "redirect_uris": uris, "enabled": True, "status": "approved",
+            "origin": "operator", "created_at": now, "created_by": username, "approved_at": now,
+            "approved_by": username}
+
+
+@dataclass(frozen=True)
+class ClientPlan:
+    """A validated change to one registry client."""
+    clients: list
+    before: dict
+    after: dict
+    changed: tuple[str, ...]
+    needs_password: bool
+    revokes_sessions: bool
+
+    @property
+    def approves(self) -> bool:
+        return self.before.get("status") == "pending" and self.after.get("status") == "approved"
+
+
+def _find_client(client_id: object, clients: Sequence[Mapping]) -> int:
+    for index, item in enumerate(clients):
+        if item.get("client_id") == client_id:
+            return index
+    raise ClientNotFound()
+
+
+def plan_client_update(client_id: str, body: Mapping, clients: Sequence[Mapping], *,
+                       user: Mapping | None = None) -> ClientPlan:
+    """Validate a PUT /mcp/settings/clients/{id} body; ClientNotFound or SettingsInvalid.
+
+    enabled true on a pending client approves it. Every change needs the
+    password except turning a client off, which also revokes its sessions.
+    """
+    index = _find_client(client_id, clients)
+    before = dict(clients[index])
+    errors: list[str] = []
+    unknown = sorted(str(key) for key in body if key not in ("name", "redirect_uris", "enabled"))
+    if unknown:
+        errors.append("Unknown fields: " + ", ".join(unknown[:10]))
+    after = dict(before)
+    if "name" in body:
+        after["name"] = _client_name(body["name"], errors)
+    if "redirect_uris" in body:
+        after["redirect_uris"] = _redirect_uris(body["redirect_uris"], errors)
+    if "enabled" in body:
+        if isinstance(body["enabled"], bool):
+            after["enabled"] = body["enabled"]
+        else:
+            errors.append("enabled must be true or false")
+    if errors:
+        raise SettingsInvalid(errors)
+    if after["enabled"] and before.get("status") == "pending":
+        after["status"] = "approved"
+        after["approved_at"] = iso_utc(utc_now())
+        after["approved_by"] = (user or {}).get("username")
+    changed = tuple(name for name in ("name", "redirect_uris", "enabled", "status")
+                    if before.get(name) != after.get(name))
+    raises = any(name in changed for name in ("name", "redirect_uris", "status")) or (
+        "enabled" in changed and after["enabled"])
+    new_clients = [dict(item) for item in clients]
+    new_clients[index] = after
+    return ClientPlan(clients=new_clients, before=before, after=after, changed=changed, needs_password=raises,
+                      revokes_sessions="enabled" in changed and not after["enabled"])
+
+
+def plan_client_remove(client_id: str, clients: Sequence[Mapping]) -> tuple[list, dict]:
+    """(the registry without the client, the removed entry); ClientNotFound."""
+    index = _find_client(client_id, clients)
+    return [dict(item) for position, item in enumerate(clients) if position != index], dict(clients[index])
+
+
+def ingest_registrations(items: object, eff: Effective) -> tuple[list[str], list[dict]]:
+    """Take the container's reported dynamic registrations: (every id it may forget, the entries added).
+
+    Only while dcr_enabled is on, and only up to MAX_PENDING_CLIENTS waiting
+    and MAX_CLIENTS in all; a registration that breaks a rule, names a taken id
+    or arrives while registration is off is acknowledged and dropped. Each one
+    added is pending and disabled until the operator approves it.
+    """
+    reported = [item for item in (items if isinstance(items, list) else [])[:MAX_PENDING_CLIENTS]
+                if isinstance(item, Mapping) and signin.valid_registry_client_id(item.get("client_id"))]
+    if not reported:
+        return [], []
+    received = [item["client_id"] for item in reported]
+    if not eff.dcr_enabled:
+        return received, []
+    for _attempt in range(3):
+        clients, rev = read_clients()
+        known = {item.get("client_id") for item in clients} | {eff.jarvis_client_id}
+        waiting = sum(1 for item in clients if item.get("status") == "pending")
+        added = []
+        for item in reported:
+            errors: list[str] = []
+            uris = _redirect_uris(item.get("redirect_uris"), errors)
+            name = signin.clean_client_name(item.get("name")) or "Unnamed app"
+            if errors or item["client_id"] in known:
+                continue
+            # A self-registered client cannot pass for one the operator knows by name.
+            taken_names = {JARVIS_NAME.lower()} | {str(entry.get("name") or "").lower() for entry in clients + added}
+            if name.lower() in taken_names:
+                name = (name[:signin.MAX_CLIENT_NAME_CHARS - len(" (self-registered)")] + " (self-registered)")
+            if waiting + len(added) >= MAX_PENDING_CLIENTS or len(clients) + len(added) >= MAX_CLIENTS:
+                break
+            registered_at = _unix_iso(item.get("registered_at")) or iso_utc(utc_now())
+            added.append({"client_id": item["client_id"], "name": name, "redirect_uris": uris, "enabled": False,
+                          "status": "pending", "origin": "dcr", "created_at": registered_at, "created_by": None,
+                          "approved_at": None, "approved_by": None})
+            known.add(item["client_id"])
+        if not added:
+            return received, []
+        try:
+            save_clients([*clients, *added], rev, user=None)
+        except SettingsConflict:
+            continue
+        return received, added
+    return [], []                                                # the container reports them again next sync
+
+
+def registry_payload(clients: Sequence[Mapping]) -> list[dict]:
+    """The registry as the container takes it (POST /internal/mcp/sync answer)."""
+    return [{"client_id": item.get("client_id"), "name": item.get("name"),
+             "redirect_uris": list(item.get("redirect_uris") or []), "enabled": item.get("enabled") is True,
+             "status": item.get("status")} for item in clients]
+
+
+def add_command(client_id: str, redirect_uris: Sequence[str], public_base: str | None) -> str | None:
+    """The claude mcp add command for a client with an http://localhost[:port]/callback URI, else None."""
+    if not public_base:
+        return None
+    for uri in redirect_uris:
+        if (isinstance(uri, str) and signin.redirect_is_loopback(uri) and uri.startswith("http://localhost")
+                and uri.endswith("/callback") and uri.count("/") == 3):
+            port = signin.redirect_port_of(uri)
+            callback = f" --callback-port {port}" if port is not None else ""
+            return f"claude mcp add --transport http --client-id {client_id}{callback} intellistock {public_base}/mcp"
+    return None
+
+
+def client_views(clients: Sequence[Mapping], eff: Effective, status: Mapping) -> list[dict]:
+    """The registry as the apps show it: Jarvis first, then each client with its last use and sessions."""
+    last_used = status.get("client_last_used") if isinstance(status.get("client_last_used"), Mapping) else {}
+    sessions: dict = {}
+    for item in status.get("sessions") or []:
+        if isinstance(item, Mapping):
+            sessions[item.get("client_id")] = sessions.get(item.get("client_id"), 0) + 1
+    jarvis = {"client_id": eff.jarvis_client_id, "name": JARVIS_NAME,
+              "redirect_uris": [eff.jarvis_redirect_uri] if eff.jarvis_redirect_uri else [], "enabled": True,
+              "status": "approved", "origin": "builtin", "builtin": True, "loopback_any_port": False,
+              "created_at": None, "created_by": None, "approved_at": None, "approved_by": None}
+    out = []
+    for item in [jarvis, *clients]:
+        uris = list(item.get("redirect_uris") or [])
+        builtin = item is jarvis
+        out.append({
+            "client_id": item.get("client_id"), "name": item.get("name"), "redirect_uris": uris,
+            "enabled": item.get("enabled") is True, "status": item.get("status"),
+            "origin": item.get("origin"), "builtin": builtin,
+            "loopback_any_port": not builtin and any(signin.redirect_is_loopback(uri) for uri in uris),
+            "created_at": item.get("created_at"), "created_by": item.get("created_by"),
+            "approved_at": item.get("approved_at"), "approved_by": item.get("approved_by"),
+            "last_used_at": last_used.get(item.get("client_id")),
+            "active_sessions": sessions.get(item.get("client_id"), 0),
+            "add_command": None if builtin else add_command(item.get("client_id"), uris, eff.public_base),
+        })
+    return out
+
+
 # -- commands for the MCP container -------------------------------------------------
 
 
@@ -583,6 +867,8 @@ def _summary(kind: str, args: Mapping) -> str:
     if kind == "revoke_all":
         user = _clean_text(args.get("username"), 64)
         return f"Revoke every session of {user}" if user else "Revoke every session"
+    if kind == "revoke_client":
+        return f"Revoke every session of client {_clean_text(args.get('client_id'), 64) or '?'}"
     user = _clean_text(args.get("username"), 64)
     return f"Clear the sign-in lockout of {user}" if user else "Clear every sign-in lockout"
 
@@ -720,9 +1006,16 @@ def sanitize_report(report: object) -> dict:
         lockouts.append({"scope": item["scope"],
                          "username": _clean_text(item.get("username"), 128) if item["scope"] == "user" else None,
                          "until": _unix_iso(item.get("until"))})
+    last_used = {}
+    raw_last_used = report.get("client_last_used") if isinstance(report.get("client_last_used"), Mapping) else {}
+    for client_id, at in list(raw_last_used.items())[:100]:
+        stamp = _unix_iso(at)
+        if isinstance(client_id, str) and signin.valid_client_id(client_id) and stamp is not None:
+            last_used[client_id] = stamp
     schema_hash = report.get("schema_hash")
     fingerprint = report.get("fingerprint")
     return {
+        "client_last_used": last_used,
         "enrolled_users": _count(report.get("enrolled_users")),
         "active_sessions": _count(report.get("active_sessions")),
         "sessions": sessions,
@@ -791,6 +1084,10 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
         commands = recent_commands()
     except Exception:
         commands = []
+    clients = client_views(read_clients()[0], eff, status)
+    names = {item["client_id"]: item["name"] for item in clients}
+    sessions = [{**item, "client_name": names.get(item.get("client_id"))} for item in status.get("sessions") or []
+                if isinstance(item, Mapping)]
     return {
         "enabled": eff.enabled,
         "public_base": eff.public_base,
@@ -800,6 +1097,10 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
         "jarvis_redirect_uri": eff.jarvis_redirect_uri,
         "extra_allowed_hosts": list(eff.extra_allowed_hosts),
         "chatbot_approval_ttl_min": eff.chatbot_approval_ttl_min,
+        "dcr_enabled": eff.dcr_enabled,
+        "mcp_url": f"{eff.public_base}/mcp" if eff.public_base else None,
+        "clients": clients,
+        "client_presets": [dict(preset, redirect_uris=list(preset["redirect_uris"])) for preset in CLIENT_PRESETS],
         "sources": dict(eff.sources),
         "secrets": secret_sources(env),
         "status": {
@@ -810,7 +1111,7 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
             "kill_switch": status.get("kill_switch") if reachable else None,
             "enrolled_users": status.get("enrolled_users"),
             "active_sessions": status.get("active_sessions"),
-            "sessions": list(status.get("sessions") or []),
+            "sessions": sessions,
             "lockouts": list(status.get("lockouts") or []),
             "schema_hash": schema_hash,
             "mcp_schema_hash": status.get("schema_hash"),

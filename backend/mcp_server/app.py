@@ -12,8 +12,8 @@ go outside everything:
   health check calls 127.0.0.1). Each distinct rejected Host is logged once,
   with the escape hatch, because tailscale serve can forward a Host that
   differs from MCP_PUBLIC_BASE and every request would otherwise fail silently.
-- DisabledMiddleware answers 503 on /mcp, /authorize, /token, /login* and
-  /enroll* while the admin CLI's kill switch is set, and while MCP is off in
+- DisabledMiddleware answers 503 on /mcp, /authorize, /token, /register,
+  /login* and /enroll* while the admin CLI's kill switch is set, and while MCP is off in
   the operator's app settings or the api has not confirmed it is on
   (settings_sync: no answer, no MCP).
 
@@ -51,6 +51,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from mcp_server.api_client import ApiClient
 from mcp_server.audit import AuditSink
 from mcp_server.authdb import AuthDB
+from mcp_server.clients import ClientRegistry
 from mcp_server.config import SCOPE, Settings
 from mcp_server.enroll import enroll_routes
 from mcp_server.login import login_routes
@@ -73,7 +74,7 @@ SYNC_AT_START_TIMEOUT_S = 12.0
 ENROLLMENT_RETENTION_S = 86_400
 MAX_LOGGED_HOSTS = 256  # distinct rejected Host values logged; a scanner could send endless new ones
 # The kill switch covers every path that signs in, issues a token or runs a tool.
-DISABLED_PATHS = (MCP_PATH, "/authorize", "/token", "/login", "/enroll")
+DISABLED_PATHS = (MCP_PATH, "/authorize", "/token", "/register", "/login", "/enroll")
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,7 @@ class Deps:
     provider: IntelliStockOAuthProvider
     clock: Callable[[], float]
     sync: SettingsSync
+    clients: Optional[ClientRegistry] = None
 
     def disabled(self) -> bool:
         """True while the CLI kill switch is set or the app's settings do not say MCP is on."""
@@ -131,19 +133,20 @@ def build_deps(settings: Settings, *, clock: Callable[[], float] = time.time,
     throttle = LoginThrottle(db, clock=clock, on_lockout=on_lockout)
     registry = ToolRegistry(api)
     watcher = SchemaWatcher(api, registry.load, poll_s=settings.schema_poll_s)
+    clients = ClientRegistry(settings, db, clock=clock)
 
     def schema_hash() -> Optional[str]:
         return None if watcher.current is None else watcher.current.schema_hash
 
     sync = SettingsSync(api, base_env=base_env, settings=settings, clock=clock,
                         on_restart=on_restart, db=db, sessions=sessions, throttle=throttle, audit=audit,
-                        schema_hash=schema_hash, initial=initial_sync)
+                        schema_hash=schema_hash, initial=initial_sync, registry=clients)
 
     def disabled() -> bool:
         return db.get_flag(DISABLED_FLAG) or not sync.enabled_now()
 
     verifier = McpTokenVerifier(keyring, settings, clock=clock, session_active=sessions.is_active,
-                                disabled=disabled)
+                                disabled=disabled, client_active=clients.is_active)
     return Deps(
         settings=settings,
         db=db,
@@ -158,9 +161,11 @@ def build_deps(settings: Settings, *, clock: Callable[[], float] = time.time,
         api=api,
         registry=registry,
         watcher=watcher,
-        provider=IntelliStockOAuthProvider(settings, db, sessions, verifier, clock=clock, disabled=disabled),
+        provider=IntelliStockOAuthProvider(settings, db, sessions, verifier, clock=clock, disabled=disabled,
+                                           registry=clients),
         clock=clock,
         sync=sync,
+        clients=clients,
     )
 
 
@@ -227,6 +232,7 @@ async def housekeeping(deps: Deps) -> None:
         ("throttle", deps.throttle.purge),
         ("enrollments", lambda: _purge_enrollments(deps)),
         ("audit events", deps.audit.purge),
+        ("client registrations", deps.provider.registry.purge),
     )
     for name, step in steps:
         try:

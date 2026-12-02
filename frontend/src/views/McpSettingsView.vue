@@ -11,7 +11,7 @@ import McpSettingsCard from '../components/mcp/McpSettingsCard.vue'
         <div class="min-w-0">
           <h1 class="ui-page-title">MCP (Jarvis)</h1>
           <p class="ui-page-sub">
-            Let your Jarvis agent use IntelliStock through the MCP server. Changes here need no redeploy
+            Let Jarvis and other AI apps use IntelliStock through the MCP server. Changes here need no redeploy
           </p>
         </div>
       </header>

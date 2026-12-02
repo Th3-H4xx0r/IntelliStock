@@ -1,6 +1,7 @@
-// Pure logic for the MCP (Jarvis) settings row (components/mcp/McpSettingsCard.vue):
-// the one-line status, the settings draft and the PUT body built from it,
-// which changes need the operator's password, and readable error messages.
+// Pure logic for the MCP (Jarvis) settings row (components/mcp/McpSettingsCard.vue)
+// and its clients (components/mcp/McpClientsSection.vue): the one-line status,
+// the settings draft and the PUT body built from it, the client form and its
+// bodies, which changes need the operator's password, and readable error messages.
 // The API never returns a secret, and nothing here keeps a password or an
 // enrollment link. Requests live in composables/useMcpSettingsApi.js.
 
@@ -260,10 +261,13 @@ function has(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj || {}, key)
 }
 
-/** True when a PUT body needs the password: it turns MCP on, or changes a restart field. */
+/**
+ * True when a PUT body needs the password: it turns MCP on, turns on "Let apps
+ * register themselves" (dcr_enabled), or changes a restart field.
+ */
 export function needsPassword(changes) {
   if (!changes) return false
-  if (changes.enabled === true) return true
+  if (changes.enabled === true || changes.dcr_enabled === true) return true
   return RESTART_FIELDS.some(k => has(changes, k))
 }
 
@@ -391,6 +395,208 @@ export function deviceState(device, nowMs = Date.now()) {
   const t = Date.parse(String(device?.active_at || ''))
   if (!Number.isFinite(t)) return 'Not active'
   return t <= nowMs ? 'Active' : 'Active from ' + fmtWhen(device.active_at)
+}
+
+// ── Clients (the apps that may sign in) ──────────────────────────────────────
+
+/** Limits from the API contract. The server checks again (400). */
+export const CLIENT_NAME_MAX = 80
+export const REDIRECT_URIS_MAX = 5
+export const REDIRECT_URI_MAX_LEN = 512
+
+// A registry client id starts with a letter or digit (Jarvis's own id need not).
+const REGISTRY_CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const LOOPBACK_HOSTS = ['127.0.0.1', '[::1]', 'localhost']
+const HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/
+const URI_PATH_RE = /^\/[A-Za-z0-9._~/-]*$/
+
+/** The clients in a GET /mcp/settings payload, in the server's order (Jarvis first). */
+export function clientList(settings) {
+  return Array.isArray(settings?.clients) ? settings.clients.filter(c => c && typeof c === 'object') : []
+}
+
+/** A client's name, else its client id. */
+export function clientName(client) {
+  return String(client?.name || client?.client_id || 'Unnamed app')
+}
+
+/** A client's state in words: "Waiting for approval", "On" or "Off". */
+export function clientStatusLabel(client) {
+  if (client?.status === 'pending') return 'Waiting for approval'
+  return client?.enabled === false ? 'Off' : 'On'
+}
+
+/** A client's status dot: warn while it waits for approval, live when on, off when off. */
+export function clientDot(client) {
+  if (client?.status === 'pending') return 'ui-dot-warn'
+  return client?.enabled === false ? 'ui-dot-off' : 'ui-dot-live'
+}
+
+/** Where a client came from: "Built in", "Added by pranav" ("Added in the app"), or "Registered itself". */
+export function clientOriginLabel(client) {
+  if (client?.builtin || client?.origin === 'builtin') return 'Built in'
+  if (client?.origin === 'dcr') return 'Registered itself'
+  return client?.created_by ? 'Added by ' + client.created_by : 'Added in the app'
+}
+
+/** The line under a client's name: where it came from, its sessions and its last use. */
+export function clientMeta(client, nowMs = Date.now()) {
+  const parts = [clientOriginLabel(client)]
+  if (typeof client?.active_sessions === 'number') parts.push(plural(client.active_sessions, 'session', 'sessions'))
+  parts.push(client?.last_used_at ? 'used ' + ago(client.last_used_at, nowMs) : 'not used yet')
+  return parts.join(' · ')
+}
+
+/**
+ * What the app can do with a client: nothing for the built-in Jarvis (it is
+ * edited through the sign-in settings); otherwise 'approve' while it waits for
+ * approval, else 'on' or 'off', then 'edit' and 'remove'.
+ */
+export function clientActions(client) {
+  if (!client || client.builtin) return []
+  const first = client.status === 'pending' ? 'approve' : client.enabled === false ? 'on' : 'off'
+  return [first, 'edit', 'remove']
+}
+
+/** "Approve" for a client waiting for approval, else "Turn on". */
+export function clientOnLabel(client) {
+  return client?.status === 'pending' ? 'Approve' : 'Turn on'
+}
+
+/** A session's app: its name from the registry, else its client id. */
+export function sessionClientName(session) {
+  const name = String(session?.client_name ?? '').trim()
+  if (name) return name
+  return String(session?.client_id ?? '').trim() || 'Unknown app'
+}
+
+/** A client form draft (strings; redirect URIs one per line) from a client, a preset, or nothing. */
+export function clientDraft(src) {
+  const uris = Array.isArray(src?.redirect_uris) ? src.redirect_uris : []
+  return {
+    name: src?.name == null ? '' : String(src.name),
+    client_id: src?.client_id == null ? '' : String(src.client_id),
+    redirect_uris: uris.map(String).join('\n'),
+  }
+}
+
+/** The redirect URIs in a field, one per line (spaces and commas also split), without blanks or repeats. */
+export function parseRedirectUris(text) {
+  return parseHosts(text)
+}
+
+function clientNameIssue(value) {
+  const s = String(value ?? '').trim()
+  if (!s) return 'Enter a name'
+  if (s.length > CLIENT_NAME_MAX) return 'At most ' + CLIENT_NAME_MAX + ' characters'
+  return ''
+}
+
+function registryClientIdIssue(value, clients) {
+  const s = String(value ?? '').trim()
+  if (!s) return 'Enter a client id'
+  if (!REGISTRY_CLIENT_ID_RE.test(s)) return '1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit'
+  const same = (clients || []).find(c => c && String(c.client_id ?? '') === s)
+  if (same) return same.builtin ? 'Jarvis uses this client id' : 'Another app uses this client id'
+  return ''
+}
+
+/**
+ * The problem with one redirect URI, '' when it fits the rules: http:// on
+ * 127.0.0.1, [::1] or localhost (any port matches at sign-in), or https://
+ * host, then a path of letters, digits and . _ ~ / -, with no query, fragment
+ * or user:pass@. The server checks again.
+ */
+export function redirectUriIssue(uri) {
+  const s = String(uri ?? '').trim()
+  if (!s) return 'Enter a redirect URI'
+  if (s.length > REDIRECT_URI_MAX_LEN) return 'At most ' + REDIRECT_URI_MAX_LEN + ' characters'
+  const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)(.*)$/.exec(s)
+  if (!m || (m[1] !== 'http' && m[1] !== 'https')) return 'Start with https://, or http://localhost'
+  const [, scheme, authority, rest] = m
+  if (/[?#]/.test(rest)) return 'No query (?) or fragment (#)'
+  if (authority.includes('@')) return 'No user:pass@ part'
+  const a = /^(\[[^\]]*\]|[^:]*)(?::(.*))?$/.exec(authority)
+  const host = a ? a[1] : ''
+  const port = a ? a[2] : undefined
+  if (port !== undefined && (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535)) return 'Port from 1 to 65535'
+  if (scheme === 'http') {
+    if (!LOOPBACK_HOSTS.includes(host)) return 'http:// works only with localhost, 127.0.0.1 or [::1]. Use https://'
+  } else if (!HOST_RE.test(host)) {
+    return 'Add a valid host name'
+  }
+  if (!rest.startsWith('/')) return 'Add a path, like /callback'
+  if (!URI_PATH_RE.test(rest)) return 'The path can use only letters, digits and . _ ~ / -'
+  return ''
+}
+
+/** The first problem with a redirect URIs field (1 to 5 URIs), '' when fine. */
+export function redirectUrisIssue(text) {
+  const uris = parseRedirectUris(text)
+  if (!uris.length) return 'Enter a redirect URI'
+  if (uris.length > REDIRECT_URIS_MAX) return 'At most ' + REDIRECT_URIS_MAX + ' redirect URIs'
+  for (const u of uris) {
+    const issue = redirectUriIssue(u)
+    if (issue) return uris.length > 1 ? u + ': ' + issue : issue
+  }
+  return ''
+}
+
+/**
+ * Per-field problems with a client form, '' when fine. A new client's id is
+ * checked against every client, Jarvis included; an edit can't change the id.
+ */
+export function clientIssues(form, clients, { isNew = true } = {}) {
+  return {
+    name: clientNameIssue(form?.name),
+    client_id: isNew ? registryClientIdIssue(form?.client_id, clients) : '',
+    redirect_uris: redirectUrisIssue(form?.redirect_uris),
+  }
+}
+
+/** The POST /mcp/settings/clients body. A preset only fills the form: no preset key is sent. */
+export function newClientBody(form, password) {
+  return {
+    name: String(form?.name ?? '').trim(),
+    client_id: String(form?.client_id ?? '').trim(),
+    redirect_uris: parseRedirectUris(form?.redirect_uris),
+    password,
+  }
+}
+
+/** Only the name and redirect URIs a client form changed: the PUT body before the password. */
+export function clientChanges(form, client) {
+  const out = {}
+  const name = String(form?.name ?? '').trim()
+  if (name !== String(client?.name ?? '').trim()) out.name = name
+  const uris = parseRedirectUris(form?.redirect_uris)
+  if (!sameValue(uris, Array.isArray(client?.redirect_uris) ? client.redirect_uris : [])) out.redirect_uris = uris
+  return out
+}
+
+/**
+ * True when a PUT /mcp/settings/clients/{client_id} body needs the password:
+ * every change does, except one whose only change is turning the client off.
+ */
+export function clientNeedsPassword(changes) {
+  const keys = Object.keys(changes || {}).filter(k => k !== 'password')
+  if (!keys.length) return false
+  return !(keys.length === 1 && changes.enabled === false)
+}
+
+/** The PUT body that approves a waiting client, or turns one back on. Needs the password. */
+export function clientOnBody(password) {
+  return { enabled: true, password }
+}
+
+/** The PUT body that turns a client off. Its sessions end. No password. */
+export function clientOffBody() {
+  return { enabled: false }
+}
+
+/** The PUT /mcp/settings body for "Let apps register themselves". Turning it on needs the password. */
+export function dcrBody(on, password) {
+  return on ? { dcr_enabled: true, password } : { dcr_enabled: false }
 }
 
 // ── Polling after an action ──────────────────────────────────────────────────

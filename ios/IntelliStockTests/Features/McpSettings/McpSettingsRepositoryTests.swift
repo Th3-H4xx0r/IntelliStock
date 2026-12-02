@@ -83,6 +83,70 @@ struct McpSettingsRepositoryTests {
         #expect(stub.last?.bodyBytes == #"{"username":"pranav","password":"pw"}"#)
     }
 
+    // MARK: Clients
+
+    @Test func addClientPostsTheFormAndPassword() async throws {
+        let stub = DataStub(status: 201, json: McpFixtures.fullText)
+        let new = McpNewClient(name: "Claude Code", clientId: "claude-code", redirectUris: ["http://localhost/callback"])
+        let s = try await McpSettingsRepository(client: stub.client).addClient(new, password: "pw")
+        let r = try #require(stub.last)
+        #expect(r.method == "POST" && r.path == "/mcp/settings/clients")
+        #expect(r.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        #expect(r.bodyBytes == #"{"name":"Claude Code","client_id":"claude-code","redirect_uris":["http://localhost/callback"],"password":"pw"}"#)
+        #expect(s == McpFixtures.settings())
+    }
+
+    @Test func updateClientPutsOnlyTheChange() async throws {
+        let stub = DataStub(json: McpFixtures.fullText)
+        let repo = McpSettingsRepository(client: stub.client)
+        let s = try await repo.updateClient("dcr_7f3a9c", McpClientChange(enabled: true), password: "pw")
+        #expect(stub.last?.method == "PUT" && stub.last?.path == "/mcp/settings/clients/dcr_7f3a9c")
+        #expect(stub.last?.bodyBytes == #"{"enabled":true,"password":"pw"}"#)
+        #expect(s.clients.count == 3)
+        _ = try await repo.updateClient("claude-code", McpClientChange(name: "Claude", redirectUris: ["http://localhost/cb"]), password: "pw")
+        #expect(stub.last?.bodyBytes == #"{"name":"Claude","redirect_uris":["http://localhost/cb"],"password":"pw"}"#)
+    }
+
+    @Test func turningAClientOffNeverSendsThePassword() async throws {
+        let stub = DataStub(json: McpFixtures.fullText)
+        _ = try await McpSettingsRepository(client: stub.client).updateClient("claude-code", McpClientChange(enabled: false), password: "typed anyway")
+        #expect(stub.last?.bodyBytes == #"{"enabled":false}"#)
+    }
+
+    @Test func removeClientDeletesWithoutABody() async throws {
+        let stub = DataStub(json: McpFixtures.fullText)
+        let s = try await McpSettingsRepository(client: stub.client).removeClient("claude-code")
+        #expect(stub.last?.method == "DELETE" && stub.last?.path == "/mcp/settings/clients/claude-code")
+        #expect(stub.last?.bodyBytes == "" && stub.last?.queryPairs.isEmpty == true)
+        #expect(s.supportsClients)
+    }
+
+    @Test func aClientIdIsOnePathSegment() async throws {
+        let stub = DataStub(json: McpFixtures.fullText)
+        _ = try await McpSettingsRepository(client: stub.client).removeClient("a/b c")
+        #expect(stub.last?.url?.absoluteString.hasSuffix("/mcp/settings/clients/a%2Fb%20c") == true)
+    }
+
+    @Test func clientAnswersThatAreNotSettingsAreUnexpected() async {
+        let stub = DataStub(json: "[]")
+        let repo = McpSettingsRepository(client: stub.client)
+        let new = McpNewClient(name: "a", clientId: "a", redirectUris: ["http://localhost/cb"])
+        await #expect(throws: kMcpUnexpectedResponse) { _ = try await repo.addClient(new, password: "pw") }
+        await #expect(throws: kMcpUnexpectedResponse) { _ = try await repo.updateClient("a", McpClientChange(enabled: false), password: nil) }
+        await #expect(throws: kMcpUnexpectedResponse) { _ = try await repo.removeClient("a") }
+    }
+
+    @Test func aRejectedClientListsEveryProblem() async throws {
+        let stub = DataStub(status: 400, json: #"{"detail": "client_id is already in use", "errors": ["client_id is already in use", "redirect_uris[0] must be a loopback or https URI"]}"#)
+        let new = McpNewClient(name: "Claude Code", clientId: "claude-code", redirectUris: ["http://localhost/callback"])
+        do {
+            _ = try await McpSettingsRepository(client: stub.client).addClient(new, password: "pw")
+            Issue.record("expected a 400")
+        } catch {
+            #expect(McpFailure(error).lines == ["client_id is already in use", "redirect_uris[0] must be a loopback or https URI"])
+        }
+    }
+
     // MARK: Errors
 
     private func failure(status: Int, json: String, headers: [String: String] = [:]) async -> McpFailure? {

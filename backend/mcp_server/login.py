@@ -15,7 +15,11 @@ own pages (Origin is exactly the public origin, otherwise 403). The steps:
    /login/passkey/options, then POST /login/passkey) and a TOTP form (POST
    /login/totp). These endpoints answer 400 before the password step.
 3. A verified passkey or code completes the transaction: complete_login mints
-   the code, and the browser goes to Jarvis's callback with it and the state.
+   the code, and the browser goes to the client's callback with it and the state.
+
+Both forms say which client is asking and where the sign-in goes back to
+(pages.client_html), and every response about a transaction carries a CSP
+whose form-action names that transaction's callback origin only.
 
 Every failed step (password, passkey or TOTP) counts against the username in
 LoginThrottle and against the transaction, which its fifth failure deletes. A
@@ -60,12 +64,14 @@ from mcp_server.config import LOGIN_TXN_TTL_S
 from mcp_server.oauth_provider import MAX_BODY_BYTES, LoginTxn
 from mcp_server.pages import (
     WebDeps,
+    client_html,
     cookie_header,
     cookie_matches,
     login_password_html,
     login_second_factor_html,
     message_html,
     origin_allowed,
+    redirect_origin_of,
     render_page,
     security_headers,
 )
@@ -163,9 +169,9 @@ class _LoginPages:
         if cookie is None and not cookie_matches(request, LOGIN_COOKIE, txn.cookie_hash):
             return self._error_page(400, OTHER_BROWSER)
         if txn.stage == "second_factor":
-            response = self._redirect(_second_factor_url(txn_id))
+            response = self._redirect(_second_factor_url(txn_id), txn)
         else:
-            response = self._page(SIGN_IN_TITLE, login_password_html(txn_id))
+            response = self._page(SIGN_IN_TITLE, login_password_html(txn_id, client=self._client(txn)), txn=txn)
         if cookie is not None:
             response.headers.append("set-cookie", cookie_header(LOGIN_COOKIE, cookie, path=LOGIN_PATH,
                                                                 max_age=LOGIN_TXN_TTL_S))
@@ -179,8 +185,8 @@ class _LoginPages:
         txn_id, username, password = (_field(form, name) for name in ("txn", "username", "password"))
         try:
             self._txn(request, txn_id, "password")
-            async with self._turn(request, txn_id, "password", username):
-                return await self._check_password(txn_id, username, password)
+            async with self._turn(request, txn_id, "password", username) as txn:
+                return await self._check_password(txn_id, txn, username, password)
         except _Refused as refused:
             return self._error_page(refused.status, refused.message)
 
@@ -191,7 +197,8 @@ class _LoginPages:
             txn = self._txn(request, txn_id, "second_factor")
         except _Refused as refused:
             return self._error_page(refused.status, refused.message)
-        return self._page(SECOND_FACTOR_TITLE, login_second_factor_html(txn_id, txn.username))
+        return self._page(SECOND_FACTOR_TITLE, login_second_factor_html(txn_id, txn.username, client=self._client(txn)),
+                          txn=txn)
 
     async def passkey_options(self, request: Request) -> Response:
         """POST /login/passkey/options {txn}: assertion options; their challenge is kept on the transaction."""
@@ -204,7 +211,8 @@ class _LoginPages:
             return self._json({"error": refused.message}, refused.status)
         options, challenge = self._deps.passkeys.authentication_options(txn.user_id)
         self._deps.provider.update_txn(txn_id, webauthn_challenge=challenge)
-        return Response(options, media_type="application/json", headers=security_headers(self._settings))
+        return Response(options, media_type="application/json",
+                        headers=security_headers(self._settings, redirect_origin=redirect_origin_of(txn.redirect_uri)))
 
     async def passkey(self, request: Request) -> Response:
         """POST /login/passkey {txn, credential}: {"redirect": Jarvis's callback with the code} on success."""
@@ -221,11 +229,11 @@ class _LoginPages:
                 challenge = self._spend_challenge(txn)
                 if (challenge is not None and isinstance(credential, dict)
                         and self._deps.passkeys.verify_authentication(txn.user_id, credential, challenge)):
-                    return self._json({"redirect": self._complete(request, txn_id, txn, "passkey")})
+                    return self._json({"redirect": self._complete(request, txn_id, txn, "passkey")}, txn=txn)
                 self._second_factor_failed(txn_id, txn, "passkey")
         except _Refused as refused:
             return self._json({"error": refused.message}, refused.status)
-        return self._json({"error": FAILED}, 401)
+        return self._json({"error": FAILED}, 401, txn=txn)
 
     async def totp(self, request: Request) -> Response:
         """POST /login/totp (txn, code): a 303 to Jarvis's callback with the code on success."""
@@ -238,13 +246,14 @@ class _LoginPages:
             txn = self._txn(request, txn_id, "second_factor")
             async with self._turn(request, txn_id, "second_factor", txn.username) as txn:
                 if self._deps.totp.verify_and_consume(txn.user_id, code):
-                    return self._redirect(self._complete(request, txn_id, txn, "totp"))
+                    return self._redirect(self._complete(request, txn_id, txn, "totp"), txn)
                 alive = self._second_factor_failed(txn_id, txn, "totp")
         except _Refused as refused:
             return self._error_page(refused.status, refused.message)
         if alive:
-            return self._page(SECOND_FACTOR_TITLE, login_second_factor_html(txn_id, txn.username, error=FAILED), 401)
-        return self._page(SECOND_FACTOR_TITLE, message_html(FAILED, error=True), 401)
+            return self._page(SECOND_FACTOR_TITLE, login_second_factor_html(txn_id, txn.username, error=FAILED,
+                                                                            client=self._client(txn)), 401, txn=txn)
+        return self._page(SECOND_FACTOR_TITLE, message_html(FAILED, error=True), 401, txn=txn)
 
     # --- Steps -----------------------------------------------------------------------------------
 
@@ -274,7 +283,7 @@ class _LoginPages:
                 raise _Refused(400, EXPIRED)
             yield txn
 
-    async def _check_password(self, txn_id: str, username: str, password: str) -> Response:
+    async def _check_password(self, txn_id: str, txn: LoginTxn, username: str, password: str) -> Response:
         """The password step, inside the username's turn with its attempt reserved."""
         if username and password:
             check = await self._deps.api.verify_password(username, password)
@@ -290,14 +299,15 @@ class _LoginPages:
             self._deps.provider.settle_attempt(txn_id, failed=False)
             self._deps.provider.update_txn(txn_id, stage="second_factor", user_id=check.user_id,
                                            username=check.username)
-            return self._redirect(_second_factor_url(txn_id))
+            return self._redirect(_second_factor_url(txn_id), txn)
         self._deps.throttle.record_failure(username, "password")
         alive = self._deps.provider.settle_attempt(txn_id, failed=True)
         self._deps.audit.record("login_failed", username=username,
                                 reason="not_enrolled" if check.outcome == "ok" else "invalid")
         if alive:
-            return self._page(SIGN_IN_TITLE, login_password_html(txn_id, username=username, error=FAILED), 401)
-        return self._page(SIGN_IN_TITLE, message_html(FAILED, error=True), 401)
+            return self._page(SIGN_IN_TITLE, login_password_html(txn_id, username=username, error=FAILED,
+                                                                 client=self._client(txn)), 401, txn=txn)
+        return self._page(SIGN_IN_TITLE, message_html(FAILED, error=True), 401, txn=txn)
 
     def _check_lockout(self, username: str) -> None:
         seconds = self._deps.throttle.check(username)
@@ -327,7 +337,7 @@ class _LoginPages:
         return self._deps.provider.settle_attempt(txn_id, failed=True)
 
     def _complete(self, request: Request, txn_id: str, txn: LoginTxn, method: str) -> str:
-        """Trade the transaction for a code: Jarvis's callback URL. _Refused (400) if it ran out meanwhile."""
+        """Trade the transaction for a code: the client's callback URL. _Refused (400) if it ran out meanwhile."""
         try:
             redirect = self._deps.provider.complete_login(txn_id, txn.user_id)
         except LookupError:
@@ -351,17 +361,26 @@ class _LoginPages:
             raise _Refused(400, BAD_REQUEST)
         return body
 
-    def _page(self, title: str, body_html: str, status: int = 200) -> Response:
-        return render_page(self._settings, title, body_html, status=status)
+    def _client(self, txn: LoginTxn) -> str:
+        """The page's line about which client is asking and where its sign-in goes back to."""
+        return client_html(self._deps.provider.client_name(txn.client_id), txn.redirect_uri)
+
+    def _headers(self, txn: Optional[LoginTxn]) -> Dict[str, str]:
+        return security_headers(self._settings,
+                                redirect_origin=None if txn is None else redirect_origin_of(txn.redirect_uri))
+
+    def _page(self, title: str, body_html: str, status: int = 200, *, txn: Optional[LoginTxn] = None) -> Response:
+        return render_page(self._settings, title, body_html, status=status,
+                           redirect_origin=None if txn is None else redirect_origin_of(txn.redirect_uri))
 
     def _error_page(self, status: int, message: str) -> Response:
         return self._page(SIGN_IN_TITLE, message_html(message, error=True), status)
 
-    def _json(self, body: dict, status: int = 200) -> Response:
-        return JSONResponse(body, status_code=status, headers=security_headers(self._settings))
+    def _json(self, body: dict, status: int = 200, *, txn: Optional[LoginTxn] = None) -> Response:
+        return JSONResponse(body, status_code=status, headers=self._headers(txn))
 
-    def _redirect(self, url: str) -> Response:
-        return RedirectResponse(url, status_code=303, headers=security_headers(self._settings))
+    def _redirect(self, url: str, txn: Optional[LoginTxn] = None) -> Response:
+        return RedirectResponse(url, status_code=303, headers=self._headers(txn))
 
 
 def _limited(endpoint: Callable[[Request], Awaitable[Response]]) -> ASGIApp:

@@ -57,6 +57,8 @@ OUTCOMES = frozenset({
     # The operator's MCP settings (api/mcp_settings_routes.py).
     "settings_changed", "settings_refused", "settings_password_failed", "settings_limited",
     "enrollment_link_created", "admin_command_queued", "admin_command_done", "admin_command_failed",
+    # The OAuth client registry (the same routes, and the container's dynamic registrations on its sync).
+    "client_created", "client_updated", "client_removed", "client_registered",
 })
 
 

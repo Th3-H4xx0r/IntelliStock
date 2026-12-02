@@ -215,10 +215,12 @@ Networks: mcp_net only (it cannot reach Postgres, Neo4j or RethinkDB).
 - Metadata: /.well-known/oauth-authorization-server and
   /.well-known/oauth-protected-resource/mcp (RFC 9728); 401s carry
   WWW-Authenticate with resource_metadata.
-- Clients: dynamic registration off. Jarvis is pre-registered as a public client with
+- Clients: Jarvis is pre-registered as a public client with
   one exact redirect URI (http://127.0.0.1:<fixed port>/callback, matching Jarvis's
   oauth.redirect_port). PKCE S256 required; resource indicator (RFC 8707) required and
-  must equal the canonical /mcp URL.
+  must equal the canonical /mcp URL. Since 2026-12-02 other public clients (Claude Code
+  first) come from a registry the operator keeps in the app, and dynamic registration
+  can be turned on there, each new client waiting for approval: contract §9.
 - Login: IntelliStock username + password, verified by the API over the MCP listener
   (POST /internal/mcp/verify-password, existing bcrypt + limiter), then a passkey
   assertion (WebAuthn, user verification required, RP ID = server7's tailnet name), or

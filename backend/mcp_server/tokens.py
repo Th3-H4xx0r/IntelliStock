@@ -108,8 +108,8 @@ class AccessTokenIssuer:
         self._settings = settings
         self._clock = clock
 
-    def issue(self, *, user_id: str, family_id: str) -> tuple[str, int]:
-        """(jwt, exp): a token for user_id bound to the refresh family family_id."""
+    def issue(self, *, user_id: str, family_id: str, client_id: Optional[str] = None) -> tuple[str, int]:
+        """(jwt, exp): a token for user_id bound to the refresh family family_id and its client (default Jarvis)."""
         kid, private = self._keyring.current()
         iat = int(self._clock())
         exp = iat + ACCESS_TOKEN_TTL_S
@@ -117,7 +117,7 @@ class AccessTokenIssuer:
             "iss": self._settings.issuer,
             "aud": self._settings.resource_url,
             "sub": user_id,
-            "client_id": self._settings.jarvis_client_id,
+            "client_id": client_id or self._settings.jarvis_client_id,
             "sid": family_id,
             "scope": SCOPE,
             "iat": iat,
@@ -141,12 +141,16 @@ class McpTokenVerifier:
     """The resource server's check on every /mcp bearer token (mcp.server.auth.provider.TokenVerifier)."""
 
     def __init__(self, keyring: SigningKeyring, settings: Settings, *, clock,
-                 session_active: Callable[[str], bool], disabled: Callable[[], bool]) -> None:
+                 session_active: Callable[[str], bool], disabled: Callable[[], bool],
+                 client_active: Optional[Callable[[str], bool]] = None) -> None:
         self._keyring = keyring
         self._settings = settings
         self._clock = clock
         self._session_active = session_active
         self._disabled = disabled
+        # Whether a token's client may still be served: Jarvis, or an approved, enabled registry client
+        # (mcp_server.clients.ClientRegistry.is_active). Without one, Jarvis only.
+        self._client_active = client_active or (lambda client_id: client_id == settings.jarvis_client_id)
 
     def verify(self, token: str) -> Optional[VerifiedToken]:
         """The token's identity if every check passes; None for any failure, whatever it was."""
@@ -179,7 +183,7 @@ class McpTokenVerifier:
         now = self._clock()
         iat, exp, sid = claims["iat"], claims["exp"], claims["sid"]
         if not (header.get("typ") == TOKEN_TYPE
-                and claims["client_id"] == self._settings.jarvis_client_id
+                and isinstance(claims["client_id"], str) and self._client_active(claims["client_id"])
                 and claims.get("scope") == SCOPE
                 and _is_whole_number(iat) and _is_whole_number(exp)
                 and iat <= now + CLOCK_SKEW_S

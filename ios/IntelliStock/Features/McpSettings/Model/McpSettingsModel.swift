@@ -11,14 +11,22 @@ nonisolated enum McpPrompt: Hashable, Sendable, Identifiable {
     case enroll
     /// One user's lockout, or (nil) every lockout.
     case clearLockouts(username: String?)
+    /// Adding a client; the form starts from the preset when there is one.
+    case addClient(McpClientPreset?)
+    /// Changing a client's name or redirect URIs.
+    case editClient(McpClient)
+    /// Approving a pending client, or turning a client back on.
+    case enableClient(McpClient)
+    /// Letting apps register themselves.
+    case allowRegistration
 
     var id: Self { self }
 }
 
 /// Settings › Security › MCP (Jarvis): the on/off switch, the settings form,
 /// the status the API and the MCP container report, and the actions
-/// (enrollment links, sessions, lockouts). The approval devices come from the
-/// shared `ApprovalDevicesModel`.
+/// (clients, enrollment links, sessions, lockouts). The approval devices come
+/// from the shared `ApprovalDevicesModel`.
 ///
 /// After anything the MCP container has to apply (a command, a settings
 /// change), the settings are read again every 2 s, up to 8 times, until the
@@ -40,6 +48,8 @@ final class McpSettingsModel {
     private(set) var saving = false
     /// Session ids with a revoke in flight; `allSessionsKey` for revoke all.
     private(set) var revoking: Set<String> = []
+    /// Client ids with a change in flight; `newClientKey` while one is added.
+    private(set) var clientsBusy: Set<String> = []
     /// The settings form's last failure (a save that needed no password).
     var formFailure: McpFailure?
     /// Reading again after an action.
@@ -48,6 +58,7 @@ final class McpSettingsModel {
     let devices: ApprovalDevicesModel
 
     static let allSessionsKey = "*all*"
+    static let newClientKey = "*new*"
 
     @ObservationIgnored private let repository: () -> any McpSettingsSource
     @ObservationIgnored private let sleep: PollingSleep
@@ -237,6 +248,69 @@ final class McpSettingsModel {
         startFollowUp(command.map { .command($0.id) } ?? .commands)
     }
 
+    // MARK: Clients
+
+    /// Adds the client in `draft` with the password. Nil when it worked.
+    func addClient(_ draft: McpClientDraft, password: String) async -> McpFailure? {
+        switch draft.newClient(in: settings.value) {
+        case .failure(let failure): return failure
+        case .success(let client):
+            return await changeClient(Self.newClientKey) { try await $0.addClient(client, password: password) }
+        }
+    }
+
+    /// Saves the name and redirect URIs in `draft` to `client`, with the password. Nil when it worked.
+    func updateClient(_ client: McpClient, draft: McpClientDraft, password: String) async -> McpFailure? {
+        switch draft.change(from: client, in: settings.value) {
+        case .failure(let failure): return failure
+        case .success(let change) where change.isEmpty: return McpFailure(message: "Nothing changed.")
+        case .success(let change):
+            return await changeClient(client.clientId) { try await $0.updateClient(client.clientId, change, password: password) }
+        }
+    }
+
+    /// Approves a pending client, or turns one back on; needs the password. Nil when it worked.
+    func enableClient(_ clientId: String, password: String) async -> McpFailure? {
+        await changeClient(clientId) { try await $0.updateClient(clientId, McpClientChange(enabled: true), password: password) }
+    }
+
+    /// Turns a client off and ends its sessions; no password. Throws the failure.
+    func turnOffClient(_ clientId: String) async throws {
+        if let failure = await changeClient(clientId, { try await $0.updateClient(clientId, McpClientChange(enabled: false), password: nil) }) {
+            throw failure
+        }
+    }
+
+    /// Removes a client and ends its sessions; no password. Throws the failure.
+    func removeClient(_ clientId: String) async throws {
+        if let failure = await changeClient(clientId, { try await $0.removeClient(clientId) }) {
+            throw failure
+        }
+    }
+
+    /// Lets apps register themselves (needs the password), or stops it (needs none). Nil when it worked.
+    func setRegistration(_ on: Bool, password: String?) async -> McpFailure? {
+        await save(McpSettingsChange(dcrEnabled: on), password: password)
+    }
+
+    /// Runs one client request and shows the settings it answers with. A 409
+    /// means the clients changed elsewhere: the settings are read again.
+    private func changeClient(_ key: String, _ body: (any McpSettingsSource) async throws -> McpSettings) async -> McpFailure? {
+        guard !clientsBusy.contains(key) else {
+            return McpFailure(message: "Another change is still saving. Try again in a moment.")
+        }
+        clientsBusy.insert(key)
+        defer { clientsBusy.remove(key) }
+        do {
+            adopt(try await body(repository()))
+            startFollowUp(.settings)
+            return nil
+        } catch {
+            if (error as? ApiError)?.statusCode == 409 { await refresh() }
+            return McpFailure(error)
+        }
+    }
+
     // MARK: Following up
 
     /// Reads the settings every `followUpInterval`, up to `followUpRounds`
@@ -321,10 +395,11 @@ nonisolated func mcpCommandSubtitle(_ command: McpCommand, now: Date) -> String 
     return parts.joined(separator: " · ")
 }
 
-/// A session's line: "jarvis · used 5m ago · expires Dec 3, 2026, 4:00 PM".
+/// A session's line: "Claude Code · used 5m ago · expires Dec 3, 2026, 4:00 PM".
+/// The client's name, else its id.
 nonisolated func mcpSessionSubtitle(_ session: McpSession, now: Date) -> String {
     var parts: [String] = []
-    if !session.clientId.isEmpty { parts.append(session.clientId) }
+    if let client = session.clientLabel { parts.append(client) }
     if let used = session.lastUsedAt {
         parts.append("used \(fmtRelative(used, now: now).lowercased())")
     } else {
@@ -337,4 +412,27 @@ nonisolated func mcpSessionSubtitle(_ session: McpSession, now: Date) -> String 
 /// A lockout's title: the user, or "Every user" for the global one.
 nonisolated func mcpLockoutTitle(_ lockout: McpLockout) -> String {
     lockout.isGlobal ? "Every user" : (lockout.username ?? "Unknown user")
+}
+
+/// A client's state word and dot: "Waiting for approval", "On" or "Off".
+nonisolated func mcpClientStatus(_ client: McpClient) -> (label: String, tone: DSStatusTone) {
+    if client.isPending { return ("Waiting for approval", .warn) }
+    return client.enabled ? ("On", .positive) : ("Off", .off)
+}
+
+/// A client's line: "Built in · jarvis · 1 session · used 5m ago". A
+/// self-registered client says so; a new one just shows its id.
+nonisolated func mcpClientSubtitle(_ client: McpClient, now: Date) -> String {
+    var parts: [String] = []
+    if client.builtin {
+        parts.append("Built in")
+    } else if client.origin == .dcr {
+        parts.append("Registered itself")
+    }
+    parts.append(client.clientId)
+    if client.activeSessions > 0 {
+        parts.append(client.activeSessions == 1 ? "1 session" : "\(client.activeSessions) sessions")
+    }
+    if let used = client.lastUsedAt { parts.append("used \(fmtRelative(used, now: now).lowercased())") }
+    return parts.joined(separator: " · ")
 }

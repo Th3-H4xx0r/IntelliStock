@@ -10,6 +10,9 @@ nonisolated protocol McpSettingsSource: Sendable {
     func revokeAllSessions(username: String?) async throws -> McpCommand?
     /// One user's lockout, or (`username` nil) every lockout, the global one too.
     func clearLockouts(username: String?, password: String) async throws -> McpCommand?
+    func addClient(_ client: McpNewClient, password: String) async throws -> McpSettings
+    func updateClient(_ clientId: String, _ change: McpClientChange, password: String?) async throws -> McpSettings
+    func removeClient(_ clientId: String) async throws -> McpSettings
 }
 
 /// A 2xx whose body isn't the shape the contract promises.
@@ -58,6 +61,31 @@ nonisolated struct McpSettingsRepository: McpSettingsSource {
     func clearLockouts(username: String?, password: String) async throws -> McpCommand? {
         let body = JSONObject([("username", JSON(username)), ("password", .string(password))])
         return Self.command(from: try await client.post("/mcp/settings/lockouts/clear", body: .object(body)))
+    }
+
+    /// `POST /mcp/settings/clients` (201): the client is approved and on at once.
+    /// Answers with the settings as `GET` does.
+    func addClient(_ newClient: McpNewClient, password: String) async throws -> McpSettings {
+        try Self.settings(from: try await client.post("/mcp/settings/clients", body: newClient.body(password: password)))
+    }
+
+    /// `PUT /mcp/settings/clients/{client_id}` with only the changed fields,
+    /// and the password unless the change only turns the client off.
+    func updateClient(_ clientId: String, _ change: McpClientChange, password: String?) async throws -> McpSettings {
+        let body = change.body(password: change.requiresPassword ? password : nil)
+        return try Self.settings(from: try await client.put(Self.clientPath(clientId), body: body))
+    }
+
+    /// `DELETE /mcp/settings/clients/{client_id}`: no password. Its sessions are revoked.
+    func removeClient(_ clientId: String) async throws -> McpSettings {
+        try Self.settings(from: try await client.delete(Self.clientPath(clientId)))
+    }
+
+    /// The client's path, its id one percent-encoded segment.
+    private static func clientPath(_ clientId: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        return "/mcp/settings/clients/" + (clientId.addingPercentEncoding(withAllowedCharacters: allowed) ?? clientId)
     }
 
     private static func settings(from data: JSON) throws -> McpSettings {

@@ -134,6 +134,14 @@ _DDL = (
         key TEXT PRIMARY KEY,
         value TEXT
     )""",
+    # Dynamic client registrations waiting for the api to take them (mcp_server.clients). Added without a
+    # schema version bump: a build from before it ignores the table, so a rollback still opens the store.
+    """CREATE TABLE IF NOT EXISTS client_registrations (
+        client_id TEXT PRIMARY KEY,
+        name TEXT,
+        redirect_uris TEXT,
+        registered_at REAL
+    )""",
 )
 
 

@@ -327,6 +327,114 @@ struct McpSettingsModelTests {
         await m.followUpFinished()
     }
 
+    // MARK: Clients
+
+    @Test func addingAClientSendsTheFormWithThePassword() async throws {
+        let source = FakeMcpSource(reads: [McpFixtures.jarvisOnly, McpFixtures.settings()])
+        source.clientResult = McpFixtures.settings()
+        let sleeps = McpSleepLog()
+        let m = make(source, sleep: sleeps)
+        await m.load()
+        let preset = try #require(m.settings.value?.clientPresets.first)
+        #expect(await m.addClient(McpClientDraft(preset: preset), password: "pw") == nil)
+        let call = try #require(source.clientAdds.first)
+        #expect(call.client == McpNewClient(name: "Claude Code", clientId: "claude-code", redirectUris: ["http://localhost/callback"]))
+        #expect(call.password == "pw")
+        #expect(m.settings.value?.clients.map(\.clientId) == ["jarvis", "claude-code", "dcr_7f3a9c"])
+        #expect(m.clientsBusy.isEmpty)
+        await m.followUpFinished()
+        #expect(sleeps.waits.count == 1 && source.readCount == 2)            // applied: one follow-up read
+    }
+
+    @Test func aBadClientFormIsRefusedBeforeTheNetwork() async {
+        let source = FakeMcpSource()
+        let m = make(source)
+        await m.load()
+        var draft = McpClientDraft(preset: McpFixtures.settings().clientPresets[0])      // claude-code is taken
+        #expect(await m.addClient(draft, password: "pw")?.lines == ["Another client already uses that client id."])
+        draft.clientId = "claude-code-2"
+        draft.redirectUris = "http://example.com/cb"
+        #expect(await m.addClient(draft, password: "pw")?.lines
+            == ["http://example.com/cb is not a valid redirect URI. Use http://localhost/callback or https://host/path."])
+        #expect(source.clientAdds.isEmpty)
+    }
+
+    @Test func approvingSendsEnabledWithThePassword() async throws {
+        let source = FakeMcpSource()
+        let m = make(source, sleep: McpSleepLog())
+        await m.load()
+        #expect(await m.enableClient("dcr_7f3a9c", password: "pw") == nil)
+        let call = try #require(source.clientUpdates.first)
+        #expect(call.clientId == "dcr_7f3a9c" && call.change == McpClientChange(enabled: true) && call.password == "pw")
+        #expect(m.clientsBusy.isEmpty)
+        await m.followUpFinished()
+    }
+
+    @Test func turningAClientOffAndRemovingItNeedNoPassword() async throws {
+        let source = FakeMcpSource()
+        let m = make(source, sleep: McpSleepLog())
+        await m.load()
+        try await m.turnOffClient("claude-code")
+        #expect(source.clientUpdates.first?.clientId == "claude-code")
+        #expect(source.clientUpdates.first?.change == McpClientChange(enabled: false))
+        #expect(source.clientUpdates.first?.password == nil)
+        try await m.removeClient("claude-code")
+        #expect(source.clientRemoves == ["claude-code"])
+        await m.followUpFinished()
+    }
+
+    @Test func aFailedClientChangeSaysWhatToShow() async {
+        let source = FakeMcpSource()
+        source.clientError = ApiError(message: "Jarvis is changed under MCP settings", statusCode: 400)
+        let m = make(source)
+        await m.load()
+        await #expect(throws: McpFailure(message: "Jarvis is changed under MCP settings")) { try await m.removeClient("jarvis") }
+        await #expect(throws: McpFailure(message: "Jarvis is changed under MCP settings")) { try await m.turnOffClient("jarvis") }
+        #expect(m.clientsBusy.isEmpty)
+        source.clientError = ApiError(message: "Incorrect password", statusCode: 403, code: "password_incorrect")
+        #expect(await m.enableClient("dcr_7f3a9c", password: "nope")?.passwordMessage == "Incorrect password")
+        #expect(m.settings.value == McpFixtures.settings())
+    }
+
+    @Test func anEditSendsOnlyTheChangedFields() async throws {
+        let source = FakeMcpSource()
+        let m = make(source, sleep: McpSleepLog())
+        await m.load()
+        let claude = McpFixtures.client("claude-code")
+        var draft = McpClientDraft(client: claude)
+        #expect(await m.updateClient(claude, draft: draft, password: "pw") == McpFailure(message: "Nothing changed."))
+        #expect(source.clientUpdates.isEmpty)
+        draft.redirectUris = "http://localhost/callback\nhttp://127.0.0.1/callback"
+        #expect(await m.updateClient(claude, draft: draft, password: "pw") == nil)
+        #expect(source.clientUpdates.first?.change == McpClientChange(redirectUris: ["http://localhost/callback", "http://127.0.0.1/callback"]))
+        #expect(source.clientUpdates.first?.password == "pw")
+        await m.followUpFinished()
+    }
+
+    @Test func aClientConflictReadsTheSettingsAgain() async {
+        let elsewhere = McpFixtures.jarvisOnly
+        let source = FakeMcpSource(reads: [McpFixtures.settings(), elsewhere])
+        source.clientError = ApiError(message: "Clients changed elsewhere. Reload and try again.", statusCode: 409, code: "conflict")
+        let m = make(source, sleep: McpSleepLog())
+        await m.load()
+        #expect(await m.enableClient("dcr_7f3a9c", password: "pw")?.lines == ["Clients changed elsewhere. Reload and try again."])
+        #expect(source.readCount == 2 && m.settings.value == elsewhere)
+        #expect(m.clientsBusy.isEmpty)
+    }
+
+    @Test func registrationOnNeedsThePasswordOffNeedsNone() async throws {
+        let source = FakeMcpSource()
+        source.updateResult = McpFixtures.settings(["dcr_enabled": true])
+        let m = make(source, sleep: McpSleepLog())
+        await m.load()
+        #expect(await m.setRegistration(true, password: "pw") == nil)
+        #expect(source.updates.first?.change == McpSettingsChange(dcrEnabled: true) && source.updates.first?.password == "pw")
+        #expect(m.settings.value?.dcrEnabled == true)
+        #expect(await m.setRegistration(false, password: "pw") == nil)
+        #expect(source.updates.last?.change == McpSettingsChange(dcrEnabled: false) && source.updates.last?.password == nil)
+        await m.followUpFinished()
+    }
+
     @Test func theDevicesAreTheApprovalsModel() async {
         let approvals = FakeApprovalsSource()
         approvals.devicesList = [McpApprovalDevice(json: ["device_id": "dev_1", "name": "iPhone"])]

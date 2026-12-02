@@ -5,8 +5,9 @@ import UniformTypeIdentifiers
 // Settings › Security › MCP (Jarvis). The row holds the on/off switch and a
 // one-line status; tapping it opens the settings, status and actions as
 // sections right below the Security card. Turning MCP on, saving settings
-// that restart the MCP server, enrollment links and clearing lockouts ask
-// for the operator's password in `McpPasswordSheet`.
+// that restart the MCP server, adding, editing, approving or turning on a
+// client, letting apps register themselves, enrollment links and clearing
+// lockouts ask for the operator's password in `McpPasswordSheet`.
 
 /// The MCP row: the switch, and the disclosure that shows `McpSettingsSections`.
 struct McpSettingsRow: View {
@@ -90,8 +91,8 @@ struct McpSettingsRow: View {
     }
 }
 
-/// What the MCP row opens: status, settings, enrollment, sessions, lockouts,
-/// approval devices and recent commands, each a section.
+/// What the MCP row opens: status, settings, clients, enrollment, sessions,
+/// lockouts, approval devices and recent commands, each a section.
 struct McpSettingsSections: View {
     @Bindable var model: McpSettingsModel
     /// This iPhone's approver device id on this server, if registered.
@@ -116,6 +117,9 @@ struct McpSettingsSections: View {
         case .loaded(let s):
             statusSection(s)
             settingsSection(s)
+            if s.supportsClients {
+                clientsSection(s)
+            }
             enrollmentSection(s)
             sessionsSection(s)
             lockoutsSection(s)
@@ -342,6 +346,175 @@ struct McpSettingsSections: View {
         }
     }
 
+    // MARK: Clients
+
+    /// Jarvis first (read-only: its fields are the sign-in settings), then the
+    /// other clients, the presets not added yet, Add client, and the
+    /// registration switch.
+    private func clientsSection(_ s: McpSettings) -> some View {
+        let presets = s.clientPresets.filter { preset in !s.clients.contains { $0.clientId == preset.clientId } }
+        let footer = s.mcpUrl.map { "Apps connect to \($0). Jarvis is built in: change it under MCP settings." }
+            ?? "Jarvis is built in: change it under MCP settings."
+        return DSSection("MCP clients", footer: footer) {
+            ForEach(s.clients) { client in
+                clientRow(client)
+                    .padding(.vertical, 12)
+            }
+            ForEach(presets) { preset in
+                InlineActionRow("Add \(preset.name)", systemImage: "plus") {
+                    formEndEditing()
+                    prompt = .addClient(preset)
+                }
+            }
+            InlineActionRow("Add client", systemImage: "plus") {
+                formEndEditing()
+                prompt = .addClient(nil)
+            }
+            FormToggle("Let apps register themselves", note: "New apps stay off until you approve them here.", isOn: Binding(
+                get: { model.settings.value?.dcrEnabled ?? false },
+                set: { on in on ? allowRegistration() : stopRegistration() }
+            ))
+            .disabled(model.saving)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func clientRow(_ client: McpClient) -> some View {
+        let status = mcpClientStatus(client)
+        let line = mcpClientSubtitle(client, now: Date())
+        return VStack(alignment: .leading, spacing: 12) {
+            if client.isPending {
+                // The long word goes under the name, so the name stays whole.
+                EntityRow(client.name, subtitle: "\(status.label) · \(line)", subtitleLineLimit: 2) {
+                    DSStatusDot(status.tone)
+                }
+            } else {
+                EntityRow(client.name, subtitle: line, subtitleLineLimit: 2) {
+                    StatusDot(status.label, tone: status.tone, font: DS.Font.caption)
+                }
+            }
+            if !client.redirectUris.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(client.redirectUris, id: \.self) { uri in
+                        Text(verbatim: uri)
+                            .font(DS.Font.mono)
+                            .foregroundStyle(DS.Text.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Redirect URIs")
+                .accessibilityValue(client.redirectUris.joined(separator: ", "))
+            }
+            if let command = client.addCommand {
+                addCommandBlock(command)
+            }
+            if !client.builtin {
+                clientActions(client)
+            }
+        }
+    }
+
+    /// The `claude mcp add` command, selectable, with Copy.
+    private func addCommandBlock(_ command: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Add it to Claude Code:")
+                .font(DS.Font.caption)
+                .foregroundStyle(DS.Text.muted)
+            Text(verbatim: command)
+                .font(DS.Font.mono)
+                .foregroundStyle(DS.Text.soft)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .dsInput(multiline: true)
+            Button {
+                UIPasteboard.general.string = command
+                toast = Toast("Command copied", style: .success)
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
+            .buttonStyle(.dsSecondary)
+            .accessibilityLabel("Copy the command")
+        }
+    }
+
+    @ViewBuilder
+    private func clientActions(_ client: McpClient) -> some View {
+        HStack(spacing: 8) {
+            if model.clientsBusy.contains(client.clientId) {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                if client.isPending {
+                    Button("Approve") { prompt = .enableClient(client) }
+                        .buttonStyle(.dsPrimary)
+                } else if client.enabled {
+                    Button("Turn off") { confirmTurnOffClient(client) }
+                        .buttonStyle(.dsSecondary)
+                } else {
+                    Button("Turn on") { prompt = .enableClient(client) }
+                        .buttonStyle(.dsSecondary)
+                }
+                Button("Edit") { prompt = .editClient(client) }
+                    .buttonStyle(.dsSecondary)
+                Button("Remove", role: .destructive) { confirmRemoveClient(client) }
+                    .buttonStyle(.dsSecondary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func allowRegistration() {
+        formEndEditing()
+        prompt = .allowRegistration
+    }
+
+    /// Turning registration off needs no password and changes no client.
+    private func stopRegistration() {
+        let model = model
+        let toast = $toast
+        Task {
+            if let failure = await model.setRegistration(false, password: nil) {
+                toast.wrappedValue = Toast(failure.text, style: .error)
+            } else {
+                toast.wrappedValue = Toast("Apps can no longer register themselves", style: .success)
+            }
+        }
+    }
+
+    private func confirmTurnOffClient(_ client: McpClient) {
+        let model = model
+        let toast = $toast
+        confirm = ConfirmRequest(
+            title: "Turn off \(client.name)",
+            body: "\(client.name) can't sign in, and its sessions end within a few seconds. Turning it back on needs your password.",
+            confirmLabel: "Turn off",
+            role: .destructive,
+            onConfirm: {
+                try await model.turnOffClient(client.clientId)
+                toast.wrappedValue = Toast("\(client.name) is off", style: .success)
+            },
+            onError: { error in toast.wrappedValue = Toast(mcpSettingsErrorText(error), style: .error) }
+        )
+    }
+
+    private func confirmRemoveClient(_ client: McpClient) {
+        let model = model
+        let toast = $toast
+        confirm = ConfirmRequest(
+            title: "Remove \(client.name)",
+            body: "\(client.name) can't sign in, and its sessions end within a few seconds. Adding it again needs your password.",
+            confirmLabel: "Remove",
+            role: .destructive,
+            onConfirm: {
+                try await model.removeClient(client.clientId)
+                toast.wrappedValue = Toast("\(client.name) removed", style: .success)
+            },
+            onError: { error in toast.wrappedValue = Toast(mcpSettingsErrorText(error), style: .error) }
+        )
+    }
+
     // MARK: Enrollment
 
     /// Links need MCP on and a public address (the server answers 409 otherwise).
@@ -391,9 +564,10 @@ struct McpSettingsSections: View {
         let model = model
         let toast = $toast
         let who = session.username.map { "\($0)'s" } ?? "This"
+        let app = session.clientLabel ?? "Jarvis"
         confirm = ConfirmRequest(
             title: "Revoke session",
-            body: "\(who) Jarvis session ends within a few seconds. Jarvis has to sign in again.",
+            body: "\(who) \(app) session ends within a few seconds. \(app) has to sign in again.",
             confirmLabel: "Revoke",
             role: .destructive,
             onConfirm: {
@@ -409,7 +583,7 @@ struct McpSettingsSections: View {
         let toast = $toast
         confirm = ConfirmRequest(
             title: "Revoke all sessions",
-            body: "Every Jarvis session ends within a few seconds. Jarvis has to sign in again.",
+            body: "Every MCP session ends within a few seconds. Each app has to sign in again.",
             confirmLabel: "Revoke all",
             role: .destructive,
             onConfirm: {
@@ -565,9 +739,9 @@ private struct McpStatusRow<Value: View>: View {
 
 /// Asks for the operator's password for one MCP change, with the fields that
 /// change needs (the address and port when turning on without them, the
-/// username for an enrollment link). The password is cleared as each request
-/// leaves and never kept. An enrollment link shows here once, with Copy; it
-/// goes when the sheet closes.
+/// username for an enrollment link, a client's name, id and redirect URIs).
+/// The password is cleared as each request leaves and never kept. An
+/// enrollment link shows here once, with Copy; it goes when the sheet closes.
 struct McpPasswordSheet: View {
     let prompt: McpPrompt
     let model: McpSettingsModel
@@ -580,6 +754,8 @@ struct McpPasswordSheet: View {
     @State private var username: String
     @State private var address: String
     @State private var port: String
+    /// The add or edit client form.
+    @State private var clientForm: McpClientDraft
     @State private var failure: McpFailure?
     @State private var busy = false
     @State private var link: McpEnrollmentLink?
@@ -593,6 +769,12 @@ struct McpPasswordSheet: View {
         // Prefilled from the form, so an address typed there carries over.
         _address = State(initialValue: model.draft.publicBase)
         _port = State(initialValue: model.draft.callbackPort)
+        let form: McpClientDraft = switch prompt {
+        case .addClient(let preset?): McpClientDraft(preset: preset)
+        case .editClient(let client): McpClientDraft(client: client)
+        default: McpClientDraft()
+        }
+        _clientForm = State(initialValue: form)
     }
 
     var body: some View {
@@ -634,6 +816,10 @@ struct McpPasswordSheet: View {
         case .enroll: link == nil ? "Create enrollment link" : "Enrollment link"
         case .clearLockouts(nil): "Clear all lockouts"
         case .clearLockouts: "Clear lockout"
+        case .addClient(let preset): preset.map { "Add \($0.name)" } ?? "Add client"
+        case .editClient(let client): "Edit \(client.name)"
+        case .enableClient(let client): client.isPending ? "Approve \(client.name)" : "Turn on \(client.name)"
+        case .allowRegistration: "Let apps register themselves"
         }
     }
 
@@ -653,6 +839,14 @@ struct McpPasswordSheet: View {
             "Everyone can try signing in to Jarvis again, including after the global lockout."
         case .clearLockouts(let user?):
             "\(user) can try signing in to Jarvis again."
+        case .addClient:
+            "It can sign in as soon as it is added."
+        case .editClient(let client):
+            "Client id \(client.clientId) stays the same."
+        case .enableClient(let client):
+            client.isPending ? "\(client.name) can sign in once approved." : "\(client.name) can sign in again."
+        case .allowRegistration:
+            "New apps stay off until you approve them here."
         }
     }
 
@@ -662,6 +856,10 @@ struct McpPasswordSheet: View {
         case .save: "Save"
         case .enroll: "Create link"
         case .clearLockouts: "Clear"
+        case .addClient: "Add"
+        case .editClient: "Save"
+        case .enableClient(let client): client.isPending ? "Approve" : "Turn on"
+        case .allowRegistration: "Turn on"
         }
     }
 
@@ -671,6 +869,10 @@ struct McpPasswordSheet: View {
         case .save: "Saving…"
         case .enroll: "Creating…"
         case .clearLockouts: "Clearing…"
+        case .addClient: "Adding…"
+        case .editClient: "Saving…"
+        case .enableClient(let client): client.isPending ? "Approving…" : "Turning on…"
+        case .allowRegistration: "Turning on…"
         }
     }
 
@@ -695,6 +897,19 @@ struct McpPasswordSheet: View {
                 FormTextField("Username", text: $username)
             }
         }
+        switch prompt {
+        case .addClient:
+            clientNameField
+            DSField("Client id", help: "Letters, digits, dots, dashes and underscores") {
+                FormTextField("claude-code", text: $clientForm.clientId, mono: true)
+            }
+            redirectUrisField
+        case .editClient:
+            clientNameField
+            redirectUrisField
+        default:
+            EmptyView()
+        }
         VStack(alignment: .leading, spacing: 8) {
             DSField("Your password") {
                 FormTextField("Password", text: $password, secure: true)
@@ -710,6 +925,18 @@ struct McpPasswordSheet: View {
         }
         if let failure, !failure.lines.isEmpty {
             FormMessage(failure.lines.joined(separator: "\n"), tone: .error)
+        }
+    }
+
+    private var clientNameField: some View {
+        DSField("Name") {
+            FormTextField("Claude Code", text: $clientForm.name)
+        }
+    }
+
+    private var redirectUrisField: some View {
+        DSField("Redirect URIs", help: "One per line. A localhost URI matches any port.") {
+            FormTextField("http://localhost/callback", text: $clientForm.redirectUris, mono: true, keyboard: .URL, axis: .vertical)
         }
     }
 
@@ -775,6 +1002,11 @@ struct McpPasswordSheet: View {
 
     private func submit() {
         guard !busy, !password.isEmpty else { return }
+        // A form problem shows before the request, so the password stays typed.
+        if let problem = clientFormProblem() {
+            failure = problem
+            return
+        }
         // The field empties as the request leaves, whatever the answer.
         let secret = password
         password = ""
@@ -801,8 +1033,39 @@ struct McpPasswordSheet: View {
                 if failure == nil {
                     finish(mcpCommandSentText(user == nil ? "Clearing every lockout" : "Clearing the lockout", model: model))
                 }
+            case .addClient:
+                let name = clientForm.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                failure = await model.addClient(clientForm, password: secret)
+                if failure == nil { finish("\(name) added") }
+            case .editClient(let client):
+                failure = await model.updateClient(client, draft: clientForm, password: secret)
+                if failure == nil { finish("Saved") }
+            case .enableClient(let client):
+                failure = await model.enableClient(client.clientId, password: secret)
+                if failure == nil { finish(client.isPending ? "\(client.name) approved" : "\(client.name) is on") }
+            case .allowRegistration:
+                failure = await model.setRegistration(true, password: secret)
+                if failure == nil { finish("Apps can register themselves") }
             }
         }
+    }
+
+    /// The add or edit form's problems, checked before the request.
+    private func clientFormProblem() -> McpFailure? {
+        let current = model.settings.value
+        switch prompt {
+        case .addClient:
+            if case .failure(let problem) = clientForm.newClient(in: current) { return problem }
+        case .editClient(let client):
+            switch clientForm.change(from: client, in: current) {
+            case .failure(let problem): return problem
+            case .success(let change) where change.isEmpty: return McpFailure(message: "Nothing changed.")
+            case .success: break
+            }
+        default:
+            break
+        }
+        return nil
     }
 
     private func finish(_ message: String) {

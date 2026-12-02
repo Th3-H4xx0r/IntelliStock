@@ -7,6 +7,9 @@ import {
   secretLabel, settingsChanges, settingsDirty, settingsDraft, settingsIssues, shortHash, sourceLabel, statusDot,
   statusLine, withCommand, NO_MCP_SETTINGS_TEXT, failureText, isPasswordRequired, configWarning,
   canUseServerValue, draftEdited, hostsRemovalWarning, isConflict, keepsServerValue, settingsReported, useServerValueBody,
+  clientActions, clientChanges, clientDot, clientDraft, clientIssues, clientList, clientMeta, clientName, clientNeedsPassword,
+  clientOffBody, clientOnBody, clientOnLabel, clientOriginLabel, clientStatusLabel, dcrBody, newClientBody, parseRedirectUris,
+  redirectUriIssue, redirectUrisIssue, sessionClientName,
 } from '../src/utils/mcpSettings.js'
 
 const HASH_A = 'a'.repeat(12) + 'b'.repeat(52)
@@ -424,4 +427,172 @@ test('not configured: a warning with at most 10 problems, only when configured i
   const many = Array.from({ length: 14 }, (_, i) => 'problem ' + i)
   assert.equal(configWarning({ configured: false, problems: many }).problems.length, 10)
   assert.deepEqual(configWarning({ configured: false }), { title: 'MCP server not configured', problems: [] })
+})
+
+// ── Clients ──────────────────────────────────────────────────────────────────
+
+const JARVIS = {
+  client_id: 'jarvis', name: 'Jarvis', redirect_uris: ['http://127.0.0.1:33418/callback'], enabled: true,
+  status: 'approved', origin: 'builtin', builtin: true, loopback_any_port: false, created_by: null,
+  last_used_at: null, active_sessions: 1, add_command: null,
+}
+const CLAUDE = {
+  client_id: 'claude-code', name: 'Claude Code', redirect_uris: ['http://localhost/callback'], enabled: true,
+  status: 'approved', origin: 'operator', builtin: false, loopback_any_port: true, created_by: 'pranav',
+  last_used_at: null, active_sessions: 0,
+  add_command: 'claude mcp add --transport http --client-id claude-code intellistock https://h:8443/mcp',
+}
+const PENDING = {
+  client_id: 'some-app', name: 'Some App', redirect_uris: ['https://app.example/cb'], enabled: false,
+  status: 'pending', origin: 'dcr', builtin: false, created_by: null, last_used_at: null, active_sessions: 0,
+}
+const PRESET = { key: 'claude-code', name: 'Claude Code', client_id: 'claude-code', redirect_uris: ['http://localhost/callback'] }
+
+test('client list keeps the server order, Jarvis first, and drops non-objects', () => {
+  assert.deepEqual(clientList({ clients: [JARVIS, null, CLAUDE, 'x'] }).map(c => c.client_id), ['jarvis', 'claude-code'])
+  assert.deepEqual(clientList({}), [])
+  assert.deepEqual(clientList(null), [])
+})
+
+test('client status: waiting for approval, on, off', () => {
+  assert.equal(clientStatusLabel(PENDING), 'Waiting for approval')
+  assert.equal(clientDot(PENDING), 'ui-dot-warn')
+  assert.equal(clientStatusLabel(CLAUDE), 'On')
+  assert.equal(clientDot(CLAUDE), 'ui-dot-live')
+  assert.equal(clientStatusLabel({ ...CLAUDE, enabled: false }), 'Off')
+  assert.equal(clientDot({ ...CLAUDE, enabled: false }), 'ui-dot-off')
+  assert.equal(clientOnLabel(PENDING), 'Approve')
+  assert.equal(clientOnLabel({ ...CLAUDE, enabled: false }), 'Turn on')
+})
+
+test('client origin, name and the line under it', () => {
+  const now = Date.parse('2026-12-02T17:00:00Z')
+  assert.equal(clientOriginLabel(JARVIS), 'Built in')
+  assert.equal(clientOriginLabel(CLAUDE), 'Added by pranav')
+  assert.equal(clientOriginLabel({ ...CLAUDE, created_by: null }), 'Added in the app')
+  assert.equal(clientOriginLabel(PENDING), 'Registered itself')
+  assert.equal(clientMeta(JARVIS, now), 'Built in · 1 session · not used yet')
+  assert.equal(clientMeta({ ...CLAUDE, active_sessions: 2, last_used_at: '2026-12-02T16:57:00Z' }, now), 'Added by pranav · 2 sessions · used 3 min ago')
+  assert.equal(clientMeta({ ...PENDING, active_sessions: null }, now), 'Registered itself · not used yet')
+  assert.equal(clientName(CLAUDE), 'Claude Code')
+  assert.equal(clientName({ client_id: 'x' }), 'x')
+  assert.equal(clientName(null), 'Unnamed app')
+})
+
+test('Jarvis is read-only here; a waiting client is approved; others turn on or off', () => {
+  assert.deepEqual(clientActions(JARVIS), [])
+  assert.deepEqual(clientActions(PENDING), ['approve', 'edit', 'remove'])
+  assert.deepEqual(clientActions(CLAUDE), ['off', 'edit', 'remove'])
+  assert.deepEqual(clientActions({ ...CLAUDE, enabled: false }), ['on', 'edit', 'remove'])
+  assert.deepEqual(clientActions(null), [])
+})
+
+test('sessions show the client name, else the client id', () => {
+  assert.equal(sessionClientName({ client_id: 'claude-code', client_name: 'Claude Code' }), 'Claude Code')
+  assert.equal(sessionClientName({ client_id: 'claude-code', client_name: null }), 'claude-code')
+  assert.equal(sessionClientName({ client_id: 'claude-code', client_name: '  ' }), 'claude-code')
+  assert.equal(sessionClientName({}), 'Unknown app')
+})
+
+test('a preset fills the form: name, client id and one redirect URI per line', () => {
+  assert.deepEqual(clientDraft(PRESET), { name: 'Claude Code', client_id: 'claude-code', redirect_uris: 'http://localhost/callback' })
+  assert.deepEqual(clientDraft({ ...CLAUDE, redirect_uris: ['http://localhost/a', 'https://h/b'] }).redirect_uris, 'http://localhost/a\nhttps://h/b')
+  assert.deepEqual(clientDraft(null), { name: '', client_id: '', redirect_uris: '' })
+  assert.deepEqual(parseRedirectUris(' http://localhost/a\n\nhttps://h/b, http://localhost/a '), ['http://localhost/a', 'https://h/b'])
+})
+
+test('redirect URIs: loopback http with any port, or https, then a plain path', () => {
+  for (const ok of [
+    'http://localhost/callback', 'http://localhost:33418/callback', 'http://127.0.0.1/cb', 'http://[::1]:8080/cb',
+    'http://localhost/', 'https://app.example/cb', 'https://app.example:8443/a/b.c_d~e-f',
+  ]) assert.equal(redirectUriIssue(ok), '', ok)
+  assert.equal(redirectUriIssue('http://example.com/cb'), 'http:// works only with localhost, 127.0.0.1 or [::1]. Use https://')
+  assert.equal(redirectUriIssue('http://LOCALHOST/cb'), 'http:// works only with localhost, 127.0.0.1 or [::1]. Use https://')
+  assert.equal(redirectUriIssue('ftp://h/cb'), 'Start with https://, or http://localhost')
+  assert.equal(redirectUriIssue('localhost/cb'), 'Start with https://, or http://localhost')
+  assert.equal(redirectUriIssue('https://h/cb?x=1'), 'No query (?) or fragment (#)')
+  assert.equal(redirectUriIssue('https://h/cb#x'), 'No query (?) or fragment (#)')
+  assert.equal(redirectUriIssue('https://h?x=1'), 'No query (?) or fragment (#)')
+  assert.equal(redirectUriIssue('https://u:p@h/cb'), 'No user:pass@ part')
+  assert.equal(redirectUriIssue('http://localhost:0/cb'), 'Port from 1 to 65535')
+  assert.equal(redirectUriIssue('http://localhost:65536/cb'), 'Port from 1 to 65535')
+  assert.equal(redirectUriIssue('http://localhost:/cb'), 'Port from 1 to 65535')
+  assert.equal(redirectUriIssue('https:///cb'), 'Add a valid host name')
+  assert.equal(redirectUriIssue('https://h_x/cb'), 'Add a valid host name')
+  assert.equal(redirectUriIssue('http://localhost'), 'Add a path, like /callback')
+  assert.equal(redirectUriIssue('https://h'), 'Add a path, like /callback')
+  assert.equal(redirectUriIssue('https://h/a%20b'), 'The path can use only letters, digits and . _ ~ / -')
+  assert.equal(redirectUriIssue('https://h/' + 'a'.repeat(512)), 'At most 512 characters')
+  assert.equal(redirectUriIssue('https://h/' + 'a'.repeat(512 - 'https://h/'.length)), '')
+})
+
+test('the redirect URIs field holds 1 to 5, and names the bad one when there are several', () => {
+  assert.equal(redirectUrisIssue(''), 'Enter a redirect URI')
+  assert.equal(redirectUrisIssue('http://localhost/cb'), '')
+  assert.equal(redirectUrisIssue('http://example.com/cb'), 'http:// works only with localhost, 127.0.0.1 or [::1]. Use https://')
+  assert.equal(redirectUrisIssue('http://localhost/cb\nhttps://h'), 'https://h: Add a path, like /callback')
+  const six = Array.from({ length: 6 }, (_, i) => 'http://localhost/cb' + i).join('\n')
+  assert.equal(redirectUrisIssue(six), 'At most 5 redirect URIs')
+  assert.equal(redirectUrisIssue(six.split('\n').slice(0, 5).join('\n')), '')
+})
+
+test('client form: name 1-80, a new unique client id that starts with a letter or digit', () => {
+  const clients = [JARVIS, CLAUDE]
+  const form = (over) => ({ name: 'My App', client_id: 'my-app', redirect_uris: 'http://localhost/callback', ...over })
+  assert.deepEqual(clientIssues(form(), clients), { name: '', client_id: '', redirect_uris: '' })
+  assert.equal(clientIssues(form({ name: ' ' }), clients).name, 'Enter a name')
+  assert.equal(clientIssues(form({ name: 'x'.repeat(81) }), clients).name, 'At most 80 characters')
+  assert.equal(clientIssues(form({ name: 'x'.repeat(80) }), clients).name, '')
+  const idRule = '1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit'
+  assert.equal(clientIssues(form({ client_id: '' }), clients).client_id, 'Enter a client id')
+  assert.equal(clientIssues(form({ client_id: '-app' }), clients).client_id, idRule)
+  assert.equal(clientIssues(form({ client_id: '.app' }), clients).client_id, idRule)
+  assert.equal(clientIssues(form({ client_id: 'my app' }), clients).client_id, idRule)
+  assert.equal(clientIssues(form({ client_id: 'a'.repeat(65) }), clients).client_id, idRule)
+  assert.equal(clientIssues(form({ client_id: 'a'.repeat(64) }), clients).client_id, '')
+  assert.equal(clientIssues(form({ client_id: '9_App.v2-x' }), clients).client_id, '')
+  assert.equal(clientIssues(form({ client_id: 'jarvis' }), clients).client_id, 'Jarvis uses this client id')
+  assert.equal(clientIssues(form({ client_id: 'claude-code' }), clients).client_id, 'Another app uses this client id')
+  // An edit can't change the client id, so it isn't checked.
+  assert.equal(clientIssues(form({ client_id: 'claude-code' }), clients, { isNew: false }).client_id, '')
+  assert.equal(clientIssues(form({ redirect_uris: '' }), clients).redirect_uris, 'Enter a redirect URI')
+})
+
+test('the add body is the trimmed form with the password, and no preset key', () => {
+  const body = newClientBody({ ...clientDraft(PRESET), name: ' Claude Code ', redirect_uris: 'http://localhost/callback\n' }, 'pw')
+  assert.deepEqual(body, { name: 'Claude Code', client_id: 'claude-code', redirect_uris: ['http://localhost/callback'], password: 'pw' })
+  assert.equal('preset' in body, false)
+})
+
+test('an edit sends only the name and redirect URIs that changed', () => {
+  const draft = clientDraft(CLAUDE)
+  assert.deepEqual(clientChanges(draft, CLAUDE), {})
+  assert.deepEqual(clientChanges({ ...draft, name: ' Claude Code ' }, CLAUDE), {})
+  assert.deepEqual(clientChanges({ ...draft, name: 'Claude' }, CLAUDE), { name: 'Claude' })
+  assert.deepEqual(
+    clientChanges({ ...draft, redirect_uris: 'http://localhost/callback\nhttp://localhost:9000/cb' }, CLAUDE),
+    { redirect_uris: ['http://localhost/callback', 'http://localhost:9000/cb'] },
+  )
+  assert.deepEqual(clientChanges({ ...draft, redirect_uris: '' }, CLAUDE), { redirect_uris: [] })
+})
+
+test('every client change needs the password except turning it off', () => {
+  assert.equal(clientNeedsPassword(clientOffBody()), false)
+  assert.equal(clientNeedsPassword({ enabled: false, password: 'pw' }), false)
+  assert.equal(clientNeedsPassword({}), false)
+  assert.equal(clientNeedsPassword(null), false)
+  assert.equal(clientNeedsPassword({ enabled: true }), true)
+  assert.equal(clientNeedsPassword({ name: 'x' }), true)
+  assert.equal(clientNeedsPassword({ redirect_uris: [] }), true)
+  assert.equal(clientNeedsPassword({ enabled: false, name: 'x' }), true)
+  assert.deepEqual(clientOnBody('pw'), { enabled: true, password: 'pw' })
+  assert.deepEqual(clientOffBody(), { enabled: false })
+})
+
+test('turning on "Let apps register themselves" needs the password; turning it off does not', () => {
+  assert.deepEqual(dcrBody(true, 'pw'), { dcr_enabled: true, password: 'pw' })
+  assert.deepEqual(dcrBody(false, 'pw'), { dcr_enabled: false })
+  assert.equal(needsPassword({ dcr_enabled: true }), true)
+  assert.equal(needsPassword({ dcr_enabled: false }), false)
+  assert.equal(needsPassword(dcrBody(false)), false)
 })

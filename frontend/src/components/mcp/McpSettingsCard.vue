@@ -1,7 +1,8 @@
 <!-- frontend/src/components/mcp/McpSettingsCard.vue
      The "MCP (Jarvis)" settings row: an on/off switch and a one-line status;
-     expanded, the MCP server's settings, its status, enrollment links,
-     sessions, lockouts, approval devices and recent commands. GET /mcp/settings
+     expanded, the MCP server's settings, its status, the clients that can sign
+     in (McpClientsSection), enrollment links, sessions, lockouts, approval
+     devices and recent commands. GET /mcp/settings
      fills it; PUT /mcp/settings saves it. Turning on, and changing the address,
      port, client id or hosts, asks for the password (McpPasswordDialog);
      turning off, the expiry and revoking sessions do not. An enrollment link is
@@ -266,6 +267,15 @@
             </div>
           </form>
 
+          <!-- Clients -->
+          <McpClientsSection
+            :settings="settings"
+            :now="now"
+            @changed="onClientsChanged"
+            @reload="load({ quiet: true })"
+            @confirm="askConfirm"
+          />
+
           <!-- Enrollment -->
           <div class="border-t border-white/[0.06] px-5 py-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div class="min-w-0">
@@ -282,7 +292,7 @@
             <div class="flex items-center justify-between gap-3 mb-3">
               <div class="min-w-0">
                 <h3 class="text-sm text-slate-200">Sessions</h3>
-                <p class="text-xs text-slate-500 mt-0.5">Jarvis connections signed in now</p>
+                <p class="text-xs text-slate-500 mt-0.5">Apps signed in now</p>
               </div>
               <button v-if="sessions.length" type="button" class="ui-btn text-loss shrink-0" @click="askRevokeAll">Revoke all sessions</button>
             </div>
@@ -291,7 +301,7 @@
               <li v-for="s in sessions" :key="s.id" class="px-4 py-2.5 flex items-center justify-between gap-3">
                 <div class="min-w-0">
                   <p class="text-sm text-slate-100 truncate">
-                    {{ s.username || 'Unknown user' }}<span class="text-slate-500"> · {{ s.client_id }}</span>
+                    {{ s.username || 'Unknown user' }}<span class="text-slate-500"> · {{ sessionClientName(s) }}</span>
                   </p>
                   <p class="text-xs text-slate-500 mt-0.5">
                     <span class="font-mono">{{ String(s.id || '').slice(0, 8) }}</span>
@@ -523,8 +533,9 @@ import {
   keepsServerValue, useServerValueBody, apiFailure, clearLockoutBody, commandDot, commandStatusLabel, deviceState,
   disableBody, enableBody, enableIssues, enableNeedsAddress, failureText, fmtWhen, hasIssues, hashesMatch,
   isPasswordRequired, lockoutLabel, needsPassword, needsReenroll, pollFinished, restartsServer, secretLabel, settingsChanges, settingsDirty,
-  settingsDraft, settingsIssues, shortHash, sourceLabel, statusDot, statusLine, withCommand,
+  sessionClientName, settingsDraft, settingsIssues, shortHash, sourceLabel, statusDot, statusLine, withCommand,
 } from '../../utils/mcpSettings.js'
+import McpClientsSection from './McpClientsSection.vue'
 import McpPasswordDialog from './McpPasswordDialog.vue'
 
 const uid = 'mcp-' + useId()
@@ -698,6 +709,13 @@ function startPolling(watchFor) {
 function refresh() {
   load({ quiet: true })
   loadDevices()
+}
+
+// A client change answers with the whole settings view. Unsaved edits in the
+// settings form stay; the status is re-read while the MCP server picks it up.
+function onClientsChanged(body) {
+  apply(body, { keepDraft: true })
+  startPolling({ applied: true })
 }
 
 // ── Approval devices ─────────────────────────────────────────────────────────
@@ -930,7 +948,7 @@ function onToggle() {
   if (enabled.value) {
     askConfirm({
       title: 'Turn off MCP?',
-      body: 'Jarvis loses access within a few seconds. Turning it back on needs your password',
+      body: 'Every app loses access within a few seconds. Turning it back on needs your password',
       actionLabel: 'Turn off',
       destructive: true,
       run: async () => {
@@ -953,7 +971,7 @@ function onToggle() {
 function askRevoke(session) {
   askConfirm({
     title: 'Revoke this session?',
-    body: (session.username || 'Unknown user') + ' · ' + (session.client_id || 'unknown client') + '. Jarvis has to sign in again',
+    body: (session.username || 'Unknown user') + ' · ' + sessionClientName(session) + '. It has to sign in again',
     actionLabel: 'Revoke',
     destructive: true,
     run: async () => {
@@ -968,7 +986,7 @@ function askRevoke(session) {
 function askRevokeAll() {
   askConfirm({
     title: 'Revoke all sessions?',
-    body: 'Every MCP session ends. Jarvis has to sign in again',
+    body: 'Every MCP session ends. Every app has to sign in again',
     actionLabel: 'Revoke all',
     destructive: true,
     run: async () => {

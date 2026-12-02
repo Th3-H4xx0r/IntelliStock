@@ -384,6 +384,7 @@ def test_sync_hands_out_settings_and_commands_and_settles_acks(api, human, store
     status = view["status"]
     assert status["mcp_reachable"] is True and status["enrolled_users"] == 1
     assert status["sessions"] == [{"id": "a1b2c3d4e5f6", "username": "pwuser", "client_id": "jarvis",
+                                   "client_name": "Jarvis",
                                    "created_at": status["sessions"][0]["created_at"], "last_used_at": None,
                                    "expires_at": status["sessions"][0]["expires_at"]}]
     assert len(status["lockouts"]) == 1 and len(status["lockouts"][0]["username"]) == 128
@@ -466,6 +467,10 @@ def test_sync_is_off_while_mcp_is_off_in_the_app(api, human, monkeypatch):
     ("POST", SETTINGS + "/enrollment-link", {"username": "operator", "password": "x"}),
     ("POST", SETTINGS + "/sessions/revoke", {"all": True}),
     ("POST", SETTINGS + "/lockouts/clear", {"username": None, "password": "x"}),
+    ("POST", SETTINGS + "/clients", {"name": "Evil", "client_id": "evil", "redirect_uris": ["http://localhost/cb"],
+                                      "password": "x"}),
+    ("PUT", SETTINGS + "/clients/claude-code", {"enabled": True, "password": "x"}),
+    ("DELETE", SETTINGS + "/clients/claude-code", None),
     ("GET", "/MCP/Settings", None),
     ("GET", SETTINGS + "/", None),
 ])
@@ -542,7 +547,7 @@ def test_denied_path_matching():
 
 def test_every_settings_route_is_class_never_and_out_of_the_mcp_schema():
     routes = [r for r in main.app.routes if getattr(r, "path", "").startswith(("/mcp/settings", SYNC))]
-    assert len(routes) == 6
+    assert len(routes) == 9      # 6, and the client registry's POST, PUT and DELETE
     assert all(r.openapi_extra["x-mcp"]["class"] == "never" for r in routes)
     paths = build_internal_openapi(main.app)["paths"]
     assert not [path for path in paths if "settings" in path and path.startswith("/mcp")]
@@ -616,3 +621,214 @@ def test_chatbot_approvals_expire_once_the_operator_sets_a_limit(api, human):
     assert mcp_settings.chatbot_approval_expired("not a time") is True
     api.put(SETTINGS, json={"chatbot_approval_ttl_min": 0}, headers=human)
     assert mcp_settings.chatbot_approval_ttl_s() is None
+
+
+
+# -- the OAuth client registry -------------------------------------------------------------------------------
+
+CLIENTS = SETTINGS + "/clients"
+CLAUDE = {"name": "Claude Code", "client_id": "claude-code", "redirect_uris": ["http://localhost/callback"]}
+
+
+def _add(api, human, body=None, password=PASSWORD):
+    return api.post(CLIENTS, json={**(CLAUDE if body is None else body), "password": password}, headers=human)
+
+
+def _commands(store, kind):
+    return [row for row in store.run("McpAdminCommands") if row["kind"] == kind]
+
+
+def test_the_view_lists_jarvis_first_then_the_registry_and_the_presets(api, human):
+    _turn_on(api, human)
+    view = api.get(SETTINGS, headers=human).json()
+    assert view["dcr_enabled"] is False and view["sources"]["dcr_enabled"] == "default"
+    assert view["mcp_url"] == PUBLIC_BASE + "/mcp"
+    (jarvis,) = view["clients"]
+    assert (jarvis["client_id"], jarvis["name"], jarvis["builtin"], jarvis["origin"]) == ("jarvis", "Jarvis", True,
+                                                                                       "builtin")
+    assert jarvis["redirect_uris"] == ["http://127.0.0.1:33418/callback"] and jarvis["add_command"] is None
+    assert view["client_presets"] == [{"key": "claude-code", "name": "Claude Code", "client_id": "claude-code",
+                                       "redirect_uris": ["http://localhost/callback"]}]
+
+
+def test_adding_a_client_needs_the_password_and_is_audited(api, human, store, notify_mock):
+    _turn_on(api, human)
+    refused = _add(api, human, password=None)
+    assert refused.status_code == 403 and refused.json()["code"] == "password_required"
+    wrong = _add(api, human, password="nope")
+    assert wrong.status_code == 403 and wrong.json()["code"] == "password_incorrect"
+    assert mcp_settings.read_clients()[0] == []
+    res = _add(api, human)
+    assert res.status_code == 201, res.text
+    jarvis, claude = res.json()["clients"]
+    assert jarvis["client_id"] == "jarvis"
+    assert (claude["client_id"], claude["name"], claude["status"], claude["enabled"], claude["origin"]) == (
+        "claude-code", "Claude Code", "approved", True, "operator")
+    assert claude["loopback_any_port"] is True and claude["created_by"] == claude["approved_by"] == "pwuser"
+    assert claude["add_command"] == ("claude mcp add --transport http --client-id claude-code intellistock "
+                                     + PUBLIC_BASE + "/mcp")
+    (row,) = _audit(store, "client_created")
+    assert row["username"] == "pwuser" and "claude-code" in json.dumps(row["args_summary"])
+    assert PASSWORD not in json.dumps(_audit(store))
+    assert any("client_added" in str(call) for call in notify_mock.call_args_list)
+    # A fixed port shows in the command, and still matches any port at sign-in.
+    res = _add(api, human, {"name": "Claude 2", "client_id": "claude-2",
+                            "redirect_uris": ["http://localhost:33418/callback"]})
+    assert res.json()["clients"][2]["add_command"].startswith(
+        "claude mcp add --transport http --client-id claude-2 --callback-port 33418 intellistock ")
+
+
+@pytest.mark.parametrize("body,needle", [
+    ({**CLAUDE, "redirect_uris": ["http://app.example.com/cb"]}, "redirect URI"),
+    ({**CLAUDE, "redirect_uris": ["http://localhost/cb?x=1"]}, "redirect URI"),
+    ({**CLAUDE, "redirect_uris": []}, "redirect URIs"),
+    ({**CLAUDE, "redirect_uris": ["https://a.example.com/cb"] * 6}, "redirect URIs"),
+    ({**CLAUDE, "client_id": "jarvis"}, "already has that client id"),
+    ({**CLAUDE, "client_id": ".hidden"}, "Client id"),
+    ({**CLAUDE, "client_id": "has space"}, "Client id"),
+    ({**CLAUDE, "name": ""}, "Name"),
+    ({**CLAUDE, "name": "x" * 81}, "Name"),
+    ({**CLAUDE, "enabled": True}, "Unknown fields"),
+])
+def test_a_client_breaking_a_rule_is_refused(api, human, store, body, needle):
+    _turn_on(api, human)
+    res = _add(api, human, body)
+    assert res.status_code == 400
+    assert any(needle in error for error in res.json()["errors"]), res.json()
+    assert mcp_settings.read_clients()[0] == [] and _audit(store, "settings_refused")
+
+
+def test_a_client_id_is_used_once(api, human):
+    _turn_on(api, human)
+    assert _add(api, human).status_code == 201
+    again = _add(api, human, {**CLAUDE, "name": "Other"})
+    assert again.status_code == 400 and "already has that client id" in again.json()["detail"]
+    # Nor may Jarvis's own id move onto it.
+    res = api.put(SETTINGS, json={"jarvis_client_id": "claude-code", "password": PASSWORD}, headers=human)
+    assert res.status_code == 400 and "already has that client id" in res.json()["detail"]
+
+
+def test_turning_a_client_off_needs_no_password_and_revokes_its_sessions(api, human, store):
+    _turn_on(api, human)
+    _add(api, human)
+    res = api.put(CLIENTS + "/claude-code", json={"enabled": False}, headers=human)
+    assert res.status_code == 200, res.text
+    assert res.json()["clients"][1]["enabled"] is False
+    (command,) = _commands(store, "revoke_client")
+    assert command["args"] == {"client_id": "claude-code"} and command["status"] == "pending"
+    assert _audit(store, "client_updated")
+    # Turning it back on, renaming it or changing its redirects each need the password.
+    for body in ({"enabled": True}, {"name": "Renamed"}, {"redirect_uris": ["http://127.0.0.1/callback"]}):
+        refused = api.put(CLIENTS + "/claude-code", json=body, headers=human)
+        assert refused.status_code == 403 and refused.json()["code"] == "password_required", body
+        assert api.put(CLIENTS + "/claude-code", json={**body, "password": PASSWORD},
+                       headers=human).status_code == 200
+    (claude,) = mcp_settings.read_clients()[0]
+    assert (claude["enabled"], claude["name"], claude["redirect_uris"]) == (True, "Renamed",
+                                                                         ["http://127.0.0.1/callback"])
+    assert len(_commands(store, "revoke_client")) == 1
+
+
+def test_removing_a_client_revokes_its_sessions(api, human, store):
+    _turn_on(api, human)
+    _add(api, human)
+    assert api.delete(CLIENTS + "/nobody", headers=human).status_code == 404
+    jarvis = api.delete(CLIENTS + "/jarvis", headers=human)
+    assert jarvis.status_code == 400 and "Jarvis" in jarvis.json()["detail"]
+    assert api.put(CLIENTS + "/jarvis", json={"enabled": False}, headers=human).status_code == 400
+    res = api.delete(CLIENTS + "/claude-code", headers=human)
+    assert res.status_code == 200 and [item["client_id"] for item in res.json()["clients"]] == ["jarvis"]
+    (command,) = _commands(store, "revoke_client")
+    assert command["args"] == {"client_id": "claude-code"}
+    assert _audit(store, "client_removed")
+
+
+def test_registration_is_off_by_default_and_turning_it_on_needs_the_password(api, human, store):
+    _turn_on(api, human)
+    refused = api.put(SETTINGS, json={"dcr_enabled": True}, headers=human)
+    assert refused.status_code == 403 and refused.json()["code"] == "password_required"
+    res = api.put(SETTINGS, json={"dcr_enabled": True, "password": PASSWORD}, headers=human)
+    assert res.status_code == 200 and res.json()["dcr_enabled"] is True
+    assert api.put(SETTINGS, json={"dcr_enabled": False}, headers=human).json()["dcr_enabled"] is False
+    assert api.put(SETTINGS, json={"dcr_enabled": "yes"}, headers=human).status_code == 400
+
+
+def _registration(client_id="0b6f1f9e-3c1a-4a55-9d1e-6d4f1f3f2a10", **extra):
+    return {"client_id": client_id, "name": "Cursor", "redirect_uris": ["http://127.0.0.1:6274/callback"],
+            "registered_at": 1.9e9, **extra}
+
+
+def test_the_sync_takes_self_registered_clients_as_pending_only_while_registration_is_on(api, human, store,
+                                                                                          notify_mock):
+    _turn_on(api, human)
+    _add(api, human)
+    svc = mcp_client(main.app, acting_user=None)
+    reg = _registration()
+    # Off: acknowledged and dropped.
+    body = svc.post(SYNC, json={"status": {"registrations": [reg]}, "acks": []}).json()
+    assert body["registrations_received"] == [reg["client_id"]] and body["dcr_enabled"] is False
+    assert [item["client_id"] for item in body["clients"]] == ["claude-code"]
+    assert mcp_settings.read_clients()[0][0]["client_id"] == "claude-code" and len(mcp_settings.read_clients()[0]) == 1
+    api.put(SETTINGS, json={"dcr_enabled": True, "password": PASSWORD}, headers=human)
+    bad = _registration("1b6f1f9e-3c1a-4a55-9d1e-6d4f1f3f2a10", redirect_uris=["http://evil.example.com/cb"])
+    taken = _registration("claude-code")
+    body = svc.post(SYNC, json={"status": {"registrations": [reg, bad, taken]}, "acks": []}).json()
+    assert body["dcr_enabled"] is True
+    assert body["registrations_received"] == [reg["client_id"], bad["client_id"], "claude-code"]
+    clients = {item["client_id"]: item for item in body["clients"]}
+    assert set(clients) == {"claude-code", reg["client_id"]}
+    assert clients[reg["client_id"]] == {"client_id": reg["client_id"], "name": "Cursor",
+                                         "redirect_uris": ["http://127.0.0.1:6274/callback"], "enabled": False,
+                                         "status": "pending"}
+    (row,) = _audit(store, "client_registered")
+    assert row["username"] is None and reg["client_id"] in json.dumps(row["args_summary"])
+    assert any("client_registered" in str(call) for call in notify_mock.call_args_list)
+    # Reported again (a lost answer): taken once.
+    svc.post(SYNC, json={"status": {"registrations": [reg]}, "acks": []})
+    assert len(mcp_settings.read_clients()[0]) == 2
+    # A self-registered client cannot pass for one the operator knows by name.
+    for n, name in enumerate(("Jarvis", "claude code")):
+        svc.post(SYNC, json={"status": {"registrations": [_registration(f"{n}c6f1f9e-3c1a-4a55-9d1e-6d4f1f3f2a1",
+                                                                        name=name)]}, "acks": []})
+    names = [item["name"] for item in mcp_settings.read_clients()[0]][2:]
+    assert names == ["Jarvis (self-registered)", "claude code (self-registered)"]
+    for item in mcp_settings.read_clients()[0][2:]:
+        api.delete(CLIENTS + "/" + item["client_id"], headers=human)
+    # The operator approves it, with the password: approved, enabled, and so delivered.
+    view = api.get(SETTINGS, headers=human).json()
+    pending = view["clients"][2]
+    assert (pending["status"], pending["enabled"], pending["origin"]) == ("pending", False, "dcr")
+    refused = api.put(CLIENTS + "/" + reg["client_id"], json={"enabled": True}, headers=human)
+    assert refused.status_code == 403
+    approved = api.put(CLIENTS + "/" + reg["client_id"], json={"enabled": True, "password": PASSWORD}, headers=human)
+    assert approved.status_code == 200
+    entry = approved.json()["clients"][2]
+    assert (entry["status"], entry["enabled"], entry["approved_by"]) == ("approved", True, "pwuser")
+    body = svc.post(SYNC, json={"status": {}, "acks": []}).json()
+    assert {"client_id": reg["client_id"], "name": "Cursor", "redirect_uris": ["http://127.0.0.1:6274/callback"],
+            "enabled": True, "status": "approved"} in body["clients"]
+
+
+def test_pending_registrations_are_capped(api, human):
+    _turn_on(api, human, dcr_enabled=True)
+    svc = mcp_client(main.app, acting_user=None)
+    regs = [_registration(f"{n:08x}-3c1a-4a55-9d1e-6d4f1f3f2a10") for n in range(mcp_settings.MAX_PENDING_CLIENTS + 3)]
+    svc.post(SYNC, json={"status": {"registrations": regs[:10]}, "acks": []})
+    svc.post(SYNC, json={"status": {"registrations": regs[10:]}, "acks": []})
+    clients = mcp_settings.read_clients()[0]
+    assert len(clients) == mcp_settings.MAX_PENDING_CLIENTS and {c["status"] for c in clients} == {"pending"}
+
+
+def test_sessions_and_clients_show_the_client_and_its_last_use(api, human):
+    _turn_on(api, human)
+    _add(api, human)
+    svc = mcp_client(main.app, acting_user=None)
+    report = {"sessions": [{"id": "a1b2c3d4e5f6a7b8", "username": "pwuser", "client_id": "claude-code",
+                            "created_at": 1.9e9, "last_used_at": None, "expires_at": 1.95e9}],
+              "client_last_used": {"claude-code": 1.9e9, "../bad": 1.9e9, "jarvis": "soon"}}
+    svc.post(SYNC, json={"status": report, "acks": []})
+    view = api.get(SETTINGS, headers=human).json()
+    assert view["status"]["sessions"][0]["client_name"] == "Claude Code"
+    jarvis, claude = view["clients"]
+    assert claude["active_sessions"] == 1 and claude["last_used_at"].startswith("2030-03-17")
+    assert jarvis["last_used_at"] is None and jarvis["active_sessions"] == 0

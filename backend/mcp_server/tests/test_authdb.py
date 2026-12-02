@@ -11,6 +11,7 @@ from mcp_server.authdb import SCHEMA_VERSION, AuthDB
 TABLES = {
     "users", "passkeys", "enrollments", "auth_txns", "auth_codes", "refresh_families",
     "refresh_tokens", "signing_keys", "login_failures", "lockouts", "auth_events", "server_state",
+    "client_registrations",
 }
 
 
