@@ -147,3 +147,16 @@ def test_dockerfile_hash_locked_non_root():
     ignored = (PKG / ".dockerignore").read_text(encoding="utf-8").split()
     assert set(ignored) >= {"tests/", "__pycache__/", "*.pyc", "requirements*.in", "requirements-test.txt",
                             "pytest.ini"}
+
+
+def test_api_mcp_port_is_never_published():
+    # :8012 is the api's MCP listener: only the mcp container may reach it, over mcp_net. A host publish
+    # would put the service-token port on the host (and, with a 0.0.0.0 bind, on the network).
+    offenders = []
+    for name, service in _compose()["services"].items():
+        for port in (service.get("ports") or []) + (service.get("expose") or []):
+            if "8012" in str(port) or "MCP_API_PORT" in str(port):
+                offenders.append(f"{name}: {port}")
+    assert offenders == []
+    # And everything the mcp service publishes is bound to the host's loopback.
+    assert [port for port in _compose()["services"]["mcp"]["ports"] if not str(port).startswith("127.0.0.1:")] == []
