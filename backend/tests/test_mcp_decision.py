@@ -661,15 +661,33 @@ def test_replay_result_is_always_an_object(raw, stored):         # contract §5:
     assert anyio.run(replay_approved_request, app, APPROVAL, dict(PRINCIPAL)).body == stored
 
 
+def _stored_bytes(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
 def test_replay_result_is_capped():
     raw = json.dumps({"x": "a" * RESULT_CAP_BYTES})
     app, _ = _bare(body=raw.encode())
     result = anyio.run(replay_approved_request, app, APPROVAL, dict(PRINCIPAL))
-    assert result.status == 200 and result.body == {"truncated": True, "partial": raw[:RESULT_CAP_BYTES]}
+    assert result.status == 200 and result.body["truncated"] is True
+    assert raw.startswith(result.body["partial"])
+    # As much of the text as fits: the stored object ends within one escape of the cap.
+    assert RESULT_CAP_BYTES - 6 < _stored_bytes(result.body) <= RESULT_CAP_BYTES
     assert RESULT_CAP_BYTES == 262144
     fits = json.dumps({"x": "a" * (RESULT_CAP_BYTES - 20)})
     app, _ = _bare(body=fits.encode())
     assert anyio.run(replay_approved_request, app, APPROVAL, dict(PRINCIPAL)).body == json.loads(fits)
+
+
+@pytest.mark.parametrize("char", ["é", "\x01", '"', "\\"])
+def test_replay_result_cap_is_on_the_stored_bytes(char):
+    # A cut at RESULT_CAP_BYTES characters stored 512 KB of "é" and 1.5 MB of
+    # control characters (each a six-byte \u escape) against a 256 KB cap.
+    text = char * (RESULT_CAP_BYTES + 10)
+    app, _ = _bare(status=502, body=text.encode("utf-8"))
+    body = anyio.run(replay_approved_request, app, APPROVAL, dict(PRINCIPAL)).body
+    assert body["truncated"] is True and body["partial"] and text.startswith(body["partial"])
+    assert RESULT_CAP_BYTES - 6 < _stored_bytes(body) <= RESULT_CAP_BYTES
 
 
 # -- the signature primitives -----------------------------------------------------------

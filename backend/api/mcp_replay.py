@@ -53,11 +53,31 @@ def _reject_constant(name: str) -> object:
     raise ValueError(f"{name} is not JSON")
 
 
+def _stored_size(value: object) -> int:
+    """The bytes of value as stored JSON."""
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _truncated(text: str) -> dict:
+    """{"truncated": True, "partial": ...} with the longest prefix of text whose
+    object stays within RESULT_CAP_BYTES. Found by bisection: a character takes
+    1 to 6 bytes there ("é" two, a control character's \\u escape six), so a cut
+    at RESULT_CAP_BYTES characters could store six times the cap."""
+    lo, hi = 0, min(len(text), RESULT_CAP_BYTES)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _stored_size({"truncated": True, "partial": text[:mid]}) <= RESULT_CAP_BYTES:
+            lo = mid
+        else:
+            hi = mid - 1
+    return {"truncated": True, "partial": text[:lo]}
+
+
 def _result_body(raw: bytes) -> object:
     """The response body as the object the approval stores: the parsed JSON object,
     None for JSON null, {"value": ...} for any other JSON that is not an object
     (contract §5 types result as object|null), else {"text": ...}; past RESULT_CAP_BYTES serialized, {"truncated":
-    True, "partial": <the first RESULT_CAP_BYTES characters>}. U+0000 becomes
+    True, "partial": <as much of the text as fits RESULT_CAP_BYTES>}. U+0000 becomes
     U+FFFD throughout: the store cannot hold it, and an outcome that cannot be
     recorded would read as unknown."""
     text = raw.decode("utf-8", errors="replace").replace("\x00", "\ufffd")
@@ -67,8 +87,8 @@ def _result_body(raw: bytes) -> object:
         body = {"text": text}
     if body is not None and not isinstance(body, dict):
         body = {"value": body}
-    if len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > RESULT_CAP_BYTES:
-        return {"truncated": True, "partial": text[:RESULT_CAP_BYTES]}
+    if _stored_size(body) > RESULT_CAP_BYTES:
+        return _truncated(text)
     return body
 
 
