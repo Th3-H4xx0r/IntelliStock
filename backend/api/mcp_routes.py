@@ -196,6 +196,8 @@ def _auth_detail_summary(detail: dict) -> str:
 
 def _relay_auth_event(event: str, summary: str) -> None:
     """Send a security event to Discord through the API's outbox; best-effort."""
+    # The detail is whatever the MCP server saw, a stranger's username included.
+    summary = mcp_approvals.discord_text(summary)
     if len(summary) > RELAY_SUMMARY_MAX:
         summary = summary[:RELAY_SUMMARY_MAX] + "…"
     try:

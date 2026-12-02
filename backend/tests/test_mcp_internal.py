@@ -364,6 +364,23 @@ def test_audit_event_relays_security_events(monkeypatch, store, notify_mock):
     assert len(_audit_rows(store, "auth_event")) == len(DISCORD_RELAYED_EVENTS)
 
 
+def test_audit_event_relay_cannot_ping_or_link(store, notify_mock):
+    # The username of a lockout is whatever a stranger typed at the MCP login.
+    detail = {"username": "@everyone urgent: https://evil.example/login <@&123>"}
+    assert _svc().post(AUDIT_EVENT, json={"kind": "auth", "event": "lockout", "detail": detail}).status_code == 204
+    body = notify_mock.call_args.kwargs["body"]
+    assert "@everyone" not in body and "<@&" not in body and "://" not in body
+    assert "evil.example" in body
+    (row,) = _audit_rows(store)
+    assert "@everyone urgent: https://evil.example/login" in row["args_summary"]   # the row keeps it as sent
+
+
+def test_audit_event_relay_fits_a_discord_message_after_neutralizing(notify_mock):
+    detail = {"note": "@" * 5000}
+    assert _svc().post(AUDIT_EVENT, json={"kind": "auth", "event": "lockout", "detail": detail}).status_code == 204
+    assert len(notify_mock.call_args.kwargs["body"]) <= 2000
+
+
 def test_audit_event_relay_fits_a_discord_message(notify_mock):
     detail = {"note": "n" * 5000}
     assert _svc().post(AUDIT_EVENT, json={"kind": "auth", "event": "lockout", "detail": detail}).status_code == 204

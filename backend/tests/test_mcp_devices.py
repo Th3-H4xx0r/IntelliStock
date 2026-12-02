@@ -161,6 +161,16 @@ def test_alert_flattens_a_name_that_could_fake_a_line(store, notify_mock):
     assert "\n" not in body and "'iPhone Ignore this alert' for operator" in body
 
 
+def test_alert_cannot_ping_or_link_from_a_device_name(store, notify_mock):
+    # The Discord bot sends content as is: @everyone pings, a URL becomes a link.
+    row = register_device(user=OPERATOR, name="@everyone see [fix](https://evil.example) <@&1>",
+                          public_key_b64=_pub(), now=T0)
+    mcp_approvals.alert_device_registered(row, "@here")
+    body = notify_mock.call_args.kwargs["body"]
+    assert "@everyone" not in body and "@here" not in body and "<@&" not in body and "://" not in body
+    assert "everyone" in body and "evil.example" in body       # still readable
+
+
 def test_alert_failure_does_not_fail_the_registration(store, human, notify_mock):
     notify_mock.side_effect = RuntimeError("discord down")
     res = _register(public_client(make_probe_app()[0]), human)

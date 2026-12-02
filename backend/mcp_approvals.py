@@ -558,13 +558,25 @@ def active_device(*, user_id: str, device_id: str, now: datetime | None = None) 
     return row
 
 
+def discord_text(text: str) -> str:
+    """Text for a Discord message that cannot mention or link.
+
+    The Discord bot sends content as it is, so "@everyone", "<@&role>" and a URL
+    in a value someone else chose (a device name, the username of a failed
+    login) would ping the server or post a live link. A zero-width space after
+    every "@" and inside every "://" stops both and leaves the text readable.
+    """
+    return text.replace("@", "@\u200b").replace("://", ":\u200b//")
+
+
 def alert_device_registered(row: dict, username: str) -> None:
     """Announce an enrolment on Discord; best-effort, never raises.
 
     The name and username are flattened like a push summary, so a name cannot
-    fake a line of the alert.
+    fake a line of the alert, and passed through discord_text.
     """
-    body = (f"MCP APPROVAL DEVICE registered: '{_text(row.get('name'))}' for {_text(username)}; "
+    body = (f"MCP APPROVAL DEVICE registered: '{discord_text(_text(row.get('name')))}' "
+            f"for {discord_text(_text(username))}; "
             f"it can approve from {row.get('active_at')}. If this was not you, revoke it in Settings now.")
     try:
         notifications.notify(category="other", instance_id="mcp", title=DEVICE_ALERT_TITLE, body=body,
