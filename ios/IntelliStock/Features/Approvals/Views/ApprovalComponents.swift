@@ -88,8 +88,13 @@ struct ApprovalJSONBlock: View {
         }
     }
 
+    /// Starts every piece of a split line after its first, so text inside a
+    /// long value can't pass for a line of its own.
+    nonisolated static let continuation = "↳ "
+
     /// `text` split at newlines (blank lines kept), each line longer than
-    /// `maxColumns` cut into pieces of at most that many characters.
+    /// `maxColumns` cut into pieces of at most that many characters, every
+    /// piece after the first marked with `continuation`.
     nonisolated static func lines(_ text: String) -> [String] {
         var out: [String] = []
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -97,10 +102,12 @@ struct ApprovalJSONBlock: View {
                 out.append(String(line))
                 continue
             }
-            var rest = line[...]
+            out.append(String(line.prefix(maxColumns)))
+            var rest = line.dropFirst(maxColumns)
+            let room = maxColumns - continuation.count
             while !rest.isEmpty {
-                out.append(String(rest.prefix(maxColumns)))
-                rest = rest.dropFirst(maxColumns)
+                out.append(continuation + rest.prefix(room))
+                rest = rest.dropFirst(room)
             }
         }
         return out

@@ -67,7 +67,22 @@ struct ApprovalPresentationTests {
         let lines = ApprovalJSONBlock.lines("{\n  \"k\": \"\(long)\"\n}")
         #expect(lines.count == 5)
         #expect(lines.allSatisfy { $0.count <= ApprovalJSONBlock.maxColumns })
-        #expect(lines.joined() == "{" + "  \"k\": \"\(long)\"" + "}")             // nothing dropped
+        let marker = ApprovalJSONBlock.continuation
+        #expect(lines[2].hasPrefix(marker) && lines[3].hasPrefix(marker))
+        #expect(lines.map { $0.hasPrefix(marker) ? String($0.dropFirst(marker.count)) : $0 }.joined()
+                == "{" + "  \"k\": \"\(long)\"" + "}")                             // nothing dropped
         #expect(ApprovalJSONBlock.lines("a\n\nb") == ["a", "", "b"])                 // blank lines kept
+    }
+
+    /// A value padded to the split column can't put text at the start of a
+    /// line of its own: "  ʺqtyʺ: 1," (U+02BA, which draws like a quote)
+    /// would read as a second qty beside the real one.
+    @Test func aSplitLineCantPassForAMemberOfItsOwn() {
+        let pad = String(repeating: "x", count: ApprovalJSONBlock.maxColumns - "  \"note\": \"".count)
+        let body: JSON = ["qty": 1000, "note": .string(pad + "  \u{2BA}qty\u{2BA}: 1,")]
+        let lines = ApprovalJSONBlock.lines(approvalParametersText(body))
+        #expect(lines.count == 5)
+        #expect(!lines.contains { $0.hasPrefix("  \u{2BA}qty") })
+        #expect(lines[3].hasPrefix(ApprovalJSONBlock.continuation))
     }
 }
