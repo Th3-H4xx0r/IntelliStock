@@ -158,9 +158,11 @@ class ClaudeCliValidationError(ClaudeCliError):
 
 
 class ClaudeCliToolPolicyError(ClaudeCliError):
-    """The session's ``system:init`` event listed a built-in (non-``mcp__``)
-    tool. Every spawn passes ``--tools ""``, so this means the flag
-    stopped working; the session is refused and killed. Not retried."""
+    """The session's ``system:init`` event listed a tool that is not an
+    IntelliStock MCP tool (``mcp__intellistock__*``), or no readable tools
+    list. Every session spawn passes ``--tools ""`` and
+    ``--strict-mcp-config``, so this means one of them stopped working; the
+    session is refused and killed. Not retried."""
 
 
 # ── extra_args whitelist ───────────────────────────────────────────────────
@@ -1939,6 +1941,9 @@ class ClaudeCliSessionManager:
                 except Exception:
                     # CC sometimes prints non-JSON warnings; skip silently.
                     continue
+                if not isinstance(event, dict):
+                    # Valid JSON that is not an event object ('"note"', 7).
+                    continue
                 self._handle_event(sess, event)
         except Exception as e:
             self._fail_pending(sess, ClaudeCliCrashError(f"stdout reader crashed: {e}"))
@@ -1997,16 +2002,21 @@ class ClaudeCliSessionManager:
         if etype == "system" and event.get("subtype") == "init":
             # Fail closed: the image installs claude-code unpinned, so a CLI
             # upgrade could make ``--tools ""`` stop removing built-ins.
+            # The same goes for an init whose tools cannot be read, and for a
+            # tool of any MCP server but ours (--strict-mcp-config failing).
             conv = sess.conversation_id
             tools = event.get("tools")
             if isinstance(tools, list):
                 _log(f"[{conv[:8]}] CC init tools: {sorted(str(t) for t in tools)}", "cyan")
-            bad = _builtin_tools_in_init(event)
-            if bad:
-                _log(f"[{conv[:8]}] CC init lists built-in tools {bad}; refusing the session", "red")
+                bad = _builtin_tools_in_init(event)
+                why = f"exposed tools outside {_ALLOWED_TOOL_PREFIX}*: {bad}" if bad else ""
+            else:
+                why = "sent an init event with no tools list"
+            if why:
+                _log(f"[{conv[:8]}] CC {why}; refusing the session", "red")
                 self._fail_pending(sess, ClaudeCliToolPolicyError(
-                    f"claude-cli exposed built-in tools {bad}; session refused "
-                    "(only mcp__* tools are allowed)"
+                    f"claude-cli {why}; session refused "
+                    f"(only {_ALLOWED_TOOL_PREFIX}* tools are allowed)"
                 ))
                 sess.state = SessionState.CRASHED
                 self._kill_process(sess)
@@ -2367,14 +2377,20 @@ def _extract_assistant_text(content: Any) -> str:
     return _coerce_text(content)
 
 
+# Every tool a chatbot session may hold: the tools of the one MCP server
+# ``_write_session_mcp_config`` registers, under the name it registers it by.
+_ALLOWED_TOOL_PREFIX = "mcp__intellistock__"
+
+
 def _builtin_tools_in_init(event: Dict[str, Any]) -> List[str]:
-    """Sorted names in a ``system:init`` event's ``tools`` that do not
-    start with ``mcp__`` (CC built-ins). ``[]`` when ``tools`` is missing
-    or not a list."""
+    """Sorted names in a ``system:init`` event's ``tools`` that are not
+    IntelliStock MCP tools: CC built-ins and any other MCP server's tools.
+    ``[]`` when ``tools`` is missing or not a list (the caller refuses
+    that case itself)."""
     tools = event.get("tools")
     if not isinstance(tools, list):
         return []
-    return sorted(str(t) for t in tools if not str(t).startswith("mcp__"))
+    return sorted(str(t) for t in tools if not str(t).startswith(_ALLOWED_TOOL_PREFIX))
 
 
 def _log(msg: str, color: str = "white") -> None:

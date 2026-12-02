@@ -747,6 +747,13 @@ def _init(tools):
     return {"type": "system", "subtype": "init", "tools": tools}
 
 
+def _killed_soon(proc, wait=2.0) -> bool:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline and not proc._killed:
+        time.sleep(0.01)
+    return proc._killed
+
+
 class TestBuiltinToolGuard:
     def test_init_with_a_builtin_tool_refuses_the_session(self, fake_popen, manager):
         _feed_after_write(fake_popen, [_init(["Bash", "mcp__intellistock__list_instances"])])
@@ -759,16 +766,56 @@ class TestBuiltinToolGuard:
         with pytest.raises(ClaudeCliToolPolicyError, match="ToolSearch"):
             _send(manager)
 
-    @pytest.mark.parametrize("tools", [["mcp__intellistock__list_instances"], [], None])
-    def test_init_with_mcp_only_empty_or_missing_tools_is_accepted(self, fake_popen, manager, tools):
-        init = _init(tools) if tools is not None else {"type": "system", "subtype": "init"}
+    @pytest.mark.parametrize("tools", [["mcp__intellistock__list_instances"], []])
+    def test_init_with_intellistock_tools_only_or_none_is_accepted(self, fake_popen, manager, tools):
+        _feed_after_write(fake_popen, [_init(tools), _make_result("ok")])
+        assert _send(manager)["content"] == "ok"
+        assert fake_popen[-1]._killed is False
+
+    def test_init_with_another_mcp_servers_tool_is_refused(self, fake_popen, manager):
+        # --strict-mcp-config should leave only our server. An account
+        # connector or plugin server that still loads (mail, drive, a shell)
+        # is as much a policy break as a built-in.
+        _feed_after_write(fake_popen, [_init(
+            ["mcp__claude_ai_Gmail__send_message", "mcp__intellistock__list_instances"])])
+        with pytest.raises(ClaudeCliToolPolicyError, match="Gmail"):
+            _send(manager)
+        assert _killed_soon(fake_popen[-1])
+
+    @pytest.mark.parametrize("init", [
+        {"type": "system", "subtype": "init"},                      # no tools key
+        {"type": "system", "subtype": "init", "tools": "Bash"},     # not a list
+        {"type": "system", "subtype": "init", "tools": None},
+        {"type": "system", "subtype": "init", "tools": {"Bash": {}}},
+    ])
+    def test_init_without_a_readable_tools_list_is_refused(self, fake_popen, manager, init):
+        # Fail closed: an init we cannot read proves nothing about built-ins.
         _feed_after_write(fake_popen, [init, _make_result("ok")])
+        with pytest.raises(ClaudeCliToolPolicyError, match="tools list"):
+            _send(manager)
+        assert _killed_soon(fake_popen[-1])
+
+    def test_a_non_object_json_line_does_not_kill_the_session(self, fake_popen, manager):
+        # '"note"', '[1]' and '7' are valid JSON but not events.
+        def _run():
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if fake_popen and fake_popen[-1].stdin.getvalue():
+                    break
+                time.sleep(0.01)
+            for raw in ('"note"', "[1]", "7", "null"):
+                fake_popen[-1].stdout.feed_line(raw)
+            fake_popen[-1].feed_event(_init(["mcp__intellistock__list_instances"]))
+            fake_popen[-1].feed_event(_make_result("ok"))
+
+        threading.Thread(target=_run, daemon=True).start()
         assert _send(manager)["content"] == "ok"
         assert fake_popen[-1]._killed is False
 
     def test_builtin_tools_in_init_helper(self):
-        assert provider._builtin_tools_in_init(_init(["Read", "mcp__a__b", "Bash"])) == ["Bash", "Read"]
-        assert provider._builtin_tools_in_init({"type": "system", "subtype": "init", "tools": "Bash"}) == []
+        assert provider._builtin_tools_in_init(
+            _init(["Read", "mcp__a__b", "Bash", "mcp__intellistock__x", "MCP__intellistock__y"])
+        ) == ["Bash", "MCP__intellistock__y", "Read", "mcp__a__b"]
 
 
 class TestSessionManagerIdleSweep:
