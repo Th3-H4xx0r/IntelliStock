@@ -2079,7 +2079,10 @@ def _llm_test_key(conn, body: LlmConfigTestBody, provider: str) -> tuple[str, st
         except Exception:
             row = None
         saved = str((row or {}).get("api_key") or "").strip()
-        if saved:
+        # A row's key belongs to that row's provider; it is never sent to
+        # another provider's host because the request named a different one.
+        row_provider = str((row or {}).get("provider") or "").strip().lower()
+        if saved and row_provider == provider:
             return saved, "saved", row
     return resolve_api_key_for_provider(provider, ""), "env", row
 
