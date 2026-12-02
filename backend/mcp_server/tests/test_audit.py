@@ -380,3 +380,27 @@ async def test_purge_drops_delivered_and_rejected_rows_older_than_90_days(sink, 
     sink.purge()
     assert [json.loads(row["detail"]) for row in _rows(db)] == [
         {"username": "old-undelivered"}, {"kid": "old-local"}, {"username": "recent-delivered"}]
+
+
+# --- security review 2026-12-01 --------------------------------------------
+
+async def test_stalled_delivery_is_logged_once_per_outage(sink, fake, caplog):
+    # While the API refuses this server, a refresh-reuse alert never reaches the operator's
+    # Discord. That must not be silent, and must not be a log line every five seconds either.
+    caplog.set_level(logging.WARNING, logger="mcp_server.audit")
+    fake.set_route("POST", AUDIT_EVENT_PATH, 401, {"detail": "mcp: unauthenticated"})
+    sink.record("login_ok", username="operator")
+    for _ in range(3):
+        assert await sink.flush() == 0
+    stalled = [line for line in _warning_lines(caplog) if "not being delivered" in line]
+    assert stalled == ["audit events are not being delivered: the API answered HTTP 401; alerts will not reach "
+                       "the operator until this clears"]
+
+    fake.clear_route("POST", AUDIT_EVENT_PATH)
+    assert await sink.flush() == 1
+    fake.set_route("POST", AUDIT_EVENT_PATH, 0, _failing_connect)
+    sink.record("login_ok", username="operator")
+    assert await sink.flush() == 0
+    stalled = [line for line in _warning_lines(caplog) if "not being delivered" in line]
+    assert len(stalled) == 2 and "the API could not be reached" in stalled[1]
+    assert "operator\"" not in caplog.text  # never the detail

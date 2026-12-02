@@ -11,7 +11,8 @@ Delivery is at least once. A row is marked delivered only after the API
 accepts it, and the server and the admin CLI each flush the same file, so a
 row can reach the API twice; it is never lost while the store survives unless
 the API rejects it. A transient failure ends the pass and the row is retried
-on the next one. A rejection (a 4xx that is about the row itself, such as 400,
+on the next one, and the first failure of an outage is logged, since alerts do
+not reach the operator while it lasts. A rejection (a 4xx that is about the row itself, such as 400,
 413 or 422) marks that row dead: it is logged once, skipped from then on and
 purged with the delivered rows, and the pass moves on, so one bad row never
 holds back the rows behind it.
@@ -102,6 +103,7 @@ class AuditSink:
         self._db = db
         self._api = api
         self._clock = clock
+        self._stalled = False  # the last delivery attempt failed in a way that is retried
 
     def record(self, event: str, **detail: Any) -> None:
         """Store one event; ValueError for an event outside AUTH_EVENTS and LOCAL_ONLY_EVENTS.
@@ -139,7 +141,13 @@ class AuditSink:
             self._db.query(_ATTEMPT_SQL, (now if outcome == "delivered" else None,
                                           now if outcome == "rejected" else None, row["id"]))
             if outcome == "retry":
+                if not self._stalled:  # once per outage, not once per pass
+                    self._stalled = True
+                    reason = "could not be reached" if status is None else f"answered HTTP {status}"
+                    logger.warning("audit events are not being delivered: the API %s; alerts will not reach the "
+                                   "operator until this clears", reason)
                 break
+            self._stalled = False
             if outcome == "rejected":
                 logger.warning("audit event %d (%s) rejected by the API with HTTP %d; it will not be retried",
                                row["id"], row["event"], status)
