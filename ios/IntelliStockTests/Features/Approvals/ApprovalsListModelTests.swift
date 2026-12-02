@@ -93,4 +93,15 @@ struct ApprovalsListModelTests {
         #expect(Route(path: "/approvals/" + longest) == .approval(longest))
         #expect(Route(path: "/approvals/ap_7F3c-9") == .approval("ap_7F3c-9"))
     }
+
+    /// Only a route miss means the server predates approvals. The server's own
+    /// 404s ("approval not found" for an unknown or another account's id,
+    /// "device not found") must not send the operator to redeploy the backend.
+    @Test func onlyARouteMissReadsAsAServerWithoutApprovals() {
+        #expect(approvalsErrorText(ApiError(message: "Not Found", statusCode: 404)) == kApprovalsNotOnServer)
+        #expect(approvalsErrorText(ApiError(message: "The server responded with status 404.", statusCode: 404)) == kApprovalsNotOnServer)
+        #expect(approvalsErrorText(ApiError(message: "approval not found", statusCode: 404)) == "This request isn't on this server for the signed-in account.")
+        #expect(approvalsErrorText(ApiError(message: "device not found", statusCode: 404)) == "device not found")
+        #expect(approvalsErrorText(ApiError(message: "mcp: disabled", statusCode: 409)) == "mcp: disabled")
+    }
 }

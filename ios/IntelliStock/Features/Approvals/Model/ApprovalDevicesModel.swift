@@ -1,8 +1,12 @@
 import Foundation
 import Observation
 
-/// Shown when the server answers 404: it predates the approvals routes.
+/// Shown when a route itself is missing (a 404 with no detail of the
+/// server's own): the server predates the approvals routes.
 nonisolated let kApprovalsNotOnServer = "This server doesn't have Jarvis approvals yet. Update the backend, then try again."
+/// The server's 404 for an approval id it doesn't hold for this user:
+/// unknown, purged, or made for another account.
+nonisolated let kApprovalNotFound = "This request isn't on this server for the signed-in account."
 /// The server accepts a new device's signatures this long after it registers
 /// (contract §5). Used when the receipt carries no `active_at`.
 nonisolated let kApprovalActivationDelay: TimeInterval = 600
@@ -25,13 +29,18 @@ nonisolated func approvalDeviceNameError(_ name: String) -> String? {
     return nil
 }
 
-/// The message for an approvals request that failed: a 404 means the server
-/// has no approvals routes; otherwise the server's or the client's message.
+/// The message for an approvals request that failed. A 404 from a missing
+/// route (FastAPI's "Not Found", or no detail at all) means the server has no
+/// approvals routes; the server's own 404s say what they mean ("approval not
+/// found" reads as `kApprovalNotFound`). Otherwise the server's or the
+/// client's message.
 nonisolated func approvalsErrorText(_ error: any Error) -> String {
-    if let api = error as? ApiError {
-        return api.statusCode == 404 ? kApprovalsNotOnServer : api.message
-    }
-    return error.localizedDescription
+    guard let api = error as? ApiError else { return error.localizedDescription }
+    guard api.statusCode == 404 else { return api.message }
+    if api.message == "approval not found" { return kApprovalNotFound }
+    let routeMiss = api.message == "Not Found"
+        || api.message == ApiError.from(status: 404, body: nil, transport: nil).message
+    return routeMiss ? kApprovalsNotOnServer : api.message
 }
 
 /// Settings › Jarvis approvals: registers this iPhone as an approver, lists
