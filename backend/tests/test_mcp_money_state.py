@@ -177,3 +177,46 @@ def test_use_store_patches_the_store_readers(store, monkeypatch):
     (P_INST, None, "unknown"), (P_INST, "bogus", "unknown")])
 def test_approval_reason(policy, state, expected):
     assert approval_reason(policy, state) == expected
+
+
+# -- unlinked non-equity instances (review must-fix 4) ------------------------------
+
+@pytest.mark.parametrize("kind", ["crypto", "kalshi", " Crypto "])
+def test_an_unlinked_non_equity_instance_is_unknown(seeded, kind):
+    """broker.py gives a crypto or kalshi instance with no brokerage its own
+    key/secret (and, with ALLOW_LEGACY_ENV_CREDS, the process's), so "no
+    account attached" does not hold for it: the gate cannot tell, and holds."""
+    seeded.insert("Instances", {"id": "own-creds", "kind": kind, "key": "k", "secret": "s"})
+    assert instance_money({"kind": kind}, {}) == "unknown"
+    assert resolve_money_state(P_INST, {"instance_id": "own-creds"}, None, CFG) == "unknown"
+    assert approval_reason(P_INST, "unknown") == "unknown"
+
+
+def test_an_unlinked_equity_instance_is_still_none(seeded):
+    # An equity instance without an exact linked brokerage is refused at startup.
+    assert instance_money({"kind": "stock"}, {}) == "none"
+    assert instance_money({}, {}) == "none"
+    assert resolve_money_state(P_INST, {"instance_id": "no-broker"}, None, CFG) == "none"
+
+
+def test_non_equity_kinds_match_the_broker():
+    import stock_credential_boundary
+    assert mcp_policy.NON_EQUITY_KINDS == stock_credential_boundary.NON_EQUITY_KINDS
+
+
+def test_a_strategy_used_by_an_unlinked_non_equity_instance_is_unknown(seeded):
+    seeded.insert("Instances", {"id": "own-creds", "kind": "crypto", "strategy_id": 299})
+    assert resolve_money_state(P_STRAT, {"strategy_id": "299"}, None, CFG) == "unknown"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ({"id": "new", "kind": "crypto"}, "unknown"),                 # copies the process's keys
+    ({"id": "new", "kind": "KALSHI", "run_command": True}, "unknown"),
+    ({"id": "new", "kind": "crypto", "brokerage_id": "b-paper"}, "paper"),
+    ({"id": "new", "kind": "crypto", "brokerage_id": "b-live"}, "live"),
+    ({"id": "new"}, "none"), ({"id": "new", "kind": "stock"}, "none"),
+])
+def test_creating_an_unlinked_non_equity_instance_is_unknown(seeded, body, expected):
+    """POST /instances: action_create_instance stores key/secret (the body's, or
+    APCA_API_KEY_ID / KEY from the environment) on a crypto or kalshi instance."""
+    assert resolve_money_state(P_BROK, {}, body, CFG) == expected

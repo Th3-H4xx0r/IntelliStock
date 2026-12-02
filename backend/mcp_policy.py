@@ -209,6 +209,9 @@ _APPROVAL_MONEY_STATES = frozenset({"live", "unknown", "protected"})
 
 # Combination order for the monetary part; "protected" is applied afterwards.
 _MONEY_RANK = {"none": 0, "paper": 1, "unknown": 2, "live": 3}
+# stock_credential_boundary.NON_EQUITY_KINDS, restated so this module stays free
+# of the credential code (a test holds the two equal).
+NON_EQUITY_KINDS = frozenset({"crypto", "kalshi"})
 _INSTANCES = "Instances"
 _BROKERAGES = "BrokerageAccounts"
 _STRATEGIES = "Strategies"
@@ -240,8 +243,18 @@ def brokerage_flag_money(row: dict | None) -> str:
     return "unknown"
 
 
+def _non_equity(kind: object) -> bool:
+    """True for the kinds broker.py lets trade without a linked brokerage."""
+    return isinstance(kind, str) and kind.strip().lower() in NON_EQUITY_KINDS
+
+
 def instance_money(inst: dict, brokerages: Mapping[str, dict | None]) -> str:
     """An Instances row's money: "none" when unlinked, else "paper", "live" or "unknown".
+
+    Only an unlinked equity instance is "none": the broker refuses to start it.
+    An unlinked crypto or kalshi instance trades on its own key and secret (or
+    the process's, with ALLOW_LEGACY_ENV_CREDS), which nothing here can tell
+    paper from live, so it is "unknown".
 
     A Kalshi account is paper or real per instance, so a Kalshi instance reads
     its brokerage's environment and its own kalshi_config, never alpaca_paper.
@@ -253,7 +266,7 @@ def instance_money(inst: dict, brokerages: Mapping[str, dict | None]) -> str:
     """
     brokerage_id = inst.get("brokerage_id")
     if not brokerage_id:
-        return "none"
+        return "unknown" if _non_equity(inst.get("kind")) else "none"
     row = brokerages.get(str(brokerage_id))
     if str(inst.get("kind") or "") != "kalshi":
         return brokerage_flag_money(row)
@@ -343,6 +356,10 @@ def _resolve_money_state(policy: dict, path_params: Mapping[str, str], body: obj
     paper_mode = body_map.get("paper_mode")
     if paper_mode is not None and paper_mode is not True:
         base = _worst(base, "live")
+    # POST /instances with a non-equity kind and no brokerage stores a key and
+    # secret on the new instance (the body's, or the process's own).
+    if base == "none" and _non_equity(body_map.get("kind")):
+        base = "unknown"
 
     if base in ("live", "unknown"):
         return base
