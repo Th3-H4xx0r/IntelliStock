@@ -36,13 +36,14 @@ and ends "failed" with MCP_DISABLED_RESULT; a deny still works.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import re
 import threading
 import unicodedata
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 
 from cryptography.exceptions import InvalidSignature
@@ -188,6 +189,9 @@ def create_approval(*, principal: dict, operation_id: str, method: str, path: st
     if getattr(result, "errors", 0):
         # ReQL-style partial success: no row means no approval to promise the caller.
         raise RuntimeError("mcp: approval insert rejected")
+    # Every new approval settles the ones time has decided, so an abandoned
+    # pending row's secrets go even where no sweep task runs.
+    _sweep_quietly(cfg=cfg, now=now, limit=SWEEP_ON_CREATE_BATCH)
     return row
 
 
@@ -276,6 +280,77 @@ def refresh_lazily(row: dict, *, cfg: McpConfig, now: datetime | None = None) ->
     if new is not None:
         return new
     return store.get(APPROVALS_TABLE, row["id"]) or row
+
+
+# -- the sweep --------------------------------------------------------------------
+
+SWEEP_BATCH = 500
+SWEEP_ON_CREATE_BATCH = 50
+SWEEP_INTERVAL_S = 60
+_SWEPT_STATUSES = ("pending", "approved")
+_sweep_task: asyncio.Task | None = None
+
+
+def sweep_expired(*, cfg: McpConfig, now: datetime | None = None, limit: int = SWEEP_BATCH) -> int:
+    """Apply refresh_lazily to the stored rows without waiting for a read; the
+    number of rows it settled.
+
+    A pending row holds the agent's request body as sent, secrets included (the
+    broker keys of a held POST /brokerages), and only a transition scrubs it.
+    Left to reads alone, an approval nobody lists keeps them for good. Oldest
+    first, at most `limit` rows of each status; a row that cannot be settled is
+    logged by exception type and skipped. Runs with MCP_ENABLED off too: the
+    kill switch must not strand secrets.
+    """
+    now = now or utc_now()
+    settled = 0
+    for status in _SWEPT_STATUSES:
+        oldest = store.order_by(store.filter(APPROVALS_TABLE, {"status": status}), index="created_at")
+        for row in store.run(store.limit(oldest, limit)):
+            try:
+                if refresh_lazily(row, cfg=cfg, now=now).get("status") != status:
+                    settled += 1
+            except Exception as exc:
+                # The type only: a message can quote the row.
+                _log.warning("mcp: approval sweep skipped a row (%s)", type(exc).__name__)
+    return settled
+
+
+def _sweep_quietly(*, cfg: McpConfig, now: datetime, limit: int) -> None:
+    """sweep_expired for a caller that must not fail because of it."""
+    try:
+        sweep_expired(cfg=cfg, now=now, limit=limit)
+    except Exception as exc:
+        _log.warning("mcp: approval sweep failed (%s)", type(exc).__name__)
+
+
+async def sweep_loop(*, interval_s: float = SWEEP_INTERVAL_S,
+                     config_loader: Callable[[], McpConfig] = McpConfig.from_env) -> None:
+    """sweep_expired in a worker thread every interval_s, until cancelled.
+
+    A failing sweep (the store down, the tables not created yet) is logged once
+    per run of the same exception type and tried again on the next turn.
+    """
+    last_error: str | None = None
+    while True:
+        try:
+            await asyncio.to_thread(lambda: sweep_expired(cfg=config_loader()))
+            last_error = None
+        except Exception as exc:
+            name = type(exc).__name__
+            if name != last_error:
+                _log.warning("mcp: approval sweep failed (%s); retrying every %s s", name, interval_s)
+            last_error = name
+        await asyncio.sleep(interval_s)
+
+
+def start_sweep_task() -> asyncio.Task:
+    """Start sweep_loop on the running event loop, once; the API's startup hook
+    calls this. The task is kept here so it is not garbage-collected."""
+    global _sweep_task
+    if _sweep_task is None or _sweep_task.done():
+        _sweep_task = asyncio.get_running_loop().create_task(sweep_loop(), name="mcp-approval-sweep")
+    return _sweep_task
 
 
 # -- reads ----------------------------------------------------------------------

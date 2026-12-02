@@ -317,3 +317,80 @@ def test_notify_runs_the_push_in_a_daemon_thread(monkeypatch):
     monkeypatch.setattr(mcp_approvals, "send_approval_push", fake)
     mcp_approvals.notify_approval_async({"id": "a1", "user_id": "u-op", "summary": "s"})
     assert done.wait(5) and seen["daemon"] is True and seen["row"]["id"] == "a1"
+
+
+# -- the expiry sweep (no read needed) ------------------------------------------
+
+def _stored(store, approval_id: str) -> dict:
+    return store.get(APPROVALS_TABLE, approval_id)
+
+
+def test_sweep_expires_and_scrubs_a_pending_row_nobody_read(store):
+    # A held POST /brokerages keeps the agent's broker keys; nobody lists it.
+    row = _make(body={"api_key": "AKSECRET", "secret": "SKSECRET", "name": "x"})
+    assert mcp_approvals.sweep_expired(cfg=CFG, now=T0 + timedelta(seconds=CFG.approval_ttl_s + 1)) == 1
+    stored = _stored(store, row["id"])
+    assert stored["status"] == "expired"
+    assert stored["body"] == {"api_key": "[redacted]", "secret": "[redacted]", "name": "x"}
+    assert "SECRET" not in json.dumps(stored)
+
+
+def test_sweep_leaves_a_live_pending_row_alone(store):
+    row = _make(body={"api_key": "AKSECRET"})
+    assert mcp_approvals.sweep_expired(cfg=CFG, now=T0 + timedelta(seconds=CFG.approval_ttl_s - 1)) == 0
+    assert _stored(store, row["id"]) == row
+
+
+def test_sweep_settles_a_stale_execution_claim(store):
+    row = _make(body={"password": "hunter2"})
+    cas_status(row["id"], expect="pending", patch={"status": "approved", "exec_claimed_at": iso_utc(T0)})
+    late = T0 + timedelta(seconds=CFG.approval_exec_stale_s + 1)
+    assert mcp_approvals.sweep_expired(cfg=CFG, now=late) == 1
+    stored = _stored(store, row["id"])
+    assert stored["status"] == "failed" and stored["body"] == {"password": "[redacted]"}
+
+
+def test_sweep_goes_on_past_a_row_it_cannot_settle(store, monkeypatch):
+    first, second = _make(now=T0), _make(now=T0 + timedelta(seconds=1))
+    real = mcp_approvals.refresh_lazily
+
+    def flaky(row, **kwargs):
+        if row["id"] == first["id"]:
+            raise RuntimeError("store hiccup")
+        return real(row, **kwargs)
+
+    monkeypatch.setattr(mcp_approvals, "refresh_lazily", flaky)
+    assert mcp_approvals.sweep_expired(cfg=CFG, now=T0 + timedelta(hours=1)) == 1
+    assert _stored(store, second["id"])["status"] == "expired"
+
+
+def test_creating_an_approval_sweeps_the_expired_ones(store):
+    old = _make(body={"token": "OLDSECRET"})
+    _make(now=T0 + timedelta(seconds=CFG.approval_ttl_s + 5))
+    stored = _stored(store, old["id"])
+    assert stored["status"] == "expired" and stored["body"] == {"token": "[redacted]"}
+
+
+def test_a_failing_sweep_does_not_fail_the_new_approval(store, monkeypatch):
+    monkeypatch.setattr(mcp_approvals, "sweep_expired", Mock(side_effect=RuntimeError("boom")))
+    assert _stored(store, _make()["id"])["status"] == "pending"
+
+
+def test_sweep_loop_keeps_sweeping_after_an_error(monkeypatch, caplog):
+    import asyncio
+
+    calls = []
+
+    def sweep(*, cfg, now=None, limit=None):
+        calls.append(cfg)
+        if len(calls) == 1:
+            raise RuntimeError("secret-looking message")
+        if len(calls) == 3:
+            raise asyncio.CancelledError()
+        return 0
+
+    monkeypatch.setattr(mcp_approvals, "sweep_expired", sweep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(mcp_approvals.sweep_loop(interval_s=0, config_loader=lambda: CFG))
+    assert calls == [CFG, CFG, CFG]
+    assert "RuntimeError" in caplog.text and "secret-looking message" not in caplog.text
