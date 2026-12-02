@@ -134,6 +134,12 @@ service token + CIDR + listener are; acting user header optional)
   "x-mcp-schema-hash": sha256 hex of json.dumps({"paths": paths, "components":
   components or {}}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
   .encode("utf-8") — paths AND components, so a body/response model change is seen.
+  An operation whose route sets no summary carries its docstring's first sentence as
+  "summary" (not FastAPI's title-cased function name); its "description" is the
+  docstring up to a form feed (\f), so developer notes after one stay out. A direct
+  tool's description is that description, led by the summary when the description
+  does not open with it. Every argument of a direct tool carries a "description"
+  (Path/Query/Field), enforced by backend/tests/test_mcp_tool_descriptions.py.
 - POST /internal/mcp/verify-password {"username": str, "password": str}
   → 200 {"user_id": str, "username": str} | 401 {"detail": "invalid credentials"} |
   429 {"detail": str, "retry_after_s": int}. Uses verify_password + the login limiter
