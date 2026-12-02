@@ -15,9 +15,9 @@ header:
   the raw socket peer and the acting user must all check out (anything else is a
   401), then the route's x-mcp policy decides (no policy or "never" is a 403).
   The body is then read whole (413 past MCP_MAX_BODY_BYTES; 415 unless it is
-  JSON sent as application/json, and also for JSON the gate cannot hash or
-  nests deeper than MAX_JSON_DEPTH), so the money decision, a held approval and
-  the route all see the same bytes. A non-read call must carry an
+  JSON sent as application/json, and also for JSON the gate cannot hash, that
+  nests deeper than MAX_JSON_DEPTH or holds a number too large for a float),
+  so the money decision, a held approval and the route all see the same bytes. A non-read call must carry an
   Idempotency-Key (428 without one). A repeat of a known key runs nothing: the
   identical request gets the stored response with X-MCP-Idempotent-Replay, any
   other request, or one while the first still runs, a 409. Then the caps
@@ -56,6 +56,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -317,6 +318,15 @@ def _reject_constant(name: str) -> object:
     raise ValueError(f"{name} is not JSON")
 
 
+def _finite_float(text: str) -> float:
+    """A JSON number as float; _Unprocessable when it overflows to infinity
+    (1e400): valid JSON, but no store or response can hold the inf it becomes."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise _Unprocessable()
+    return value
+
+
 def _nests_deeper_than(value: object, limit: int) -> bool:
     """True when dicts and lists nest more than `limit` levels; iterative, so it
     cannot run out of recursion itself."""
@@ -337,7 +347,8 @@ def _json_body(scope: Scope, body: bytes) -> object:
     NaN and Infinity are refused although Python reads them: they are not JSON,
     so a held call carrying one could never be stored or re-hashed by the app.
     _Unprocessable when containers nest past MAX_JSON_DEPTH, including nesting
-    so deep that the parser itself gives up.
+    so deep that the parser itself gives up, and for a number too large for a
+    float (1e400 reads as inf, which is the same problem).
     """
     if not body:
         return None
@@ -346,7 +357,7 @@ def _json_body(scope: Scope, body: bytes) -> object:
     if media_type != b"application/json":
         raise _NotJson()
     try:
-        parsed = json.loads(body, parse_constant=_reject_constant)
+        parsed = json.loads(body, parse_constant=_reject_constant, parse_float=_finite_float)
     except RecursionError as exc:
         raise _Unprocessable() from exc
     except ValueError as exc:

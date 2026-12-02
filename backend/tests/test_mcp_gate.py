@@ -259,7 +259,9 @@ def _nested(depth: int) -> bytes:
     b'{"x": "\\ud800"}',      # a lone surrogate: it parses, but cannot be UTF-8 encoded or hashed
     _nested(65),               # one level past the bound
     _nested(100_000),          # deep enough for the parser itself to give up
-], ids=["lone_surrogate", "depth_65", "depth_100k"])
+    b'{"x": 1e400}',           # valid JSON that Python reads as inf, which no store can hold
+    b'{"x": [-1E999]}',
+], ids=["lone_surrogate", "depth_65", "depth_100k", "overflow", "negative_overflow"])
 def test_json_the_gate_cannot_process_is_415_with_one_audit_row(probe, store, content):
     c, calls = probe
     res = c.post("/probe/write", content=content, headers={**JSON, **IDEM()})

@@ -79,7 +79,7 @@ For the MCP principal only:
 | cap exceeded | 429 | {"detail": str, "retry_after_s": int} (also Retry-After header) |
 | body over MCP_MAX_BODY_BYTES | 413 | {"detail": "mcp: request body too large"} |
 | non-empty body not sent as application/json, or not JSON | 415 | {"detail": "mcp: JSON body required"} |
-| JSON the gate cannot hash (a lone surrogate), or nested deeper than 64 | 415 | {"detail": "mcp: request body must be JSON the gate can process"} |
+| JSON the gate cannot hash (a lone surrogate), nested deeper than 64, or with a number too large for a float (1e400) | 415 | {"detail": "mcp: request body must be JSON the gate can process"} |
 | same Idempotency-Key while the first call still runs | 409 | {"detail": "mcp: Idempotency-Key request still in progress"} |
 | otherwise | route's own response | |
 
