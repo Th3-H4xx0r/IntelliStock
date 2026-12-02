@@ -166,6 +166,12 @@ const routes = [
     meta: { requiresAuth: true },
   },
   {
+    path: '/mcp',
+    name: 'mcp-settings',
+    component: () => import('../views/McpSettingsView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
     path: '/animation',
     name: 'animation',
     component: () => import('../views/AnimationView.vue'),
