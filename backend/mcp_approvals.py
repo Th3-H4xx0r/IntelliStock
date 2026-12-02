@@ -45,6 +45,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -73,6 +74,13 @@ STALE_EXECUTION_DETAIL = "mcp: execution outcome unknown (the API restarted mid-
 PUSH_TITLE = "Jarvis wants to act"
 PUSH_CATEGORY = "MCP_APPROVAL"
 
+# Per-value cuts for the push. With every value at its cut, each summary shape
+# still fits SUMMARY_MAX_CHARS beside the longest suffix, so nothing is cut twice.
+_WORD_MAX = 16
+_AMOUNT_MAX = 24
+_SYMBOL_MAX = 32
+_TARGET_MAX = 48
+
 _SUFFIXES = {
     "live": " — LIVE",
     "unknown": " — MONEY STATE UNKNOWN",
@@ -97,41 +105,74 @@ def _text(value: object) -> str:
     return " ".join(flat.split()) or "?"
 
 
+def _field(value: object, limit: int) -> str:
+    """_text cut to \`limit\` characters ("…" marks the cut), so no one value an
+    agent sends can push the rest of the summary, its target included, off the push."""
+    text = _text(value)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _number(value: object) -> str:
+    """An order size as the plain decimal number the order path will read.
+
+    float() and Decimal() accept "1e3", "1_000", leading zeros and non-ASCII
+    digits, any of which a human would misread on the push. A value that is not
+    a finite number is shown as sent (the order path refuses it).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return _field(value, _AMOUNT_MAX)
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return _field(value, _AMOUNT_MAX)
+    if not number.is_finite():
+        return _field(value, _AMOUNT_MAX)
+    text = format(number, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text if len(text) <= _AMOUNT_MAX else format(number, ".6E")
+
+
 def _amount(qty: object, notional: object) -> str:
     """An order's size for the push: the quantity, else "$" and the notional, else "?"."""
     if qty not in (None, ""):
-        return _text(qty)
+        return _number(qty)
     if notional not in (None, ""):
-        return "$" + _text(notional)
+        return "$" + _number(notional)
     return "?"
 
 
 def _summary_core(operation_id: str, method: str, path: str, path_params: Mapping[str, str],
                   body: object) -> str:
     fields = body if isinstance(body, dict) else {}
-    instance = _text(path_params.get("instance_id"))
+    instance = _field(path_params.get("instance_id"), _TARGET_MAX)
     if operation_id == "live_command":
         payload = fields.get("payload")
         payload = payload if isinstance(payload, dict) else {}
-        command = _text(fields.get("type"))
+        command = _field(fields.get("type"), _WORD_MAX)
+        if fields.get("type") == "submit_order" and str(payload.get("source") or "") == "swing_approval":
+            # broker.py sends this to the stored swing signal and reads no
+            # order field of the payload, so none is shown.
+            return f"submit_order swing approval {_field(payload.get('signal_id'), _TARGET_MAX)} on {instance}"
         if fields.get("type") == "submit_order":
             amount = _amount(payload.get("qty"), payload.get("notional"))
-            return (f"submit_order {_text(payload.get('side')).upper()} {amount} "
-                    f"{_text(payload.get('symbol'))} on {instance}")
+            return (f"submit_order {_field(payload.get('side'), _WORD_MAX).upper()} {amount} "
+                    f"{_field(payload.get('symbol'), _SYMBOL_MAX)} on {instance}")
         symbol = payload.get("symbol")
-        target = f" {_text(symbol)}" if symbol not in (None, "") else ""
+        target = f" {_field(symbol, _SYMBOL_MAX)}" if symbol not in (None, "") else ""
         return f"{command}{target} on {instance}"
     if operation_id == "brokerage_place_order":
         amount = _amount(fields.get("qty"), fields.get("notional"))
         order_type = fields.get("type")
-        return (f"{_text(fields.get('side')).upper()} {amount} {_text(fields.get('symbol'))} "
-                f"{'market' if order_type is None else _text(order_type)} "
-                f"on brokerage {_text(path_params.get('brokerage_id'))}")
+        return (f"{_field(fields.get('side'), _WORD_MAX).upper()} {amount} "
+                f"{_field(fields.get('symbol'), _SYMBOL_MAX)} "
+                f"{'market' if order_type is None else _field(order_type, _WORD_MAX)} "
+                f"on brokerage {_field(path_params.get('brokerage_id'), _TARGET_MAX)}")
     if operation_id in ("start_instance", "stop_instance"):
         return f"{operation_id.split('_', 1)[0]} instance {instance}"
     if operation_id == "swing_decide_signal":
-        return (f"{_text(fields.get('decision'))} swing signal {_text(path_params.get('signal_id'))} "
-                f"on {instance}")
+        return (f"{_field(fields.get('decision'), _WORD_MAX)} swing signal "
+                f"{_field(path_params.get('signal_id'), _TARGET_MAX)} on {instance}")
     return f"{_text(operation_id)}: {_text(method.upper())} {_text(path)}"
 
 

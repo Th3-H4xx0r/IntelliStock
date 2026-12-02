@@ -102,6 +102,42 @@ def test_summary_truncates_the_core_and_keeps_the_suffix():
     assert len(got) == 200 and got.endswith("… — PROTECTED PAPER") and got.startswith("edit_strategy: PUT /strategies/9")
 
 
+def test_summary_names_a_swing_approval_not_the_order_fields_the_broker_ignores():
+    # The broker routes payload.source == "swing_approval" to the stored swing
+    # signal and never reads symbol, side or qty; the push must not show them.
+    got = build_summary("live_command", "POST", "/p", {"instance_id": "alpaca-main"},
+                        {"type": "submit_order", "payload": {"source": "swing_approval", "signal_id": "sig-9",
+                                                             "symbol": "SPY", "side": "buy", "qty": 1}}, "live")
+    assert got == "submit_order swing approval sig-9 on alpaca-main — LIVE"
+
+
+@pytest.mark.parametrize("qty,shown", [
+    ("1e3", "1000"), ("1_000", "1000"), ("١٠٠٠", "1000"), ("１０００", "1000"), (" 25 ", "25"),
+    (1e3, "1000"), (2.5, "2.5"), ("0" * 300 + "9", "9"), ("1e400", "1.000000E+400"), ("lots", "lots"),
+    (True, "True"),
+])
+def test_summary_shows_an_order_size_as_the_number_the_broker_reads(qty, shown):
+    # float() and Decimal() read every spelling on the left as the number on the right.
+    live = build_summary("live_command", "POST", "/p", {"instance_id": "alpaca-main"},
+                         {"type": "submit_order", "payload": {"symbol": "TQQQ", "side": "buy", "qty": qty}}, "live")
+    assert live == f"submit_order BUY {shown} TQQQ on alpaca-main — LIVE"
+    manual = build_summary("brokerage_place_order", "POST", "/p", {"brokerage_id": "b1"},
+                           {"symbol": "TQQQ", "side": "buy", "notional": qty}, "live")
+    assert manual == f"BUY ${shown} TQQQ market on brokerage b1 — LIVE"
+
+
+@pytest.mark.parametrize("field", ["symbol", "side", "qty"])
+def test_a_long_order_field_cannot_push_the_target_out_of_the_summary(field):
+    payload = {"symbol": "TQQQ", "side": "buy", "qty": 1, field: "A" * 400}
+    live = build_summary("live_command", "POST", "/p", {"instance_id": "alpaca-main"},
+                         {"type": "submit_order", "payload": payload}, "live")
+    assert live.endswith(" on alpaca-main — LIVE") and len(live) <= 200
+    manual = build_summary("brokerage_place_order", "POST", "/p", {"brokerage_id": "b-live"}, payload, "live")
+    assert manual.endswith(" on brokerage b-live — LIVE") and len(manual) <= 200
+    if field != "symbol":
+        assert "TQQQ" in live and "TQQQ" in manual
+
+
 def test_summary_flattens_control_characters_an_agent_could_hide_text_with():
     got = build_summary("live_command", "POST", "/p", {"instance_id": "alpaca-main"},
                         {"type": "submit_order", "payload": {"symbol": "TQQQ\n\nnothing to see", "side": "buy",
