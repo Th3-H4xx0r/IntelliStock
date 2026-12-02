@@ -182,6 +182,13 @@ Public listener, human JWT (get_current_user, "via" absent):
   again. An approval claimed for execution that has no result after
   MCP_APPROVAL_EXEC_STALE_S reads "failed", with result {"detail": "mcp: execution
   outcome unknown (the API restarted mid-execution); check orders"}.
+  Before an approved money call is replayed, the money state of its target is
+  resolved again. When it is now above the one the summary showed (protected <
+  unknown < live: an instance relinked to a live account after the hold), nothing
+  runs: the approval ends "failed" with result_status null and a result detail
+  naming both states. The agent asks again and the human sees the true state.
+  The summary of a call with no summary of its own lists its query and top-level
+  body fields ("op: METHOD path [k=v, …]"), never a secret-named value.
   GET /mcp/approvals answers 400 for a status other than pending or all, and clamps
   limit to 1..200. DELETE /mcp/approval-devices/{device_id} answers 404
   {"detail": "device not found"} for an unknown, foreign or already revoked device.
