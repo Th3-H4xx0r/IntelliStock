@@ -208,10 +208,23 @@ def test_every_public_route_carries_a_real_reason():
 # --- PUT /auth/users/{id} ------------------------------------------------
 
 
+# The callers' own rows, as _require_callers_password reads them: a password
+# change needs the CALLER's current password, whoever the target is.
+CALLER_ROWS = {
+    "root-1": {"id": "root-1", "username": "root", "password_hash": "root-hash"},
+    "bob-1": {"id": "bob-1", "username": "bob", "password_hash": "bob-hash"},
+}
+CALLER_PASSWORDS = {("roots-password", "root-hash"), ("bobs-password", "bob-hash")}
+
+
 def _put(monkeypatch, *, target, actor, **body_kwargs):
+    import auth_utils
     from api import main
 
     calls = {}
+    auth_utils.reset_login_rate_limit()
+    monkeypatch.setattr(main, "get_user_by_id", lambda conn, user_id: CALLER_ROWS.get(user_id))
+    monkeypatch.setattr(main, "verify_password", lambda p, h: (p, h) in CALLER_PASSWORDS)
 
     def _fake_update(conn, user_id, password=None, email=None):
         calls.update(user_id=user_id, password=password, email=email)
@@ -229,7 +242,8 @@ BOB = {"id": "bob-1", "username": "bob"}
 
 
 def test_a_user_may_change_their_own_password(monkeypatch):
-    _res, calls = _put(monkeypatch, target="bob-1", actor=BOB, password="newpassword")
+    _res, calls = _put(monkeypatch, target="bob-1", actor=BOB, password="newpassword",
+                       current_password="bobs-password")
     assert calls["user_id"] == "bob-1" and calls["password"] == "newpassword"
 
 
@@ -241,8 +255,17 @@ def test_a_user_may_change_their_own_email(monkeypatch):
 def test_any_signed_in_user_may_change_another_users_password(monkeypatch):
     """Operator decision 2026-09-11: one class of user, so user administration
     is not a separate privilege."""
-    _res, calls = _put(monkeypatch, target="root-1", actor=BOB, password="reset-password")
+    _res, calls = _put(monkeypatch, target="root-1", actor=BOB, password="reset-password",
+                       current_password="bobs-password")
     assert calls["user_id"] == "root-1" and calls["password"] == "reset-password"
+
+
+def test_a_password_change_needs_the_callers_own_password(monkeypatch):
+    """Missing, or the TARGET's password rather than the caller's: refused."""
+    for kwargs in ({}, {"current_password": "roots-password"}):
+        with pytest.raises(HTTPException) as ei:
+            _put(monkeypatch, target="root-1", actor=BOB, password="reset-password", **kwargs)
+        assert ei.value.status_code == 403
 
 
 def test_deleting_yourself_is_still_refused(monkeypatch):
@@ -356,7 +379,8 @@ def test_a_password_change_kills_the_old_token_and_a_fresh_login_works(live_api)
     changed = client.put(
         f"/auth/users/{row['id']}",
         headers=old_auth,
-        json={"password": "an-even-longer-new-password"},
+        json={"password": "an-even-longer-new-password",
+              "current_password": OPERATOR_PASSWORD},
     )
     assert changed.status_code == 200, changed.text
 
