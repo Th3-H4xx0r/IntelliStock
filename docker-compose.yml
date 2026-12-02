@@ -449,9 +449,12 @@ services:
     # Default user (neo4j) is created on first container startup when NEO4J_AUTH is set.
     # NEO4J_PASSWORD must be set in .env (install.sh/install.ps1 auto-generate one).
     # The compose file refuses to render with the legacy literal default.
+    # Host loopback by default (MCP security review finding S-12): the stack's
+    # services use bolt://neo4j:7687 on the Docker network; another machine
+    # uses an SSH tunnel. NEO4J_BIND_ADDR overrides it, re-opening S-12.
     ports:
-      - "7474:7474"   # HTTP (browser)
-      - "7687:7687"   # Bolt (drivers)
+      - "${NEO4J_BIND_ADDR:-127.0.0.1}:7474:7474"   # HTTP (browser)
+      - "${NEO4J_BIND_ADDR:-127.0.0.1}:7687:7687"   # Bolt (drivers)
     environment:
       - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env (run install.sh/install.ps1 to auto-generate)}
       - NEO4J_PLUGINS=["apoc"]
@@ -563,12 +566,16 @@ services:
     # --cache-size: MB for query cache (default is half of available); more = better throughput
     command: rethinkdb --bind all -d /data --cache-size 2048
     # RethinkDB runs unauthenticated, so the publish address decides who can
-    # read/write the whole database. Default 0.0.0.0 assumes the host is only
-    # reachable over a private network (Tailscale); set RETHINKDB_BIND_ADDR to
-    # a specific interface (or 127.0.0.1) on any host with a public address.
+    # read/write the whole database. The default is the host's loopback: the
+    # stack's own services reach it as rethinkdb:28015 on the Docker network,
+    # and from another machine it is an SSH tunnel away
+    # (ssh -L 28015:127.0.0.1:28015 <host>). A 0.0.0.0 publish was also
+    # reachable from every container on the host, the MCP server's included
+    # (MCP security review finding S-12). RETHINKDB_BIND_ADDR overrides it;
+    # any non-loopback address re-opens S-12, a tailnet address included.
     ports:
-      - "${RETHINKDB_BIND_ADDR:-0.0.0.0}:28015:28015"   # Driver port
-      - "${RETHINKDB_BIND_ADDR:-0.0.0.0}:${RETHINKDB_WEB_PORT:-8080}:8080"   # Admin UI
+      - "${RETHINKDB_BIND_ADDR:-127.0.0.1}:28015:28015"   # Driver port
+      - "${RETHINKDB_BIND_ADDR:-127.0.0.1}:${RETHINKDB_WEB_PORT:-8080}:8080"   # Admin UI
     volumes:
       - rethinkdb_data:/data
     restart: unless-stopped
@@ -625,14 +632,14 @@ networks:
   # internal, because an internal network cannot publish 127.0.0.1:8090 for
   # tailscale serve. So the mcp container is not cut off from the rest of the
   # host: through the gateway it reaches the internet and every host port
-  # published on 0.0.0.0. With this file's defaults that is RethinkDB
-  # 28015/8080 (unauthenticated), Neo4j 7474/7687, backend 5000, discord-bot
-  # 8050, frontend 3000 and the public API. Postgres is out of reach only
-  # because it binds 127.0.0.1 by default. Recommended: set
-  # RETHINKDB_BIND_ADDR to 127.0.0.1 and bind Neo4j's ports to 127.0.0.1 (or
-  # drop them). A tailnet address would not help: the container can reach
-  # every host address. Or add a DOCKER-USER rule on the host that admits new
-  # connections from 172.31.250.10 only to the api's :8012.
+  # published on 0.0.0.0. With this file's defaults that is backend 5000,
+  # discord-bot 8050, frontend 3000 and the public API. RethinkDB, Neo4j and
+  # Postgres are out of reach because they bind 127.0.0.1 by default
+  # (RETHINKDB_BIND_ADDR, NEO4J_BIND_ADDR, POSTGRES_BIND_ADDR); setting any of
+  # them to another address puts that database back in reach, a tailnet
+  # address included: the container can reach every host address. A
+  # DOCKER-USER rule on the host admitting new connections from 172.31.250.10
+  # only to the api's :8012 would close the rest.
   mcp_net:
     name: intellistock_mcp_net
     driver: bridge
