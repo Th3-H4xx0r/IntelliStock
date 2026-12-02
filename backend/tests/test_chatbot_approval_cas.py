@@ -28,8 +28,12 @@ if _BACKEND not in sys.path:
 def conv(store, monkeypatch):
     """chatbot.conversations, reading and writing through the conftest store."""
     import chatbot.conversations as conversations
+    import mcp_settings
 
     monkeypatch.setattr(conversations, "store", store)
+    # The approve paths read the chatbot approval expiry from the MCP settings (none set: never expires).
+    monkeypatch.setattr(mcp_settings, "store", store)
+    mcp_settings.invalidate_cache()
     return conversations
 
 
@@ -711,3 +715,93 @@ def test_mcp_confirm_survives_a_malformed_block_result(conv, store, monkeypatch,
     out = mcp_bridge.resolve_mcp_pending(conn=None, user={"id": "u1"}, conversation_id=cid,
                                          message_id=mid, approved=True)
     assert len(ran) == 1 and out[0]["role"] == "tool" and persisted == out
+
+
+
+# -- approval expiry (MCP security review finding C-10) -------------------------------------------------
+
+
+def _expire_after(store, minutes):
+    """The operator's chatbot approval expiry, as the app's MCP settings save it."""
+    import mcp_settings
+
+    store.insert("McpSettings", {"id": "settings", "chatbot_approval_ttl_min": minutes}, conflict="replace")
+    mcp_settings.invalidate_cache()
+
+
+def _age(conv, store, cid, mid, minutes):
+    """Make the pending message minutes old."""
+    from datetime import datetime, timedelta
+
+    doc = store.get(conv.TABLE, cid)
+    messages = [dict(m) for m in doc["messages"]]
+    for m in messages:
+        if m["id"] == mid:
+            m["created_at"] = (datetime.utcnow() - timedelta(minutes=minutes)).isoformat() + "Z"
+    store.update(conv.TABLE, cid, {"messages": messages})
+
+
+def _path(name, conv, store, monkeypatch):
+    appended = []
+    handle = (_mcp if name == "mcp_confirm" else _confirm)(conv, store, monkeypatch)
+    monkeypatch.setattr(conv, "append_messages", lambda c, u, cid_, msgs: appended.extend(msgs))
+    handle.recorded = appended
+    return handle
+
+
+@pytest.mark.parametrize("name", ["mcp_confirm", "confirm_tool"])
+def test_an_expired_approval_never_runs(conv, store, monkeypatch, name):
+    h = _path(name, conv, store, monkeypatch)
+    _expire_after(store, 30)
+    _age(conv, store, h.cid, h.mid, 31)
+    with pytest.raises(ValueError, match="expired"):
+        h.approve()
+    assert h.calls == []
+    msg = conv.find_message(conv.get_conversation(None, "u1", h.cid), h.mid)
+    assert msg["status"] == conv.STATUS_COMPLETE and msg.get("pending_tool") is None
+    assert [json.loads(m["content"])["error"] for m in h.recorded] == ["approval_expired"]
+    with pytest.raises(ValueError):
+        h.approve()                                   # nothing pending any more
+    assert h.calls == []
+
+
+@pytest.mark.parametrize("name", ["mcp_confirm", "confirm_tool"])
+def test_an_approval_inside_the_expiry_runs_once(conv, store, monkeypatch, name):
+    h = _path(name, conv, store, monkeypatch)
+    _expire_after(store, 30)
+    _age(conv, store, h.cid, h.mid, 29)
+    h.approve()
+    assert h.calls == [{"qty": 1}]
+
+
+@pytest.mark.parametrize("name", ["mcp_confirm", "confirm_tool"])
+def test_with_no_expiry_set_an_old_approval_still_runs(conv, store, monkeypatch, name):
+    # Today's behaviour stays the default: nothing expires until the operator sets a limit.
+    h = _path(name, conv, store, monkeypatch)
+    _age(conv, store, h.cid, h.mid, 60 * 24 * 30)
+    h.approve()
+    assert h.calls == [{"qty": 1}]
+
+
+@pytest.mark.parametrize("name", ["mcp_confirm", "confirm_tool"])
+def test_a_decline_is_never_blocked_by_the_expiry(conv, store, monkeypatch, name):
+    h = _path(name, conv, store, monkeypatch)
+    _expire_after(store, 30)
+    _age(conv, store, h.cid, h.mid, 31)
+    h.decline()
+    assert h.calls == []
+
+
+@pytest.mark.parametrize("name", ["mcp_confirm", "confirm_tool"])
+def test_unreadable_settings_refuse_the_approval_and_keep_it_pending(conv, store, monkeypatch, name):
+    import mcp_settings
+
+    h = _path(name, conv, store, monkeypatch)
+    broken = SimpleNamespace(get=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")))
+    monkeypatch.setattr(mcp_settings, "store", broken)
+    mcp_settings.invalidate_cache()
+    with pytest.raises(ValueError, match="unavailable"):
+        h.approve()
+    assert h.calls == []
+    msg = conv.find_message(conv.get_conversation(None, "u1", h.cid), h.mid)
+    assert msg["status"] == "pending_confirmation"

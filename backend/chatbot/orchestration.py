@@ -599,6 +599,13 @@ def confirm_pending_tool(
             }],
         }
 
+    if approved:
+        # An approval past the operator's expiry (MCP settings) ends as expired
+        # and never runs; with no expiry set nothing changes (review C-10).
+        from chatbot.approval_expiry import refuse_if_expired
+        refuse_if_expired(conn, user_id, conv_id, pending_message_id, pending_msg,
+                          changes=resolved(pending_msg))
+
     # Approve moves the message to "executing" while the tool runs; decline
     # resolves it outright. Either way the swap only succeeds from "pending",
     # so an approve racing a decline applies exactly one.

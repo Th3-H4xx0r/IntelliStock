@@ -34,7 +34,7 @@ PRINCIPAL = {"id": "u-op", "username": "operator", "via": "mcp", "client": "jarv
 # Every module that binds `store` at module level and that an MCP test reads
 # through. use_store skips the ones a later task has not written yet.
 MCP_STORE_MODULES = ("mcp_policy", "mcp_audit", "mcp_approvals", "mcp_idempotency",
-                     "mcp_caps", "auth_utils", "interactive_utils")
+                     "mcp_caps", "auth_utils", "interactive_utils", "mcp_settings")
 
 
 def mcp_env(monkeypatch, **overrides) -> None:
@@ -52,6 +52,15 @@ def mcp_env(monkeypatch, **overrides) -> None:
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, str(value))
+    _forget_settings()
+
+
+def _forget_settings() -> None:
+    """Drop the cached copy of the app's MCP settings, so a test reads its own store and environment."""
+    import mcp_settings
+
+    mcp_settings.invalidate_cache()
+    mcp_settings._token_cache.clear()
 
 
 def use_store(monkeypatch, store) -> None:
@@ -68,6 +77,7 @@ def use_store(monkeypatch, store) -> None:
                 raise
             continue
         monkeypatch.setattr(module, "store", store)
+    _forget_settings()
 
 
 def seed_money_fixture(store) -> None:

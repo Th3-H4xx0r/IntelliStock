@@ -110,7 +110,8 @@ ALL_TABLES: tuple = (
     "LearningObservationRollups", "LearningObservations", "LearningOutcomes",
     "LearningReports", "LiveBootAudit", "LiveCommands", "LiveDecisionAudit",
     "LiveOrderLifecycle", "LiveOrderWAL", "LivePrices", "LivePricesStocks", "LiveState",
-    "McpApprovalDevices", "McpApprovals", "McpAudit", "McpIdempotency",
+    "McpAdminCommands", "McpApprovalDevices", "McpApprovals", "McpAudit", "McpIdempotency",
+    "McpSettings",
     "MlNewsLLMPromptCache", "Models", "MoveEvents", "NewsLLM", "NewsLLMCache", "NewsLLMPromptCache",
     "NewsRaw", "NewsScored", "NexusGraphBuilds", "NexusRuntimeState",
     "NexusStrategyCache", "NotificationPreferences", "OutlierGraphPeers",
@@ -350,6 +351,15 @@ _SPECS = [
               indexed_fields=("ts", "user_id", "operation_id"),
               retention=RetentionSpec(field="ts", days_env="RETAIN_MCP_AUDIT_DAYS",
                                       default_days=365)),
+    # MCP settings saved in the web and iOS apps (backend/mcp_settings.py): row
+    # "settings" (the switch and the sign-in settings; no secret ever) and row
+    # "status" (the MCP container's last report). McpAdminCommands holds what
+    # the operator asked the MCP container to do (enroll, revoke, clear a
+    # lockout) until it pulls them on its next sync; kept 30 days.
+    TableSpec("McpSettings", notify=False),
+    TableSpec("McpAdminCommands", notify=False, indexed_fields=("status", "created_at"),
+              retention=RetentionSpec(field="created_at", days_env="RETAIN_MCP_ADMIN_COMMANDS_DAYS",
+                                      default_days=30)),
     # r.now() wrote a native time on these; the ported writer stores an
     # ISO-8601 string and time_fields decodes it back to a tz-aware datetime,
     # so readers see the same Python type they saw under RethinkDB.
