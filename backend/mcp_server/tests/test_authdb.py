@@ -152,6 +152,21 @@ def test_nested_tx_rolls_back_only_the_inner_block(db):
     assert {row["key"] for row in db.query("SELECT key FROM server_state")} == {"outer", "kept"}
 
 
+def test_nested_tx_surfaces_the_error_that_ended_the_whole_transaction(db):
+    # SQLite itself rolls the whole transaction back on some errors (a full disk, an I/O error, OR ROLLBACK).
+    # The savepoint is then gone; trying to roll back to it must not hide the error that caused all this.
+    db.query("INSERT INTO server_state (key, value) VALUES ('dup', '1')")
+    with pytest.raises(sqlite3.IntegrityError):
+        with db.tx() as conn:
+            conn.execute("INSERT INTO server_state (key, value) VALUES ('outer', '1')")
+            with db.tx() as inner:
+                inner.execute("INSERT OR ROLLBACK INTO server_state (key, value) VALUES ('dup', '2')")
+    assert [tuple(row) for row in db.query("SELECT key, value FROM server_state")] == [("dup", "1")]
+    with db.tx() as conn:  # the handle is usable afterwards
+        conn.execute("INSERT INTO server_state (key, value) VALUES ('later', '1')")
+    assert db.query_one("SELECT value FROM server_state WHERE key = 'later'")["value"] == "1"
+
+
 def test_tx_excludes_other_threads(db):
     inside, release, seen = threading.Event(), threading.Event(), []
 
