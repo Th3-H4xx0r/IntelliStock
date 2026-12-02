@@ -7555,6 +7555,75 @@ def _strategy_lab_live_schedule(cached_strategies):
         return None
 
 
+_strategy_lab_orders_seen = {}
+"""Orders this process let through _strategy_lab_same_day_gate, keyed
+"<NY date>|<symbol>" -> {"buy": n, "sell": n}. The ceiling counts these as
+well as the broker's own count, so a stale refresh cannot let a loop run."""
+
+
+def _strategy_lab_paper_live_cfg(cached_strategies):
+    """The merged config of a Strategy Lab paper forward-test lane, or None.
+
+    Non-None only live, on an Alpaca PAPER account (the broker's own
+    live_broker_paper), for a document whose ENABLED strategy_lab lane sets
+    strategy_lab_paper_live_enabled. The two exemptions below key off this, so
+    no other document, lane or account can reach them."""
+    if globals().get("mode") != MODE_LIVE:
+        return None
+    if str(globals().get("live_broker_type") or "").strip().lower() != "alpaca":
+        return None
+    if globals().get("live_broker_paper") is not True:
+        return None
+    try:
+        from strategy_lab_live import paper_live_config
+        return paper_live_config(cached_strategies)
+    except Exception:
+        return None
+
+
+def _strategy_lab_same_day_gate(symbol, side, adapter, cached_strategies, now):
+    """None (the restart guard as is) for every order but a Strategy Lab paper
+    lane's intraday leg (TQQQ/SQQQ). For those: (allowed, entry_sequence, why)
+    from strategy_lab_live.same_day_order_gate, a daily order ceiling per
+    symbol that replaces the one-order-per-side-per-day guard. The noise
+    sleeve exits and re-enters several times a session; the guard dropped
+    every one of those trades on paper."""
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    cfg = _strategy_lab_paper_live_cfg(cached_strategies)
+    if cfg is None or adapter is None or not callable(getattr(adapter, "orders_today_count", None)):
+        return None
+    from strategy_lab_live import same_day_order_gate
+
+    ts = now if isinstance(now, _dt.datetime) else _dt.datetime.now(_dt.timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=_dt.timezone.utc)
+    day = ts.astimezone(_ZI("America/New_York")).date().isoformat()
+    for stale in [k for k in _strategy_lab_orders_seen if not k.startswith(day + "|")]:
+        _strategy_lab_orders_seen.pop(stale, None)
+    return same_day_order_gate(cfg, symbol, side, counts=adapter,
+                               local=_strategy_lab_orders_seen, day=day)
+
+
+def _strategy_lab_paper_exemptions(cached_strategies):
+    """Per tick: tell the live adapter whether this is a Strategy Lab paper
+    forward test, which skips the adapter's PDT pre-submit block (FINRA retired
+    the pattern-day-trader rule on 2026-06-04). False for everything else,
+    so the block is unchanged for every other document and account."""
+    adapter = globals().get("live_adapter")
+    if adapter is None:
+        return
+    try:
+        exempt = _strategy_lab_paper_live_cfg(cached_strategies) is not None
+    except Exception:
+        exempt = False
+    try:
+        adapter._pdt_preflight_exempt = bool(exempt)
+    except Exception:
+        pass
+
+
 def run_run_once_strategies(specs, symbols, prices, current_time, data=None, portfolio_emulator=None, time_increment=None, alpaca_key=None, alpaca_secret=None, strategy_caches=None, alpaca_data_feed=None, mode=None):
     """
     Run strategies that have execution_scope "run_once". Each returns a dict mapping symbol -> score (and optional reason).
@@ -11809,8 +11878,12 @@ def _live_order_dependency_snapshot(adapter, intent):
 def _build_strategy_stock_intent(
         order_service, portfolio, *, symbol, decision, price, current_time,
         cash_to_use, sell_fraction, action_intents, is_risk_exit,
-        risk_snapshot_id, quote_at, bracket=None, next_open_sell=False):
+        risk_snapshot_id, quote_at, bracket=None, next_open_sell=False,
+        entry_sequence=0):
     """Create the immutable intent for one normal/risk strategy emission.
+
+    ``entry_sequence`` (2026-12-02) is non-zero only for a Strategy Lab paper
+    re-entry buy (_strategy_lab_same_day_gate); see OrderIntent.entry_sequence.
 
     ``next_open_sell`` (swing-port fix wave, FW-str-I1): a swing exit is a
     plain MARKET DAY sell, which Alpaca queues for the open (ST's exit), never
@@ -11939,6 +12012,7 @@ def _build_strategy_stock_intent(
         tif="day",
         extended_hours=bool(style.get("extended_hours")),
         reference_price=Decimal(str(price)),
+        entry_sequence=int(entry_sequence or 0) if decision == 1 else 0,
     )
 
 
@@ -16404,6 +16478,7 @@ while not shutdown_requested:
                 # instance. See _strategy_lab_live_schedule.
                 if _sched_cfg is None:
                     _sched_cfg = _strategy_lab_live_schedule(_cached_strategies)
+                _strategy_lab_paper_exemptions(_cached_strategies)
                 _next_wake_utc, _tick_mode = _scheduler_get_next_wake(
                     _now_utc_for_sched, _tick_marker, config=_sched_cfg,
                 )
@@ -21151,6 +21226,7 @@ while not shutdown_requested:
                                         "yellow",
                                     )
 
+                            _lab_entry_seq = 0
                             try:
                                 _already = (
                                     mode == MODE_LIVE
@@ -21159,6 +21235,25 @@ while not shutdown_requested:
                                 )
                             except Exception:
                                 _already = False
+                            # 2026-12-02: a Strategy Lab paper forward test's
+                            # intraday legs (TQQQ/SQQQ) trade several times a
+                            # session; for them a daily order ceiling replaces
+                            # the guard below, and a re-entry buy carries an
+                            # entry sequence so its order identity is not the
+                            # morning's. None, the guard exactly as it was, for
+                            # every other symbol, document and account.
+                            if mode == MODE_LIVE:
+                                try:
+                                    _lab_gate = _strategy_lab_same_day_gate(
+                                        symbol, _side_word, portfolio_emulator,
+                                        _cached_strategies, current_time)
+                                except Exception:
+                                    _lab_gate = None
+                                if _lab_gate is not None:
+                                    _already = not _lab_gate[0]
+                                    _lab_entry_seq = int(_lab_gate[1] or 0)
+                                    _log(f"[strategy-lab] {_lab_gate[2]}",
+                                         "cyan" if _lab_gate[0] else "red")
                             if _already:
                                 _log(
                                     f"SKIP {_side_word.upper()} {symbol} — already ordered "
@@ -21426,6 +21521,7 @@ while not shutdown_requested:
                                                     and _swing_next_open_exit(
                                                         nexus_hint, _z21_intents)
                                                 ),
+                                                entry_sequence=_lab_entry_seq if decision == 1 else 0,
                                             )
                                         )
                                         if _swing_sell:

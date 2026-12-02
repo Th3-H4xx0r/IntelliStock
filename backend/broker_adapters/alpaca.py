@@ -298,6 +298,15 @@ class AlpacaAdapter(BrokerAdapter):
         # duplicate submissions after a restart (complements Fix A's
         # date-keyed cid idempotency at the Alpaca API layer).
         self._orders_today: dict[str, set[str]] = {}
+        # 2026-12-02: the same orders COUNTED per symbol and side
+        # ({symbol: {side: n}}). Read only by the Strategy Lab paper
+        # same-day gate (broker._strategy_lab_same_day_gate).
+        self._orders_today_counts: dict[str, dict[str, int]] = {}
+        # 2026-12-02: set per tick by broker._strategy_lab_paper_exemptions,
+        # True only for a Strategy Lab paper forward-test document on a paper
+        # account. Skips the PDT branch of _preflight_buy (FINRA retired the
+        # rule 2026-06-04); the cash check stays.
+        self._pdt_preflight_exempt: bool = False
         # F3: NY-midnight rollover for _orders_today cache.
         self._last_orders_refresh_ny_date: Optional[str] = None
         # Cached buying-power. Refreshed by refresh_cash().
@@ -640,6 +649,7 @@ class AlpacaAdapter(BrokerAdapter):
         operators a clear "already bought today — skip" log line.
         """
         out: dict[str, set[str]] = {}
+        counts: dict[str, dict[str, int]] = {}
         try:
             from alpaca.trading.requests import GetOrdersRequest
             from alpaca.trading.enums import QueryOrderStatus
@@ -663,6 +673,7 @@ class AlpacaAdapter(BrokerAdapter):
             )
             with self._lock:
                 self._orders_today = dict(out)
+                self._orders_today_counts = {}
             return out
         for o in orders:
             try:
@@ -683,10 +694,13 @@ class AlpacaAdapter(BrokerAdapter):
                 side = str(getattr(o.side, "value", o.side) if getattr(o, "side", None) else "").lower()
                 if sym and side in ("buy", "sell"):
                     out.setdefault(sym, set()).add(side)
+                    bucket = counts.setdefault(sym, {})
+                    bucket[side] = bucket.get(side, 0) + 1
             except Exception:
                 continue
         with self._lock:
             self._orders_today = dict(out)
+            self._orders_today_counts = counts
             # 2026-04-23 F3: stamp the NY session date so maybe_rollover()
             # can detect a midnight rollover without a second REST call.
             try:
@@ -763,6 +777,20 @@ class AlpacaAdapter(BrokerAdapter):
         except Exception:
             return False
 
+    def orders_today_count(self, symbol: str, side: Optional[str] = None) -> int:
+        """How many non-rejected orders of symbol (of side, or of both) were
+        submitted today, per the last refresh_orders_today call. 0 before
+        any refresh. Read by the Strategy Lab paper same-day gate."""
+        try:
+            with self._lock:
+                bucket = dict((getattr(self, "_orders_today_counts", {}) or {})
+                              .get(str(symbol).upper()) or {})
+            if side is None:
+                return int(sum(bucket.values()))
+            return int(bucket.get(str(side).lower(), 0))
+        except Exception:
+            return 0
+
     # --- Order submission ---
 
     def _account_risk_facts(self) -> Optional[tuple[float, float, int]]:
@@ -832,6 +860,12 @@ class AlpacaAdapter(BrokerAdapter):
         if facts is None:
             return
         equity, cash, day_trades = facts
+        if getattr(self, "_pdt_preflight_exempt", False) is True and self._paper is True:
+            # Strategy Lab paper forward test only (set per tick by the
+            # broker). FINRA retired the pattern-day-trader rule on 2026-06-04
+            # and Alpaca removed daytrade_count from the account on
+            # 2026-07-06; the cash check in preflight_order still applies.
+            day_trades = 0
         est_price = float(limit_price or 0.0)
         if est_price <= 0:
             est_price = float(self._last_prices.get(str(symbol).upper(), 0) or 0.0)

@@ -193,9 +193,17 @@ DEFAULTS = {
     # Calendar days of 15-minute bars fetched on each live tick (the noise band
     # needs 16 sessions; 45 days is about 30).
     "live_bar_lookback_days": 45,
-    # Below $25k of equity Alpaca allows 3 day trades in 5 sessions and the
-    # adapter then blocks every buy; the noise sleeve day-trades every session.
-    "live_min_equity_usd": 25000.0,
+    # No decisions below this equity. FINRA retired the pattern-day-trader rule
+    # (the $25k minimum and the 3-day-trades-in-5 limit) on 2026-06-04 and
+    # Alpaca moved to intraday margin that day; what is left is the Reg T
+    # $2,000 minimum for a margin account. Raise it to stop a shrinking account.
+    "live_min_equity_usd": 2000.0,
+    # Orders per intraday leg (TQQQ, SQQQ) per NY day, both sides. The broker
+    # sends one order per side per symbol per day for every other lane; this
+    # lane's legs are allowed up to this many. The noise grid makes at most 13
+    # decisions a session (10:00-15:30 every 30 minutes, then 15:45), so 16
+    # leaves room for held-buy retries and stops a runaway loop.
+    "live_max_orders_per_symbol_day": 16,
     # A buy whose funding sell is in the same tick is sent only if the cash on
     # hand covers this share of it; otherwise it is held and retried.
     "live_min_buy_fill_fraction": 0.9,

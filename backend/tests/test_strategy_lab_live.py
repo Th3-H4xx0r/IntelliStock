@@ -110,6 +110,18 @@ class FakeAdapter:
     def ordered_today(self, symbol, side):
         return side in self._ordered.get(symbol, set())
 
+    def orders_today_count(self, symbol, side=None):
+        counts = getattr(self, "_counts", None)
+        if counts is None:          # one order per side named in _ordered
+            counts = {s: {x: 1 for x in sides} for s, sides in self._ordered.items()}
+        row = counts.get(symbol, {})
+        return sum(row.values()) if side is None else row.get(side, 0)
+
+
+class OldAdapter(FakeAdapter):
+    """An adapter that cannot count orders (no orders_today_count)."""
+    orders_today_count = None
+
 
 PAPER_INSTANCE = {"id": IID, "brokerage_id": BID}
 PAPER_BROKERAGE = {"id": BID, "brokerage_type": "alpaca", "alpaca_paper": True,
@@ -445,20 +457,48 @@ def test_a_restart_with_the_cache_restored_does_not_enter_twice(world):
     assert tick(cfg(), at(TODAY, "10:11"), adapter=adapter, cache=restored) == {}
 
 
-def test_an_intraday_leg_sold_today_is_not_bought_again_today(world):
-    adapter = FakeAdapter(cash=40000.0, ordered={"TQQQ": {"sell"}})
+def test_an_intraday_leg_is_bought_again_after_an_exit_under_the_ceiling(world):
+    adapter = FakeAdapter(cash=40000.0)
+    adapter._counts = {"TQQQ": {"buy": 3, "sell": 3}}
+    assert tick(cfg(), at(TODAY, "10:01"), adapter=adapter).get("TQQQ") == 1
+
+
+def test_an_intraday_leg_is_not_bought_when_only_the_exit_slot_is_left(world, capsys):
+    adapter = FakeAdapter(cash=40000.0)
+    adapter._counts = {"TQQQ": {"buy": 8, "sell": 7}}          # 15 of 16: the last is the exit's
     out = tick(cfg(), at(TODAY, "10:01"), adapter=adapter)
     assert "TQQQ" not in out
+    assert "kept for the exit" in capsys.readouterr().out
+
+
+def test_an_adapter_that_cannot_count_keeps_the_old_no_re_entry_rule(world):
+    adapter = OldAdapter(cash=40000.0, ordered={"TQQQ": {"sell"}})
+    assert "TQQQ" not in tick(cfg(), at(TODAY, "10:01"), adapter=adapter)
+
+
+def test_a_symbol_outside_the_intraday_legs_keeps_one_buy_a_day(world):
+    adapter = FakeAdapter(cash=20000.0, positions={"SPY": 40.0}, ordered={"UPRO": {"buy"}})
+    cache = {}
+    tick(cfg(), at(TODAY, "10:01"), adapter=adapter, cache=cache)
+    adapter._positions["TQQQ"] = 400.0
+    adapter._cash = 30000.0
+    out = tick(cfg(), at(TODAY, "15:46"), adapter=adapter, cache=cache)
+    assert "UPRO" not in out and "UPRO" not in cache["_strategy_lab_live"]["pending"]
 
 
 # ── the PDT floor ─────────────────────────────────────────────────────────
 
-def test_below_25k_no_decision_is_made_but_the_flatten_still_runs(world, capsys):
+def test_a_9_6k_paper_account_trades(world):
+    """No $25k PDT floor any more (FINRA retired the rule on 2026-06-04)."""
+    assert tick(cfg(), at(TODAY, "10:01"), adapter=FakeAdapter(cash=9600.0)).get("TQQQ") == 1
+
+
+def test_below_the_floor_no_decision_is_made_but_the_flatten_still_runs(world, capsys):
     cache = {}
-    assert tick(cfg(), at(TODAY, "10:01"), adapter=FakeAdapter(cash=9500.0), cache=cache) == {}
+    assert tick(cfg(), at(TODAY, "10:01"), adapter=FakeAdapter(cash=1500.0), cache=cache) == {}
     assert "live_min_equity_usd" in capsys.readouterr().out
     assert "_strategy_lab_blend" not in cache
-    out = tick(cfg(), at(TODAY, "15:46"), adapter=FakeAdapter(cash=0.0, positions={"TQQQ": 100.0}))
+    out = tick(cfg(), at(TODAY, "15:46"), adapter=FakeAdapter(cash=0.0, positions={"TQQQ": 30.0}))
     assert out.get("TQQQ") == -1
-    assert tick(cfg(live_min_equity_usd=0), at(TODAY, "10:01"),
-                adapter=FakeAdapter(cash=9500.0)).get("TQQQ") == 1
+    assert tick(cfg(live_min_equity_usd=25000), at(TODAY, "10:01"),
+                adapter=FakeAdapter(cash=9600.0)) == {}

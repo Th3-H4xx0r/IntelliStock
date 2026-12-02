@@ -197,6 +197,7 @@ def _intent_from_row(row: Mapping) -> OrderIntent:
         contract_multiplier=int(row.get("contract_multiplier", 1)),
         underlying=row.get("underlying"),
         option_type=row.get("option_type"),
+        entry_sequence=int(row.get("entry_sequence", 0)),
         strike=_row_decimal(row, "strike"),
         expiry=row.get("expiry"),
         parent_client_order_id=row.get("parent_client_order_id"),

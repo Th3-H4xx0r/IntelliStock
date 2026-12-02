@@ -1,4 +1,4 @@
-# INTELLISTOCK_SCHEMA: {"strategy": "strategy_lab", "weight": 1.0, "execution_position": 10, "decision_phase": "pre", "execution_scope": "run_once", "conditions": {}, "config": {"strategy_lab_enabled": false, "mode": "noise_momentum", "rth_open": "09:30", "rth_close": "16:00", "early_close": "13:00", "use_nyse_rules": true, "calendar_symbol": "SPY", "noise_signal_symbol": "QQQ", "noise_lookback_sessions": 14, "noise_band_mult": 1.0, "noise_gap_adjust": true, "noise_vwap_stop": true, "noise_vwap_price": "typical", "noise_first_decision": "10:00", "noise_last_decision": "15:30", "noise_step_minutes": 30, "noise_flatten_time": "15:45", "noise_vol_target": 0.02, "noise_vol_lookback_sessions": 14, "noise_max_leverage": 3.0, "noise_long_symbol": "TQQQ", "noise_long_leverage": 3.0, "noise_short_symbol": "SQQQ", "noise_short_leverage": 3.0, "noise_overlay_weight": 1.0, "noise_core_symbol": "", "noise_core_weight": 0.0, "ibs_signal_symbol": "SPY", "ibs_core_symbol": "SPY", "ibs_core_weight": 1.0, "ibs_swap_symbol": "UPRO", "ibs_swap_fraction": 0.25, "ibs_threshold": 0.2, "ibs_signal_time": "15:45", "ibs_unswap_at": "signal", "ibs_unswap_time": "09:45", "cal_decision_time": "15:45", "cal_base_book": {"SPY": 1.0}, "cal_windows": [{"name": "treasury_month_end", "type": "month_end", "enabled": true, "last_n_sessions": 3, "book": {"SSO": 0.5, "TMF": 0.33, "BIL": 0.17}}, {"name": "pre_fomc", "type": "dates", "enabled": false, "dates": "fomc", "lead_sessions": 1, "book": {"SSO": 1.0}}], "trend_decision_time": "15:45", "trend_base_book": {"SPY": 0.9}, "trend_sleeves": [{"symbol": "IBIT", "weight": 0.05, "sma_sessions": 50}, {"symbol": "ETHA", "weight": 0.05, "sma_sessions": 50}], "trend_off_symbol": "", "trend_use_intraday_price": true, "blend_sleeves": [{"mode": "ibs_overlay", "weight": 0.5, "overrides": {}}, {"mode": "noise_momentum", "weight": 0.5, "overrides": {}}], "blend_regime": {"enabled": false, "symbol": "SPY", "sma_sessions": 50, "above": [0.5, 0.5], "below": [0.5, 0.5]}, "core_band_pct": 0.05, "min_order_usd": 50.0, "cost_haircut_pct": 0.006, "broker_max_single_position_pct": 1.0, "honour_single_position_cap": true, "backtest_credit_pending_sell_proceeds": true, "backtest_credit_sell_proceeds_enabled": true, "strategy_lab_paper_live_enabled": false, "live_tick_minutes": 5, "live_tick_offset_minutes": 1, "live_bar_lookback_days": 45, "live_min_equity_usd": 25000.0, "live_min_buy_fill_fraction": 0.9, "live_max_order_fraction": 1.0, "live_max_symbol_fraction": 1.0, "live_max_leveraged_fraction": 1.0, "live_soft_drawdown": 0.25, "live_hard_drawdown": 0.35, "live_kill_drawdown": 0.45}}
+# INTELLISTOCK_SCHEMA: {"strategy": "strategy_lab", "weight": 1.0, "execution_position": 10, "decision_phase": "pre", "execution_scope": "run_once", "conditions": {}, "config": {"strategy_lab_enabled": false, "mode": "noise_momentum", "rth_open": "09:30", "rth_close": "16:00", "early_close": "13:00", "use_nyse_rules": true, "calendar_symbol": "SPY", "noise_signal_symbol": "QQQ", "noise_lookback_sessions": 14, "noise_band_mult": 1.0, "noise_gap_adjust": true, "noise_vwap_stop": true, "noise_vwap_price": "typical", "noise_first_decision": "10:00", "noise_last_decision": "15:30", "noise_step_minutes": 30, "noise_flatten_time": "15:45", "noise_vol_target": 0.02, "noise_vol_lookback_sessions": 14, "noise_max_leverage": 3.0, "noise_long_symbol": "TQQQ", "noise_long_leverage": 3.0, "noise_short_symbol": "SQQQ", "noise_short_leverage": 3.0, "noise_overlay_weight": 1.0, "noise_core_symbol": "", "noise_core_weight": 0.0, "ibs_signal_symbol": "SPY", "ibs_core_symbol": "SPY", "ibs_core_weight": 1.0, "ibs_swap_symbol": "UPRO", "ibs_swap_fraction": 0.25, "ibs_threshold": 0.2, "ibs_signal_time": "15:45", "ibs_unswap_at": "signal", "ibs_unswap_time": "09:45", "cal_decision_time": "15:45", "cal_base_book": {"SPY": 1.0}, "cal_windows": [{"name": "treasury_month_end", "type": "month_end", "enabled": true, "last_n_sessions": 3, "book": {"SSO": 0.5, "TMF": 0.33, "BIL": 0.17}}, {"name": "pre_fomc", "type": "dates", "enabled": false, "dates": "fomc", "lead_sessions": 1, "book": {"SSO": 1.0}}], "trend_decision_time": "15:45", "trend_base_book": {"SPY": 0.9}, "trend_sleeves": [{"symbol": "IBIT", "weight": 0.05, "sma_sessions": 50}, {"symbol": "ETHA", "weight": 0.05, "sma_sessions": 50}], "trend_off_symbol": "", "trend_use_intraday_price": true, "blend_sleeves": [{"mode": "ibs_overlay", "weight": 0.5, "overrides": {}}, {"mode": "noise_momentum", "weight": 0.5, "overrides": {}}], "blend_regime": {"enabled": false, "symbol": "SPY", "sma_sessions": 50, "above": [0.5, 0.5], "below": [0.5, 0.5]}, "core_band_pct": 0.05, "min_order_usd": 50.0, "cost_haircut_pct": 0.006, "broker_max_single_position_pct": 1.0, "honour_single_position_cap": true, "backtest_credit_pending_sell_proceeds": true, "backtest_credit_sell_proceeds_enabled": true, "strategy_lab_paper_live_enabled": false, "live_tick_minutes": 5, "live_tick_offset_minutes": 1, "live_bar_lookback_days": 45, "live_min_equity_usd": 2000.0, "live_max_orders_per_symbol_day": 16, "live_min_buy_fill_fraction": 0.9, "live_max_order_fraction": 1.0, "live_max_symbol_fraction": 1.0, "live_max_leveraged_fraction": 1.0, "live_soft_drawdown": 0.25, "live_hard_drawdown": 0.35, "live_kill_drawdown": 0.45}}
 # INTELLISTOCK_DESCRIPTION: Strategy Lab — the hunt-3 rule-based strategies, chosen by config "mode": noise_momentum (QQQ noise-band intraday momentum held as TQQQ/SQQQ, flat by the close), ibs_overlay (SPY core, 25% swapped into UPRO overnight when IBS < 0.2 at 15:45), calendar_overlay (Treasury month-end and pre-FOMC overlay books) and trend_sleeve (sleeves held above their SMA), plus blend, which runs several of them as fixed-weight sleeves of one account (default: 50% ibs_overlay + 50% noise_momentum). Backtests by default; live only on an Alpaca PAPER account with strategy_lab_paper_live_enabled (every other live tick is refused, real money always).
 """Strategy Lab wrapper: broker contract, the live gate, order emission,
 cache row.
@@ -395,9 +395,10 @@ class StrategyLab:
         the lane's grid, not IDLE, with bars and with equity above the PDT
         floor also runs the mode's decision (waiting up to the slot's last
         tick for the slot's bar) and re-sends buys held for funding. A buy
-        whose funding sell is in the same tick is held; an intraday leg sold
-        today is not bought again today (the broker sends one order per side
-        per symbol per day)."""
+        whose funding sell is in the same tick is held. The intraday legs may
+        trade again the same day up to live_max_orders_per_symbol_day orders
+        (the broker enforces the same ceiling); every other symbol keeps the
+        broker's one order per side per day."""
         cache = strategy_cache if isinstance(strategy_cache, dict) else {}
         now = as_utc(current_time) or datetime.now(timezone.utc)
         day, minute = ny_clock(now)
@@ -413,6 +414,18 @@ class StrategyLab:
         view = _CashOnlyView(adapter)
         ordered = getattr(adapter, "ordered_today", None)
         ordered = ordered if callable(ordered) else None
+        counted = getattr(adapter, "orders_today_count", None)
+        counted = counted if callable(counted) else None
+
+        def buy_count(sym):
+            """Buys of sym the broker shows today (1/0 from the restart guard
+            when the adapter cannot count)."""
+            try:
+                if counted is not None:
+                    return int(counted(sym, "buy"))
+                return 1 if ordered is not None and ordered(sym, "buy") else 0
+            except Exception:  # noqa: BLE001
+                return 0
 
         retry_blocks = []
         if mode == "IDLE":
@@ -454,26 +467,35 @@ class StrategyLab:
                 seen |= live.booked_symbols(cache.get(_BLEND_KEY))
 
         def drop_reentries():
-            """The broker sends one order per side per symbol per NY day: a
-            buy it would skip is dropped here, and an intraday leg sold today
-            is not bought again (it could not be flattened by the close)."""
-            if ordered is None:
+            """Buys the broker would not send. The intraday legs (TQQQ/SQQQ)
+            may trade again the same day up to live_max_orders_per_symbol_day
+            orders, one always kept for the exit (the broker enforces the same
+            ceiling, _strategy_lab_same_day_gate). Every other symbol keeps
+            the broker's one order per side per day. An adapter that cannot
+            count keeps the old rule for the legs too: no re-entry once sold."""
+            if ordered is None and counted is None:
                 return
             legs = live.noise_legs(cfg)
+            ceiling = live.order_ceiling(cfg)
             for sym in [s for s, d in decisions.items() if d == 1]:
+                why = ""
                 try:
-                    bought = bool(ordered(sym, "buy"))
-                    sold = sym in legs and bool(ordered(sym, "sell"))
+                    if sym in legs and counted is not None:
+                        used = int(counted(sym))
+                        if used + 2 > ceiling:
+                            why = ("%d of %d orders sent today; the last is kept for the exit"
+                                   % (used, ceiling))
+                    elif ordered is not None and ordered(sym, "buy"):
+                        why = "already bought today (one order per side per symbol per day)"
+                    elif sym in legs and ordered is not None and ordered(sym, "sell"):
+                        why = "sold earlier today and this adapter cannot count orders"
                 except Exception:  # noqa: BLE001 - an unreadable guard is the broker's to apply
-                    bought = sold = False
-                if bought or sold:
+                    why = ""
+                if why:
                     del decisions[sym]
                     sizes.pop(sym, None)
                     pending.pop(sym, None)
-                    notes.append("not buying %s: %s today (the broker sends one order per side "
-                                 "per symbol per day%s)" % (
-                                     sym, "already bought" if bought else "sold earlier",
-                                     "" if bought else ", so it could not be flattened by the close"))
+                    notes.append("not buying %s: %s" % (sym, why))
 
         if stray:
             for sym in stray:
@@ -487,6 +509,8 @@ class StrategyLab:
         drop_reentries()
         decisions, sizes, held = live.hold_starved_buys(
             decisions, sizes, positions=positions, prices=eff, nav=nav, cash=cash, cfg=cfg, day=day)
+        for sym in held:
+            held[sym]["buys_before"] = buy_count(sym)
         if held:
             notes.append("holding " + ", ".join(sorted(held)) + " until this tick's sells settle")
         if not retry_blocks and pending:
@@ -496,7 +520,7 @@ class StrategyLab:
                 pending, day=day, minute=minute, positions=positions, prices=eff, nav=nav,
                 cash=max(0.0, cash - spent), cfg=cfg,
                 selling=any(d == -1 for d in decisions.values()),
-                ordered_today=ordered)
+                buy_count=buy_count)
             decisions.update(rd)
             sizes.update(rs)
             notes.extend(rnotes)

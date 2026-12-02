@@ -17,9 +17,14 @@ ways the rules cannot see, and each is handled here, live only:
   * Funding. Live sells fill asynchronously and the adapter refuses a buy the
     cash on hand cannot cover, so a buy funded by a same-tick sell is held and
     retried on the next ticks (hold_starved_buys / retry_pending).
-  * The broker sends one buy and one sell per symbol per NY day (its restart
-    guard), so an intraday leg sold today is never re-entered today: it could
-    not be flattened by the close.
+  * The broker sends one order per side per symbol per NY day (its restart
+    guard) and keys a BUY's identity on the date. For this lane's TQQQ/SQQQ
+    on paper, a daily order ceiling replaces both (same_day_order_gate, and
+    the broker's _strategy_lab_same_day_gate), always leaving room for the
+    exit; every other symbol keeps the guard.
+  * PDT. FINRA retired the pattern-day-trader rule on 2026-06-04; the floor
+    is now the Reg T $2,000 margin minimum (min_equity_refusal), and the
+    broker skips the adapter's stale PDT block for this lane on paper.
   * Restarts. The intraday legs are flattened whenever they are held when they
     should not be: at or after the flatten time, before the first decision of
     a session, or when no sleeve's state knows about them (stray_noise_legs).
@@ -130,11 +135,76 @@ def verify_paper_account(cfg, portfolio_emulator, *, lookup, broker_module) -> s
 def min_equity_refusal(cfg, nav) -> str:
     floor = max(0.0, _f(cfg, "live_min_equity_usd"))
     if floor > 0 and float(nav or 0.0) < floor:
-        return ("equity $%s is below live_min_equity_usd $%s: under $25k Alpaca allows "
-                "3 day trades in 5 sessions and the adapter then blocks every buy, and "
-                "the intraday sleeve day-trades every session"
-                % (format(float(nav or 0.0), ",.0f"), format(floor, ",.0f")))
+        return ("equity $%s is below live_min_equity_usd $%s (the Reg T margin-account "
+                "minimum by default)" % (format(float(nav or 0.0), ",.0f"), format(floor, ",.0f")))
     return ""
+
+
+# ── same-day orders in the intraday legs ──────────────────────────────────
+
+def order_ceiling(cfg) -> int:
+    """live_max_orders_per_symbol_day, or 0 (no exemption) when malformed or
+    below 2 (an entry needs room for its exit)."""
+    raw = (cfg or {}).get("live_max_orders_per_symbol_day", DEFAULTS["live_max_orders_per_symbol_day"])
+    if isinstance(raw, bool):
+        return 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return value if value >= 2 and value == raw else 0
+
+
+def same_day_order_gate(cfg, symbol, side, *, counts, local, day):
+    """None unless symbol is one of the lane's intraday legs. Otherwise
+    (allowed, entry_sequence, why) for one more order of side today.
+
+    The broker's restart guard sends one order per side per symbol per day;
+    for these legs a ceiling of orders per symbol per day replaces it. The
+    count is the larger of the broker's (counts.orders_today_count, today's
+    non-rejected Alpaca orders as of the last refresh) and this process's
+    own (local, every order this gate let through), so a stale broker count
+    cannot let a loop run away. A buy needs room for its exit: it is allowed
+    only while two more orders fit. entry_sequence is the sells the broker
+    has today: a re-entry after an exit gets a fresh order identity, a
+    replay of the same entry does not."""
+    sym = str(symbol or "").strip().upper()
+    if sym not in noise_legs(cfg):
+        return None
+    side = str(side or "").strip().lower()
+    ceiling = order_ceiling(cfg)
+    try:
+        broker_total = int(counts.orders_today_count(sym))
+        broker_sells = int(counts.orders_today_count(sym, "sell"))
+    except Exception:  # noqa: BLE001 - an unreadable count is the old guard's to judge
+        return None
+    key = "%s|%s" % (day, sym)
+    mine = local.setdefault(key, {"buy": 0, "sell": 0})
+    used = max(broker_total, mine["buy"] + mine["sell"])
+    need = 2 if side == "buy" else 1
+    if ceiling <= 0 or used + need > ceiling:
+        return False, 0, ("%s %s refused: %d of %d orders already sent today (the last "
+                          "%s is kept for an exit)" % (side, sym, used, ceiling,
+                                                       "slot" if side == "buy" else "one"))
+    mine[side] = mine.get(side, 0) + 1
+    seq = max(0, broker_sells) if side == "buy" else 0
+    return True, seq, "%s %s: order %d of %d today" % (side, sym, used + 1, ceiling)
+
+
+def paper_live_config(specs):
+    """The merged config of the document's ENABLED strategy_lab lane that asks
+    for paper live, or None."""
+    for spec in specs or []:
+        if not isinstance(spec, dict):
+            continue
+        if str(spec.get("strategy") or "").strip().lower() not in {"strategy_lab", "strategylab"}:
+            continue
+        merged = dict(DEFAULTS)
+        merged.update(spec.get("conditions") or {})
+        merged.update(spec.get("config") or {})
+        if _truthy(merged.get("strategy_lab_enabled", False)) and _truthy(merged.get(LIVE_FLAG, False)):
+            return merged
+    return None
 
 
 # ── the live tick grid ────────────────────────────────────────────────────
@@ -183,17 +253,8 @@ def _truthy(value) -> bool:
 def scheduler_config_for_specs(specs):
     """scheduler_config for the document's ENABLED strategy_lab lane that asks
     for paper live, or None (every other document keeps the default grid)."""
-    for spec in specs or []:
-        if not isinstance(spec, dict):
-            continue
-        if str(spec.get("strategy") or "").strip().lower() not in {"strategy_lab", "strategylab"}:
-            continue
-        merged = dict(DEFAULTS)
-        merged.update(spec.get("conditions") or {})
-        merged.update(spec.get("config") or {})
-        if _truthy(merged.get("strategy_lab_enabled", False)) and _truthy(merged.get(LIVE_FLAG, False)):
-            return scheduler_config(merged)
-    return None
+    cfg = paper_live_config(specs)
+    return scheduler_config(cfg) if cfg is not None else None
 
 
 def tick_grid_refusal(cfg, minute) -> str:
@@ -451,10 +512,11 @@ def hold_starved_buys(decisions, sizes, *, positions, prices, nav, cash, cfg, da
 
 
 def retry_pending(pending, *, day, minute, positions, prices, nav, cash, cfg,
-                  selling, ordered_today=None):
+                  selling, buy_count=None):
     """Re-send held buys: (decisions, sizes, pending left, notes). An entry is
-    dropped once the account holds its weight, once the broker has an order
-    for it today, or at its deadline. While a sell is going out (selling) or
+    dropped once the account holds its weight, once the broker shows a buy of
+    the symbol sent after the entry was held (buy_count(sym) above the entry's
+    buys_before), or at its deadline. While a sell is going out (selling) or
     the cash cannot cover live_min_buy_fill_fraction of it, it waits."""
     decisions, sizes, left, notes = {}, {}, {}, []
     if nav <= 0:
@@ -469,8 +531,8 @@ def retry_pending(pending, *, day, minute, positions, prices, nav, cash, cfg,
         if entry.get("day") != day.isoformat() or minute > int(entry.get("until") or 0):
             notes.append("held buy %s expired unsent" % sym)
             continue
-        if ordered_today is not None and ordered_today(sym, "buy"):
-            notes.append("held buy %s: the broker already has a buy today" % sym)
+        if buy_count is not None and buy_count(sym) > int(entry.get("buys_before") or 0):
+            notes.append("held buy %s: sent" % sym)
             continue
         px = _px(prices, sym)
         want = float(entry.get("weight") or 0.0) * nav - qty.get(sym, 0.0) * px

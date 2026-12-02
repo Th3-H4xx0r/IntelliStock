@@ -196,11 +196,27 @@ Read from the code on main c6df8df2 (line numbers are this branch's).
   adapter's pre-submit check refuses a buy above the account's cash
   (broker_adapters/_preflight.py:64): a same-tick swap's buy is refused until
   the sell has filled.
-- **One order per side per symbol per NY day.** The restart guard skips a buy
-  (or sell) of a symbol that already has a non-rejected buy (or sell) today
-  (broker.py:21158). Filled orders count.
-- **PDT.** Under $25k of equity, after 3 day trades in 5 sessions the adapter
-  blocks every buy (broker_adapters/_preflight.py:68), and Alpaca enforces it.
+- **One order per side per symbol per NY day**, in two layers. The restart
+  guard skips a buy (or sell) of a symbol that already has a non-rejected buy
+  (or sell) today (broker.py, `portfolio_emulator.ordered_today`); filled
+  orders count. And a BUY's order identity is keyed on the session date
+  (live_orders/types.py, the "KNOWN LIMITATION"), so a same-day re-entry
+  collides with the morning's filled buy and the order service denies it.
+- **PDT (stale).** The adapter still blocks every buy when equity is under $25k
+  and daytrade_count is 3 or more (broker_adapters/_preflight.py:68). FINRA
+  retired the pattern-day-trader rule on 2026-06-04 and Alpaca implemented
+  its intraday-margin framework that day: no $25k minimum, no day-trade
+  counting, 4x intraday buying power from $2,000 of equity, and pre-trade
+  checks that reject orders creating a margin deficit (alpaca.markets blog
+  "FINRA Retires the PDT Rule: Introducing Alpaca's New Intraday Margin
+  Framework"). Alpaca removed daytrade_count and daytrading_buying_power from
+  GET /v2/account on 2026-07-06 (docs.alpaca.markets changelog 2026-06-03),
+  so the adapter reads 0 and the block is in practice inert for every lane;
+  it is left unchanged outside this lane. The paper account itself
+  (PA3IBY5S84PG, read 2026-12-02 through GET /instances/strategy-ht-paper/
+  live-state) shows equity $9,576 and buying_power $26,882, which is 4x
+  (equity minus maintenance margin on its BIL): the new intraday framework,
+  not the old 2x for a sub-$25k account. The app exposes no PDT field.
 - **Envelope and cap.** An unregistered lane gets the module risk defaults
   (live_risk_state.py:26: 10% per order, 10% leveraged, rungs 5/9/12% that stop
   new buys) and the 15% single-position failsafe (broker.py:20765).
@@ -231,7 +247,7 @@ Read from the code on main c6df8df2 (line numbers are this branch's).
 - **Decisions.** The same code as a backtest (_decide: blend_step or the single
   mode) on a cash-only view of the adapter (no margin buying power). Only on a
   tick that is on the grid, not IDLE (the broker skipped its account refresh),
-  with bars, and with equity at or above live_min_equity_usd ($25k).
+  with bars, and with equity at or above live_min_equity_usd ($2,000).
 - **Funding.** A buy whose funding sell is in the same tick, and that the cash
   on hand covers by less than live_min_buy_fill_fraction (0.9), is held in the
   live state and re-sent on later ticks once the sell has settled, until the
@@ -239,9 +255,25 @@ Read from the code on main c6df8df2 (line numbers are this branch's).
   (2 minutes before the close; the flatten time for TQQQ/SQQQ). The 15:45 IBS
   swap therefore sells SPY at 15:46 and buys UPRO at 15:51 when the cash on
   hand does not cover it.
-- **One round trip per intraday leg per day.** A TQQQ/SQQQ buy is dropped if the
-  broker already sold (or bought) that symbol today: it could not be flattened
-  by the close.
+- **Same-day re-entries (TQQQ/SQQQ only, this lane on paper only).** The
+  restart guard is replaced, for these two symbols, by a ceiling of
+  live_max_orders_per_symbol_day (16) orders per symbol per NY day, both
+  sides (broker.py `_strategy_lab_same_day_gate`,
+  strategy_lab_live.same_day_order_gate). The count is the larger of
+  Alpaca's (today's non-rejected orders, refreshed each tick) and the
+  process's own, and a buy is allowed only while two more orders fit, so an
+  entry always leaves room for its exit. A re-entry buy carries
+  entry_sequence = the sells Alpaca shows today in the symbol
+  (OrderIntent.entry_sequence, which joins the identity and the stored row
+  only when non-zero): a replay with no exit in between keeps the morning's
+  identity and dedupes, a re-entry after an exit gets its own. SPY and UPRO
+  keep the one-order-per-side guard: the IBS sleeve trades each at most once
+  per side per session. The lane mirrors the ceiling (it does not emit a buy
+  the broker would refuse).
+- **PDT.** The adapter's PDT block is skipped for this lane on paper only
+  (`_pdt_preflight_exempt`, set each tick by
+  `_strategy_lab_paper_exemptions`); its cash check stays. The lane refuses
+  decisions below live_min_equity_usd, now $2,000 (the Reg T margin minimum).
 - **Flat by the close, restarts.** On every regular-session tick, whatever else
   is blocked, TQQQ/SQQQ is sold in full when held at or after the flatten time
   (15:45; 12:45 on an early close), before the first decision of a session
@@ -261,22 +293,30 @@ Read from the code on main c6df8df2 (line numbers are this branch's).
   bar (fact b), so the 15:45 decisions fill at the 16:00 bar close. Live sends a
   market order about 1-2 minutes after the bar close (15:46-15:47) and fills
   within seconds. A held buy goes 5 minutes later (15:51). Neither is MOC.
-- **Re-entries.** The backtest can re-enter TQQQ or SQQQ later in a session it
-  already exited; live cannot (one order per side per symbol per day), so live
-  trades less on choppy days.
+- **Re-entries.** Allowed live up to 16 orders per leg per day, which the noise
+  grid (13 decisions a session) cannot reach; a held buy retried after the
+  ceiling is dropped.
 - **Funding.** The backtest spends 95% of a same-tick sale at once; live waits a
   tick when cash does not cover the buy.
 - **Bars.** Same Alpaca 15-minute bars and feed as the backtest (iex on this
   brokerage). With sip on a free data plan the last 15 minutes are refused, so
   the lane would decide on stale bars: keep iex.
+- **Late bars.** If Alpaca has not published the bar a slot decides on, the
+  decision waits up to two more ticks (to :11 or :41); the backtest never waits.
+- **Costs.** Real paper fills, not the engine's cost model ("etf-measured" or
+  23.2 bps). Paper fills ignore market impact.
+- **Restarts and outages.** The backtest never loses its state. Live flattens
+  TQQQ/SQQQ whenever its state does not know about them, and sells any leg
+  held into the next session at the first tick after 09:30; a decision on an
+  IDLE or off-grid tick, or with no bars, is skipped, not deferred.
 - **No ledger per sleeve** and the other blend limits are unchanged.
 
 ### Setting up strategy-lab-paper (doc 210, after merge and redeploy)
 
-1. Account: PA3IBY5S84PG must hold at least $25,000 (live_min_equity_usd); at
-   $9.6k the lane logs the PDT refusal and makes no decision. Raise it from the
-   Alpaca paper dashboard, or set live_min_equity_usd to 0 knowing every buy
-   stops after 3 day trades in 5 sessions.
+1. Account: any equity above live_min_equity_usd ($2,000). At about $9.6k a
+   blend entry is about $1,000-3,000 per leg. Make sure the old BIL position
+   is gone (the lane never touches BIL, and clean-room mode treats it as
+   external).
 2. Doc 210: set strategy_lab_paper_live_enabled to true. Every other new key
    defaults from the lane (the lane, the envelope reader and the grid all merge
    DEFAULTS under the document).
