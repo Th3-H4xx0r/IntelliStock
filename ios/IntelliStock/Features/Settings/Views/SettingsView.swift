@@ -13,6 +13,11 @@ struct SettingsView: View {
     @State private var actionBusy = false
     @State private var toast: Toast?
     @State private var licensesOpen = false
+    /// Security › MCP (Jarvis): built on first appearance.
+    @State private var mcp: McpSettingsModel?
+    @State private var mcpPrompt: McpPrompt?
+    @State private var mcpConfirm: ConfirmRequest?
+    @State private var mcpConfirmRunning = false
 
     var body: some View {
         let lock = services.lock
@@ -71,6 +76,21 @@ struct SettingsView: View {
                     SettingsRow(icon: "verified_user", tile: "checkmark.shield", title: "Jarvis approvals",
                                 subtitle: "Approve agent actions with Face ID on this iPhone") { EmptyView() }
                 }
+
+                if let mcp {
+                    McpSettingsRow(model: mcp, prompt: $mcpPrompt, confirm: $mcpConfirm, toast: $toast)
+                }
+            }
+
+            // The MCP row's disclosure: its settings, status and actions.
+            if let mcp, mcp.expanded {
+                McpSettingsSections(
+                    model: mcp,
+                    thisDeviceId: services.approvalDeviceStore.record(for: services.apiClient.baseURL)?.deviceId,
+                    prompt: $mcpPrompt,
+                    confirm: $mcpConfirm,
+                    toast: $toast
+                )
             }
 
             DSSection("Preferences") {
@@ -175,9 +195,45 @@ struct SettingsView: View {
         .confirmAlert($confirm, isRunning: $actionBusy)
         .toast($toast)
         .sheet(isPresented: $licensesOpen) { SettingsLicensesSheet() }
+        .confirmAlert($mcpConfirm, isRunning: $mcpConfirmRunning)
+        .sheet(item: $mcpPrompt) { prompt in
+            if let mcp {
+                McpPasswordSheet(prompt: prompt, model: mcp, username: services.session.username) { message in
+                    toast = Toast(message, style: .success)
+                }
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { formEndEditing() }
+            }
+        }
         .task {
             biometricsAvailable = await services.biometrics.canCheck()
         }
+        .onAppear {
+            if mcp == nil { mcp = makeMcpModel() }
+        }
+        .task(id: mcp == nil) {
+            await mcp?.load()
+        }
+        .onDisappear { mcp?.stopFollowUp() }
+    }
+
+    /// The MCP settings, with the approval devices from the Jarvis approvals screen's model.
+    private func makeMcpModel() -> McpSettingsModel {
+        let services = services
+        return McpSettingsModel(
+            repository: { services.mcpSettingsRepository },
+            devices: ApprovalDevicesModel(
+                source: { services.approvalsRepository },
+                signer: services.approvalSigner,
+                store: services.approvalDeviceStore,
+                baseURL: { services.apiClient.baseURL }
+            )
+        )
     }
 
     /// Biometric lock: the whole row is the switch (the web's switch rows),

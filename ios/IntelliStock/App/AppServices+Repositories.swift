@@ -21,6 +21,7 @@ extension AppServices {
     var kalshiRepository: KalshiRepository { KalshiRepository(client: apiClient) }
     var learningRepository: LearningRepository { LearningRepository(client: apiClient) }
     var liveRepository: LiveRepository { LiveRepository(client: apiClient) }
+    var mcpSettingsRepository: McpSettingsRepository { McpSettingsRepository(client: apiClient) }
     var modelRepository: ModelRepository { ModelRepository(client: apiClient) }
     var nexusRepository: NexusRepository { NexusRepository(client: apiClient) }
     var notificationPrefsRepository: NotificationPrefsRepository { NotificationPrefsRepository(client: apiClient) }
