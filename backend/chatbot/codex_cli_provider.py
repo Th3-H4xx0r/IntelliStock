@@ -913,6 +913,39 @@ def _is_system_binary_path(p: str) -> bool:
     return any(normalized == root or normalized.startswith(root + "/") for root in posix_roots)
 
 
+# The only variables a ``codex`` child (or the npm/brew installer) inherits
+# from the server process, plus the listed prefixes. The server environment
+# holds JWT_SECRET, POSTGRES_PASSWORD, INTELLISTOCK_CRED_KEY and broker keys,
+# and codex is a coding agent that can run shell commands, so nothing else may
+# reach it. Codex authenticates from ``$CODEX_HOME/auth.json`` (default
+# ``~/.codex``), so it needs HOME, PATH and CODEX_HOME; the rest are temp/XDG
+# dirs, proxy and CA settings, and the Windows basics. Names match exactly: a
+# prefix such as "LANG" or "USER" would also pass LANGFUSE_SECRET_KEY or
+# USER_DB_PASSWORD. Never add a secret-shaped name here.
+_CHILD_ENV_KEYS = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "LANGUAGE",
+    "TMPDIR", "TMP", "TEMP",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+    "CODEX_HOME",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA",
+})
+_CHILD_ENV_PREFIXES = ("LC_",)
+_INSTALLER_ENV_PREFIXES = _CHILD_ENV_PREFIXES + ("npm_config_", "HOMEBREW_")
+
+
+def _codex_child_env(extra_prefixes: Tuple[str, ...] = ()) -> Dict[str, str]:
+    """Environment for every subprocess this module starts: the allowlisted
+    subset of ``os.environ``."""
+    prefixes = _CHILD_ENV_PREFIXES + tuple(extra_prefixes)
+    return {
+        k: v for k, v in os.environ.items()
+        if k in _CHILD_ENV_KEYS or k.upper() in _CHILD_ENV_KEYS or k.startswith(prefixes)
+    }
+
+
 def is_installed(cli_path: Optional[str] = None) -> bool:
     return _resolve_cli_path(cli_path) is not None
 
@@ -933,6 +966,7 @@ def get_version(cli_path: Optional[str] = None) -> Optional[str]:
         result = subprocess.run(
             [path, "--version"],
             capture_output=True, text=True, timeout=5,
+            env=_codex_child_env(),
             **_platform_popen_kwargs(),
         )
         if result.returncode == 0:
@@ -1010,6 +1044,7 @@ def _probe_auth_uncached(cli_path: str) -> Tuple[bool, str]:
             result = subprocess.run(
                 [cli_path, *sub],
                 capture_output=True, text=True, timeout=8,
+                env=_codex_child_env(),
                 **_platform_popen_kwargs(),
             )
         except (subprocess.TimeoutExpired, OSError):
@@ -1142,7 +1177,7 @@ class _CodexAppServerClient:
         if self._proc is not None:
             return
         cmd = [self._codex_bin, "app-server", *self._extra_args]
-        env = os.environ.copy()
+        env = _codex_child_env()
         if self._codex_home:
             env["CODEX_HOME"] = self._codex_home
         # Force non-interactive output so the CLI doesn't try to open a TUI
@@ -2068,10 +2103,8 @@ class CodexInstaller:
 
     @staticmethod
     def _sanitized_env() -> Dict[str, str]:
-        # Inherit PATH/HOME/USER + npm_config_* / HOMEBREW_* — drop everything else.
-        keep_prefixes = ("npm_config_", "HOMEBREW_", "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_", "SHELL", "APPDATA", "PROGRAMFILES", "PROGRAMW6432", "SYSTEMROOT", "USERPROFILE")
-        env = {k: v for k, v in os.environ.items() if any(k == p or k.startswith(p) for p in keep_prefixes)}
-        return env
+        # The shared allowlist plus npm_config_* / HOMEBREW_* — drop everything else.
+        return _codex_child_env(_INSTALLER_ENV_PREFIXES)
 
     @staticmethod
     def _is_system_path(p: str) -> bool:
@@ -2289,7 +2322,7 @@ class CodexDeviceCodeLogin:
                 job.pairing_url = None
                 job.pairing_code = None
 
-            env = os.environ.copy()
+            env = _codex_child_env()
             env.update(env_overrides)
             env["TERM"] = env.get("TERM", "dumb")
             try:
@@ -2429,6 +2462,7 @@ def logout(cli_path: str = "codex") -> Tuple[bool, str]:
     try:
         result = subprocess.run(
             [path, "logout"], capture_output=True, text=True, timeout=10,
+            env=_codex_child_env(),
             **_platform_popen_kwargs(),
         )
         invalidate_auth_cache(cli_path)
