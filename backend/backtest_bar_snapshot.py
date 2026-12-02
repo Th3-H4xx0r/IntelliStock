@@ -18,6 +18,63 @@ from typing import Any
 _state_lock = threading.RLock()
 _last_good_bar: dict[str, Any] | None = None
 
+_FLAG = "backtest_bar_snapshot_enabled"
+
+# Run-once lanes that can never need the rewind. restore() has one reader,
+# backtest_critical_abort.handle(), which runs on a role-dependent
+# LLMCriticalFailure. Only llm_utils' two *_with_critical_guard wrappers and
+# strategies/graph_nexus_analysis.py raise one, and the wrappers' only callers
+# are graph_nexus_analysis, nexus_analyst_panel, ai_trading_decision and
+# engines/{nexus_graph,ai_backtest}_engine. None of those is reachable from
+# these modules: their whole static import closure, function-level imports
+# included, is strategy_x, strategy_x_bear, strategy_eb, strategy_lab/ht/xs/
+# hx/pairs, outlier_sleeve, outlier_features, intellistock_logger and db.*.
+# (The broker's credit preflight raises insufficient_credits, which takes the
+# clean-stop path and never reads the snapshot.)
+NO_REWIND_LANES = frozenset({
+    "strategy_lab", "strategy_ht", "strategy_eb", "strategy_x",
+    "strategy_xs", "strategy_hx", "strategy_pairs", "outlier_sleeve",
+})
+
+
+def snapshot_enabled(strategies) -> bool:
+    """Should a backtest of this strategy document capture the per-bar
+    rewind snapshot? The capture deep-copies the emulator, whose history
+    grows every bar, so it costs O(bars run) per bar.
+
+    1. A ``backtest_bar_snapshot_enabled`` key on the first graph_nexus
+       spec decides, read exactly as before (bool()).
+    2. Otherwise the key on any other spec decides; if specs disagree, True.
+    3. Otherwise False only when the document has a spec and EVERY spec names
+       a lane in NO_REWIND_LANES. Weight-0 specs count: a weight-0
+       graph_nexus spec still runs the LLM historic-lookback prepass.
+    Anything unexpected returns True, the old default.
+    """
+    try:
+        specs = list(strategies or [])
+        for spec in specs:
+            if "graph_nexus" in str((spec or {}).get("strategy", "")).lower():
+                cfg = dict((spec or {}).get("config") or {})
+                if _FLAG in cfg:
+                    return bool(cfg[_FLAG])
+                break
+        explicit = {
+            bool(spec["config"][_FLAG]) for spec in specs
+            if isinstance(spec, dict) and isinstance(spec.get("config"), dict)
+            and _FLAG in spec["config"]
+        }
+        if explicit:
+            return True in explicit
+        if not specs:
+            return True
+        return not all(
+            isinstance(spec, dict)
+            and str(spec.get("strategy") or "").strip() in NO_REWIND_LANES
+            for spec in specs
+        )
+    except Exception:
+        return True
+
 
 def capture(
     *,
