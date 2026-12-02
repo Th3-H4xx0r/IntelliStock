@@ -6,19 +6,35 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def test_rethinkdb_host_ports_bind_through_a_configurable_address():
     """RethinkDB runs unauthenticated, so its publish address is a security
-    control. It was pinned to 127.0.0.1, which made the database unreachable
-    from any other host — including over a private Tailscale network — so the
-    address is now RETHINKDB_BIND_ADDR. The invariant that still matters is that
-    BOTH ports go through that single variable: a bare "28015:28015" would
-    publish an unauthenticated database on every interface with no way to
-    override it per host.
+    control. Both ports go through the one variable RETHINKDB_BIND_ADDR, so a
+    host can choose its address, and it defaults to the host's loopback: a
+    0.0.0.0 publish is reachable from every container on the host, the MCP
+    server's included (MCP security review finding S-12). A bare
+    "28015:28015" would publish on every interface with no way to override it.
     """
     compose = (Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text()
-    assert '"${RETHINKDB_BIND_ADDR:-0.0.0.0}:28015:28015"' in compose
-    assert ('"${RETHINKDB_BIND_ADDR:-0.0.0.0}:${RETHINKDB_WEB_PORT:-8080}:8080"'
+    assert '"${RETHINKDB_BIND_ADDR:-127.0.0.1}:28015:28015"' in compose
+    assert ('"${RETHINKDB_BIND_ADDR:-127.0.0.1}:${RETHINKDB_WEB_PORT:-8080}:8080"'
             in compose)
     assert '\n      - "28015:28015"' not in compose
     assert '\n      - "8080:8080"' not in compose
+    assert "RETHINKDB_BIND_ADDR:-0.0.0.0" not in compose
+
+
+def test_neo4j_host_ports_bind_to_loopback_by_default():
+    """Neo4j's HTTP and Bolt ports publish on NEO4J_BIND_ADDR, default 127.0.0.1
+    (S-12, as for RethinkDB); the stack itself uses bolt://neo4j:7687."""
+    compose = (Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text()
+    assert '"${NEO4J_BIND_ADDR:-127.0.0.1}:7474:7474"' in compose
+    assert '"${NEO4J_BIND_ADDR:-127.0.0.1}:7687:7687"' in compose
+    assert '\n      - "7474:7474"' not in compose
+    assert '\n      - "7687:7687"' not in compose
+
+
+def test_postgres_publish_address_is_unchanged():
+    """Postgres keeps its own variable and default (the operator sets it for remote use)."""
+    compose = (Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text()
+    assert '"${POSTGRES_BIND_ADDR:-127.0.0.1}:5432:5432"' in compose
 
 
 def test_backend_requires_socket_control_master_key_during_compose_interpolation():
