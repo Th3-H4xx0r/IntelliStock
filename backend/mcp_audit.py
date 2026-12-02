@@ -32,7 +32,19 @@ SECRET_KEY_NAMES = frozenset({
     "oauth_token", "password", "password_hash", "passphrase", "private_key", "privatekey",
     "dsn", "odds_api_key", "oddspapi_api_key",
 })
-SECRET_KEY_SUFFIXES = ("_api_key", "_secret", "_token", "_private_key", "_auth_key")
+SECRET_KEY_SUFFIXES = ("_api_key", "_secret", "_token", "_private_key", "_auth_key", "_dsn")
+# Names of other credential-bearing keys, also matched as a "_<name>" suffix.
+SECRET_KEY_TAILS = ("access_key", "signing_key", "encryption_key", "hmac_key", "ssh_key",
+                    "client_key", "database_url", "connection_string")
+# A name with any of these among its snake_case words is secret (new_password,
+# alpaca_secret_key, Proxy-Authorization, discord_webhook, webhook_url).
+SECRET_WORDS = frozenset({
+    "secret", "password", "passwd", "pwd", "passphrase", "credential", "credentials",
+    "authorization", "auth", "cookie", "mnemonic", "pem", "jwt", "bearer", "otp", "totp", "webhook",
+})
+# Matched in the name with every separator removed (apikey, APCA-API-SECRET-KEY, secretKey).
+SECRET_COMPACT_PARTS = ("apikey", "apisecret", "secretkey", "privatekey", "accesskey", "password",
+                        "passphrase")
 
 _CAMEL_ACRONYM = re.compile(r"([A-Z]+)([A-Z][a-z])")   # APIKey -> API_Key
 _CAMEL_WORD = re.compile(r"([a-z0-9])([A-Z])")         # apiKey -> api_Key
@@ -58,10 +70,19 @@ def _normalize_key(name: str) -> str:
 
 def is_secret_key(name: str) -> bool:
     """True for a secret-named key: after normalizing case, camelCase and hyphens,
-    an exact name in SECRET_KEY_NAMES or a suffix in SECRET_KEY_SUFFIXES. The
-    lower-cased name is tried as well, so passWord (normalized pass_word) is caught."""
-    return any(n in SECRET_KEY_NAMES or n.endswith(SECRET_KEY_SUFFIXES)
-               for n in (_normalize_key(name), name.replace("-", "_").lower()))
+    an exact name in SECRET_KEY_NAMES, a suffix in SECRET_KEY_SUFFIXES, a name or
+    suffix in SECRET_KEY_TAILS, or a word in SECRET_WORDS. The lower-cased name
+    is tried as well, so passWord (normalized pass_word) is caught, and so is
+    the name with its separators removed (SECRET_COMPACT_PARTS)."""
+    for n in (_normalize_key(name), name.replace("-", "_").lower()):
+        if n in SECRET_KEY_NAMES or n.endswith(SECRET_KEY_SUFFIXES):
+            return True
+        if n in SECRET_KEY_TAILS or n.endswith(tuple("_" + tail for tail in SECRET_KEY_TAILS)):
+            return True
+        if not SECRET_WORDS.isdisjoint(n.split("_")):
+            return True
+    compact = re.sub(r"[^a-z0-9]", "", name.lower())
+    return any(part in compact for part in SECRET_COMPACT_PARTS)
 
 
 def redact_secrets(value: object) -> object:

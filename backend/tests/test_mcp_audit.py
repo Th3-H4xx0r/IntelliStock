@@ -20,6 +20,27 @@ from mcp_audit import (
 from mcp_helpers import use_store
 
 
+# Spellings an agent, a header map or an env block can carry a credential under.
+@pytest.mark.parametrize("name", [
+    "Authorization", "authorization", "Proxy-Authorization", "auth", "Cookie", "set_cookie",
+    "APCA-API-SECRET-KEY", "APCA_API_SECRET_KEY", "alpaca_secret_key", "secretKey", "apisecret", "apikey",
+    "ApiKey", "accessKey", "access_key", "aws_secret_access_key", "new_password", "current_password",
+    "robinhood_password", "passwd", "pwd", "credentials", "client_credential", "jwt", "bearer",
+    "discord_webhook", "webhook_url", "totp", "otp", "mnemonic", "pem", "pg_dsn", "database_url",
+    "signing_key", "jwt_signing_key", "encryption_key", "hmac_key", "ssh_key",
+])
+def test_other_credential_spellings_are_secret(name):
+    assert is_secret_key(name), name
+
+
+@pytest.mark.parametrize("name", [
+    "kalshi_key_id", "public_key", "token_count", "max_tokens", "secretary", "author", "authored_by",
+    "passenger", "sort_key", "by_key", "symbol", "idempotency_key", "keypad", "authentic",
+])
+def test_lookalikes_stay_readable(name):
+    assert not is_secret_key(name), name
+
+
 def test_redact_secrets_is_deep_and_case_insensitive():
     got = redact_secrets({"Key": "AK1", "nested": [{"odds_api_key": "x", "symbol": "TQQQ"}], "my_token": "t"})
     assert got == {"Key": "[redacted]", "nested": [{"odds_api_key": "[redacted]", "symbol": "TQQQ"}], "my_token": "[redacted]"}
