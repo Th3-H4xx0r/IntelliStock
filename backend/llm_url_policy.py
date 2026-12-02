@@ -17,6 +17,7 @@ http as well.
 
 import ipaddress
 import os
+import socket
 from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
 
@@ -75,6 +76,39 @@ class BaseUrlNotAllowed(ValueError):
             "or add its host to " + ALLOWLIST_ENV + ".")
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _ip_literal(host: str) -> Optional[Any]:
+    """The address a resolver reads the host as without a DNS lookup, or None.
+
+    Besides the canonical forms, getaddrinfo takes the inet_aton spellings of
+    an IPv4 address (2852039166, 0xa9fea9fe, 169.254.43518), and a trailing
+    dot is the same host.
+    """
+    text = host.rstrip(".")
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(text))
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def _is_link_local(ip: Any) -> bool:
+    """Link-local, including an IPv4 link-local address carried inside IPv6."""
+    if ip.is_link_local:
+        return True
+    if ip.version == 6:
+        inner = ip.ipv4_mapped
+        if inner is None and ip in _NAT64:
+            inner = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        return inner is not None and inner.is_link_local
+    return False
+
+
 def parse_base_url(url: str) -> tuple[str, str]:
     """Return ``(scheme, host)``, lower-cased, or raise BaseUrlInvalid.
 
@@ -99,11 +133,8 @@ def parse_base_url(url: str) -> tuple[str, str]:
     host = parts.hostname
     if not host:
         raise BaseUrlInvalid()
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        ip = None
-    if ip is not None and ip.is_link_local:
+    ip = _ip_literal(host)
+    if ip is not None and _is_link_local(ip):
         raise BaseUrlInvalid()
     return parts.scheme, host
 
