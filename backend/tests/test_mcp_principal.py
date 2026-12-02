@@ -183,6 +183,15 @@ def test_mcp_listener_refuses(monkeypatch, kwargs, env):
     assert res.status_code == 401 and calls["count"].get("probe_read", 0) == 0
 
 
+@pytest.mark.parametrize("peer", ["::ffff:172.31.250.10", "::ffff:ac1f:fa0a", "172.031.250.010"])
+def test_other_spellings_of_the_mcp_peer_are_refused(peer):
+    """A dual-stack bind hands the gate an IPv4-mapped IPv6 peer: it is another
+    address family, so it is outside the IPv4 CIDR (contract §2)."""
+    app, calls = make_probe_app()
+    assert mcp_client(app, peer=peer).get("/probe/read").status_code == 401
+    assert calls["count"].get("probe_read", 0) == 0
+
+
 def test_mcp_refusal_body_and_challenge():
     app, _ = make_probe_app()
     res = mcp_client(app, peer=PEER_OUT).get("/probe/read")

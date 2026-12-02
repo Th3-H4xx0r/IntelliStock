@@ -414,6 +414,34 @@ def test_kalshi_backtest_by_mcp_never_rewrites_a_bot_key(kalshi_api, store):
         assert store.get("Instances", "kalshi-bot")["kalshi_config"]["oddspapi_api_key"] == "PAPI-SECRET"
 
 
+# -- what the gate matches is what the router would run -----------------------------
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/instances/"),                    # redirect_slashes would 307 it: never followed
+    ("GET", "//instances"), ("GET", "/Instances"),
+    ("HEAD", "/instances"), ("OPTIONS", "/instances"), ("PUT", "/instances"),   # 405 paths
+    ("GET", "/docs"), ("GET", "/openapi.json"), ("GET", "/redoc"), ("GET", "/no-such-route"),
+    ("GET", "/instances/alpaca-main/start"),   # a POST-only route's path
+])
+def test_a_path_no_route_fully_matches_is_403(method, path):
+    from api import main
+    res = mcp_client(main.app).request(method, path, headers=IDEM())
+    assert res.status_code == 403
+
+
+@pytest.mark.parametrize("path", [
+    "/instances/alpaca-main%2Fstart",          # the router decodes %2F before matching, as the gate does
+    "/instances/alpaca%2Dmain/start",
+    "/instances/F14-paper/start",              # no such row: the route would not find it either
+    "/instances/f14-paper%20/start",           # the route strips it to f14-paper; the gate holds it
+])
+def test_encoded_and_variant_instance_paths_are_held(path):
+    from api import main
+    res = mcp_client(main.app).post(path, headers=IDEM())
+    assert res.status_code == 202, res.text
+    assert res.json()["pending_approval"]["money_state"] in ("live", "unknown")
+
+
 def test_gate_covers_routes_without_get_current_user(monkeypatch):
     from api import main
     c = mcp_client(main.app)
