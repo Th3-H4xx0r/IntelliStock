@@ -642,3 +642,14 @@ async def test_idempotency_key_is_bound_to_the_acting_user(registry, fake):
     # No separator trick makes two (user, key) pairs meet.
     assert wire_idempotency_key("u", "a:b") != wire_idempotency_key("u:a", "b")
     assert wire_idempotency_key("u\x00a", "b") != wire_idempotency_key("u", "a\x00b")
+
+
+async def test_idempotency_key_with_a_trailing_newline_is_refused_before_any_request(registry, fake):
+    # Python's "$" matches before a final newline, so the schema's pattern alone lets "key\n" through.
+    for name, arguments in (
+            ("create_backtest", {"body": BACKTEST_BODY, "idempotency_key": "key-1\n"}),
+            ("call_endpoint", {"operation_id": "create_backtest", "arguments": {"body": BACKTEST_BODY},
+                               "idempotency_key": "key-1\n"})):
+        error = _error(await _call(registry, name, arguments))
+        assert error["message"] == "idempotency_key must be 1-128 characters from A-Z a-z 0-9 . _ : -"
+    assert fake.requests == []
