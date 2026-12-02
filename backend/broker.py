@@ -4448,6 +4448,14 @@ _LANE_ENABLE_FLAGS = {
     # rungs 35/50/60) and honours its 1.0 single-position cap live; its
     # defaults_by_lane row is `_HT_DEFAULTS` in `_strategy_eb_risk_limits`.
     "strategy_ht": "strategy_ht_enabled", "strategyht": "strategy_ht_enabled",
+    # 2026-12-01: Strategy Lab's Alpaca PAPER forward test (blend: IBS overlay
+    # + QQQ intraday via TQQQ/SQQQ). Keyed on the paper-live flag, NOT on
+    # strategy_lab_enabled, so the backtest documents stay unregistered. The
+    # lane refuses every live tick whose brokerage is not verified as Alpaca
+    # paper (strategy_lab_live.verify_paper_account). Its defaults_by_lane row
+    # is `_LAB_DEFAULTS` in `_strategy_eb_risk_limits`.
+    "strategy_lab": "strategy_lab_paper_live_enabled",
+    "strategylab": "strategy_lab_paper_live_enabled",
 }
 
 
@@ -4553,6 +4561,10 @@ def _strategy_eb_risk_limits(cached_strategies):
         from strategy_ht import DEFAULTS as _HT_DEFAULTS
     except Exception:
         _HT_DEFAULTS = {}
+    try:
+        from strategy_lab import DEFAULTS as _LAB_DEFAULTS
+    except Exception:
+        _LAB_DEFAULTS = {}
     # D5 (2026-09-11): `.get(name, {})`, not a bare subscript. This lookup sits
     # OUTSIDE the per-lane except, so a lane registered in `_LANE_ENABLE_FLAGS`
     # without a row here used to KeyError into the outer handler and return
@@ -4577,6 +4589,7 @@ def _strategy_eb_risk_limits(cached_strategies):
                         "strategy_hx": _HX_DEFAULTS, "strategyhx": _HX_DEFAULTS,
                         "strategy_swing": _SW_DEFAULTS, "strategyswing": _SW_DEFAULTS,
                         "strategy_ht": _HT_DEFAULTS, "strategyht": _HT_DEFAULTS,
+                        "strategy_lab": _LAB_DEFAULTS, "strategylab": _LAB_DEFAULTS,
                         "strategy_wheel": {}, "strategywheel": {}}
     # The WIDEST envelope across the enabled lanes: a document that carries
     # the outlier sleeve beside strategy_eb must let a sleeve winner grow.
@@ -7507,6 +7520,39 @@ def _eb_decision_outside_rth(strategy_name, current_time):
             "yellow",
         )
         return False
+
+
+def _strategy_lab_live_schedule(cached_strategies):
+    """The live tick grid a Strategy Lab paper forward test needs, or None.
+
+    The equity scheduler wakes every 20 minutes from 05:00 PT (:00/:20/:40 ET).
+    The lane decides on 15-minute bar closes, and its 15:45 decisions (the IBS
+    signal, the intraday flatten) fall between the 15:40 and 16:00 ticks: on
+    that grid they never run before the close and TQQQ/SQQQ is held
+    overnight. For a document whose ENABLED strategy_lab lane sets
+    strategy_lab_paper_live_enabled, on an Alpaca PAPER account only, this
+    returns strategy_lab_live.scheduler_config: every 5 minutes, one minute
+    after each bar close, from 09:26 ET. Every other instance gets None and
+    keeps the default grid; any failure also answers None (the lane then
+    refuses every decision off its grid, and says so).
+    """
+    if globals().get("mode") != MODE_LIVE:
+        return None
+    if str(globals().get("live_broker_type") or "").strip().lower() != "alpaca":
+        return None
+    if globals().get("live_broker_paper") is not True:
+        return None
+    try:
+        from strategy_lab_live import scheduler_config_for_specs
+        return scheduler_config_for_specs(cached_strategies)
+    except Exception as _lab_sched_exc:
+        try:
+            _log(f"[strategy-lab] live tick grid unavailable "
+                 f"({type(_lab_sched_exc).__name__}: {_lab_sched_exc}); keeping the "
+                 "default grid, and the lane will refuse its decisions.", "yellow")
+        except Exception:
+            pass
+        return None
 
 
 def run_run_once_strategies(specs, symbols, prices, current_time, data=None, portfolio_emulator=None, time_increment=None, alpaca_key=None, alpaca_secret=None, strategy_caches=None, alpaca_data_feed=None, mode=None):
@@ -16353,6 +16399,11 @@ while not shutdown_requested:
                         )
                 except Exception:
                     _sched_cfg = None
+                # 2026-12-01: a Strategy Lab paper forward test runs on its own
+                # 5-minute grid; None (the default grid) for every other
+                # instance. See _strategy_lab_live_schedule.
+                if _sched_cfg is None:
+                    _sched_cfg = _strategy_lab_live_schedule(_cached_strategies)
                 _next_wake_utc, _tick_mode = _scheduler_get_next_wake(
                     _now_utc_for_sched, _tick_marker, config=_sched_cfg,
                 )
