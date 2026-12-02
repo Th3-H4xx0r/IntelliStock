@@ -37,7 +37,10 @@ def api(monkeypatch):
 
 
 def _req(token):
-    return SimpleNamespace(headers={"X-IntelliStock-MCP-Token": token} if token else {})
+    # A loopback peer, as the chatbot MCP server is: once the API-hardening
+    # change makes these routes loopback-only, any other peer is a 403.
+    return SimpleNamespace(headers={"X-IntelliStock-MCP-Token": token} if token else {},
+                           client=SimpleNamespace(host="127.0.0.1"))
 
 
 def _body(main, **kw):
