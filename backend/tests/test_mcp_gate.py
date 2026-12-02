@@ -339,3 +339,51 @@ def test_gate_covers_routes_without_get_current_user(monkeypatch):
     for m, p in (("GET", "/kalshi/img"), ("POST", "/auth/login"), ("GET", "/ota/m/x.plist")):
         assert c.request(m, p, json={}).json() == {"detail": "mcp: operation not available"}
     assert mcp_client(main.app, token=None).get("/help").status_code == 401
+
+
+# -- a route's own 500 never carries free text to the MCP caller ---------------------
+
+def _leaky_app():
+    from fastapi import Body, Depends, HTTPException
+
+    from api import main
+    from mcp_policy import mcp_policy
+
+    app, calls = make_probe_app()
+
+    @app.get("/probe/leak", operation_id="probe_leak", openapi_extra=mcp_policy("read"))
+    def probe_leak(user: dict = Depends(main.get_current_user)):
+        # main.py's pattern: except Exception as e: raise HTTPException(500, detail=str(e))
+        raise HTTPException(status_code=500, detail="GET https://data.example/v2?apikey=SECRET-KEY failed")
+
+    @app.post("/probe/leak", operation_id="probe_leak_write", openapi_extra=mcp_policy("write"))
+    def probe_leak_write(body: dict = Body(default=None), user: dict = Depends(main.get_current_user)):
+        raise HTTPException(status_code=500, detail="GET https://data.example/v2?apikey=SECRET-KEY failed")
+
+    return app
+
+
+def test_a_500_detail_is_replaced_on_the_mcp_listener(store, monkeypatch):
+    """An exception string is free text (a URL with a key in it, a row); the MCP
+    server redacts results by key name only, so the gate withholds it."""
+    app = _leaky_app()
+    internal = {"detail": "mcp: internal error"}
+    res = mcp_client(app).get("/probe/leak")
+    assert (res.status_code, res.json()) == (500, internal) and "SECRET-KEY" not in res.text
+    assert res.headers["content-type"] == "application/json"
+    assert int(res.headers["content-length"]) == len(res.content)
+    key = {"Idempotency-Key": "k-leak"}
+    first = mcp_client(app).post("/probe/leak", json={}, headers=key)
+    again = mcp_client(app).post("/probe/leak", json={}, headers=key)
+    assert first.json() == again.json() == internal and again.headers["X-MCP-Idempotent-Replay"] == "true"
+    assert "SECRET-KEY" not in str(store.run("McpIdempotency"))
+    assert [r["status"] for r in _audit_rows(store)] == [500, 500, 500]
+    # The operator's own session still sees the detail.
+    human = public_client(app).get("/probe/leak", headers=human_headers(monkeypatch))
+    assert human.status_code == 500 and "SECRET-KEY" in human.text
+
+
+def test_a_4xx_or_503_detail_is_kept(probe):
+    c, _ = probe
+    res = c.post("/probe/refuse", json={}, headers=IDEM())
+    assert (res.status_code, res.json()) == (400, {"detail": "nope"})

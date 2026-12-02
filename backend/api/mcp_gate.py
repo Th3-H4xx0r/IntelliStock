@@ -115,6 +115,8 @@ IDEMPOTENT_REPLAY_HEADER = "X-MCP-Idempotent-Replay"
 # The most of a response body the gate holds for its idempotency record: one
 # byte past the cap, so finalize can still tell an over-cap body from one at it.
 _CAPTURE_LIMIT = mcp_idempotency.RESPONSE_CAP_BYTES + 1
+INTERNAL_ERROR_DETAIL = "mcp: internal error"
+_INTERNAL_ERROR_BODY = json.dumps({"detail": INTERNAL_ERROR_DETAIL}, separators=(",", ":")).encode("ascii")
 # Containers nested deeper than this are refused, so nothing downstream (the
 # hash, the redaction, the route) can run out of recursion on a body.
 MAX_JSON_DEPTH = 64
@@ -370,13 +372,15 @@ def _buffered_receive(body: bytes, receive: Receive) -> Receive:
 
 
 class _ResponseCapture:
-    """A send that forwards every message unchanged and notes the status, the
+    """A send that forwards every message and notes the status, the
     content-type and, when keep_body, the body's first _CAPTURE_LIMIT bytes (so
-    a large response is never held whole)."""
+    a large response is never held whole). Messages pass unchanged, except that
+    a response of status 500 goes out with INTERNAL_ERROR_DETAIL as its body."""
 
     def __init__(self, send: Send, *, keep_body: bool) -> None:
         self._send = send
         self._keep_body = keep_body
+        self._withheld = False
         self.status: int | None = None
         self.content_type: str | None = None
         self._chunks: list[bytes] = []
@@ -387,6 +391,21 @@ class _ResponseCapture:
         return b"".join(self._chunks)
 
     async def send(self, message: Message) -> None:
+        if message["type"] == "http.response.start" and message["status"] == 500:
+            # A route's 500 detail is usually str(exception): free text that can
+            # quote a URL with a key in it or a stored row. The MCP caller gets
+            # a fixed body instead; the API log has the rest.
+            self.status, self.content_type, self._withheld = 500, "application/json", True
+            if self._keep_body:
+                self._chunks, self._kept = [_INTERNAL_ERROR_BODY], len(_INTERNAL_ERROR_BODY)
+            await self._send({"type": "http.response.start", "status": 500, "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(_INTERNAL_ERROR_BODY)).encode("ascii"))]})
+            await self._send({"type": "http.response.body", "body": _INTERNAL_ERROR_BODY,
+                              "more_body": False})
+            return
+        if self._withheld:
+            return      # the route's own 500 body
         if message["type"] == "http.response.start":
             self.status = message["status"]
             types = [value for key, value in message.get("headers") or () if key.lower() == b"content-type"]

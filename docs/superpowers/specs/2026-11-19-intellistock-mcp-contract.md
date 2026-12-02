@@ -106,6 +106,11 @@ Additions from build C:
   an approval was stored releases the key, so a retry runs. A stored body over
   1048576 bytes is not kept; its replay is the stored status with
   {"detail": "mcp: original response too large to replay"} and the replay header.
+- A route's response of status 500 goes to the MCP principal (and into its
+  idempotency record, and out of an approved replay) with the body
+  {"detail": "mcp: internal error"}: the route's own detail is usually an exception
+  string, free text that D's redaction by key name cannot clean. Other statuses,
+  4xx and 503 included, keep the route's body.
 - 429 details: "mcp: call rate cap reached", "mcp: write rate cap reached",
   "mcp: a backtest is already running (one at a time)", "mcp: daily cost-route cap
   reached" and "mcp: daily approval-request cap reached" (retry_after_s runs to the
