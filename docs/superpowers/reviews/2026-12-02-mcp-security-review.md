@@ -82,7 +82,7 @@ No way was found to place a real-money order, or to change a live instance, with
 
 ## PR #192 — MCP server (`feat/mcp-server`)
 
-**S-1 · Medium · Any tailnet peer can lock the operator out of MCP sign-in. NOT FIXED.** `backend/mcp_server/throttle.py:76`. Five wrong passwords for the operator's name lock it; repeating as each lock ends doubles it up to 24 h; twenty failures lock everyone for 10 minutes. Existing sessions keep working. This is the design's lockout as specified; the admin CLI has no unlock. Operator decision: add `unlock`, or leave password-stage limiting to the API.
+**S-1 · Medium · Any tailnet peer can lock the operator out of MCP sign-in. NOT FIXED.** `backend/mcp_server/throttle.py:76`. Five wrong passwords for the operator's name lock it; repeating as each lock ends doubles it up to 24 h; twenty failures lock everyone for 10 minutes. Existing sessions keep working. This is the design's lockout as specified; the admin CLI has no unlock. Operator decision: add `unlock`, or leave password-stage limiting to the API. **Follow-up (feat/mcp-settings-ui):** an unlock now exists, password-gated in the app's MCP settings and as `admin unlock [--user]`; the lockout rules themselves are unchanged.
 
 **S-2 · Medium · Unauthenticated `/authorize` could fill the auth store's disk.** `backend/mcp_server/oauth_provider.py:65`. One row per request with a caller-sized `state`. **Fixed in 59f05501** (state at most 1024 characters, 1000 live transactions).
 
@@ -104,7 +104,7 @@ No way was found to place a real-money order, or to change a live instance, with
 
 **S-11 · Info · Refresh-token grace.** A stolen spent refresh token presented within the 120 s grace gets the successor pair. Design decision, not changed.
 
-**S-12 · Medium · The MCP container is not confined to the API. NOT FIXED (documented in the compose file).** `docker-compose.yml` (`mcp_net`). The network is an ordinary bridge so that 127.0.0.1:8090 can be published; through the gateway the container reaches every host port bound to 0.0.0.0, which with the file's defaults includes unauthenticated RethinkDB. Needs a host change: bind RethinkDB and Neo4j to 127.0.0.1, or add a DOCKER-USER rule admitting 172.31.250.10 only to the API's :8012. Operator decision.
+**S-12 · Medium · The MCP container is not confined to the API. NOT FIXED (documented in the compose file).** `docker-compose.yml` (`mcp_net`). The network is an ordinary bridge so that 127.0.0.1:8090 can be published; through the gateway the container reaches every host port bound to 0.0.0.0, which with the file's defaults includes unauthenticated RethinkDB. Needs a host change: bind RethinkDB and Neo4j to 127.0.0.1, or add a DOCKER-USER rule admitting 172.31.250.10 only to the API's :8012. Operator decision. **Follow-up:** fix/bind-db-ports-loopback binds both to 127.0.0.1 by default (draft: it cuts the operator's tailnet access to them).
 
 Checked and sound: PKCE S256 only; exact redirect URI; no dynamic client registration; bearer never from the query string; unknown Host answers 421; pages escaped with a CSP; the acting user is always the verified token's subject; path parameters are percent-encoded per segment and refuse "/", "\\", "." and ".."; redirects are off; the service token never reaches a log or a result; the container is non-root, read-only, all capabilities dropped, publishes 127.0.0.1:8090 only, and :8012 is not published (pinned by 7e7958df).
 
@@ -144,7 +144,7 @@ Checked and sound: PKCE S256 only; exact redirect URI; no dynamic client registr
 
 **C-9 · Info · `live_command` needs one approve click; the documented typed acknowledgement is not enforced by the backend.** Not fixed; operator decision.
 
-**C-10 · Medium · Chatbot approvals never expire and are uncapped. NOT FIXED.** `backend/chatbot/mcp_bridge.py:139`. A pending `submit_order` can be approved days later at a different price. Needs a product decision (TTL, per-conversation cap).
+**C-10 · Medium · Chatbot approvals never expire and are uncapped. NOT FIXED.** `backend/chatbot/mcp_bridge.py:139`. A pending `submit_order` can be approved days later at a different price. Needs a product decision (TTL, per-conversation cap). **Follow-up (feat/mcp-settings-ui):** an expiry in minutes is now an MCP setting in the app; unset (the default) keeps today's behaviour. No per-conversation cap.
 
 **C-11 · Info · A crash between claim and run leaves a message "executing" forever** (the tool ran zero times). Accepted design.
 

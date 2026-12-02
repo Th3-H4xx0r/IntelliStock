@@ -45,13 +45,16 @@ class of its worst one.
     172.31.250.0/24; mcp_net's host gateway 172.31.250.1 is outside it);
   - Authorization: Bearer <MCP_SERVICE_TOKEN> (hmac.compare_digest; token >= 32 bytes);
   - X-MCP-Acting-User names an existing user id;
-  - MCP_ENABLED is true (default false — the kill switch is "unset it").
+  - MCP is on: the switch saved in the app's MCP settings (McpSettings, §8), or
+    MCP_ENABLED until one is saved (default false). Settings that cannot be read
+    count as off.
 - Any request on :8012 that fails these → 401. The service token on :8011 → 401.
   On :8012 the body is {"detail": "mcp: unauthenticated"}; on :8011 the service token
   gets the same 401 as a bad JWT.
 - The :8012 listener binds IPv4 only (0.0.0.0). The peer check reads the raw socket
   peer and refuses an IPv4-mapped IPv6 address (::ffff:172.31.250.10), which a
-  dual-stack bind would hand it. The listener starts only when MCP_ENABLED is true,
+  dual-stack bind would hand it. The listener runs only while MCP is on (above; a
+  supervisor starts and stops it within about a second of a change, no restart),
   MCP_SERVICE_TOKEN is at least 32 bytes and MCP_ALLOWED_CIDR parses with a prefix
   length above 0 (0.0.0.0/0 and ::/0 leave the listener off). MCP_API_PORT
   must differ from API_PORT: when they are equal, the API logs one ERROR naming both
@@ -144,7 +147,7 @@ service token + CIDR + listener are; acting user header optional)
   60 s and refetches the schema when it changes. On :8012, /health and /internal/mcp/*
   need only the service token + CIDR + listener (no X-MCP-Acting-User); every other
   route on :8012 needs the full MCP principal.
-- With MCP_ENABLED off the :8012 listener does not start, so nothing answers there;
+- With MCP off the :8012 listener is not running, so nothing answers there;
   a request that reaches the gate on that port anyway, /health and /internal/mcp/*
   included, answers 401 {"detail": "mcp: unauthenticated"}. The /internal/mcp/* routes
   answer the same 401 on :8011.
@@ -173,7 +176,7 @@ Public listener, human JWT (get_current_user, "via" absent):
   404 {"detail": "approval not found"} for an unknown, malformed or foreign id, on GET
   /mcp/approvals/{id} and on the decision alike: only the user an approval was created
   for can see or decide it. The 400 includes a body_sha256 that is not the approval's.
-  409 {"detail": "mcp: disabled"} when MCP_ENABLED is off: an approve runs nothing, and
+  409 {"detail": "mcp: disabled"} when MCP is off: an approve runs nothing, and
   the approval ends "failed" with result {"error": "mcp disabled"} and result_status
   null. A deny still works.
   Outcome of an approve: "executed" when the replayed route answers 2xx (swing's 202
@@ -243,7 +246,7 @@ creates all four (registering a table does not create it). Additions to those li
 
 ## 7. Environment
 
-api service: MCP_ENABLED, MCP_SERVICE_TOKEN, MCP_API_PORT=8012,
+api service: MCP_ENABLED (until the app saves a switch), MCP_SERVICE_TOKEN, MCP_API_PORT=8012,
 MCP_ALLOWED_CIDR=172.31.250.10/32, MCP_PROTECTED_INSTANCES=f14-paper,swing-paper,
 MCP_PROTECTED_ACCOUNTS=PA37JPXGU196, MCP_APPROVAL_TTL_S=900, cap knobs
 (MCP_CAP_COST_PER_DAY=20, MCP_CAP_APPROVALS_PER_DAY=50, MCP_CAP_CALLS_PER_MIN=60,
@@ -258,6 +261,40 @@ MCP_DATA_DIR=/data, MCP_JARVIS_CLIENT_ID, MCP_JARVIS_REDIRECT_URI
 (http://127.0.0.1:<port>/callback), MCP_TOTP_ENC_KEY (32-byte base64). No Discord
 variables: alerts go through POST /internal/mcp/audit-event and the API relays them.
 
+Both services: MCP_SECRETS_DIR (api /app/mcp_secrets read-write, mcp /secrets read-only,
+volume mcp_secrets). When MCP_SERVICE_TOKEN or MCP_TOTP_ENC_KEY is unset the api generates
+it there the first time MCP is turned on in the app, and the mcp service reads it from there.
+The sign-in variables above are the starting point: a value saved in the app wins (§8).
+
 compose: network mcp_net (ipam subnet 172.31.250.0/24); api joins it in addition to its
 current networks; mcp joins ONLY mcp_net, pinned to ipv4_address 172.31.250.10 (the
 MCP_ALLOWED_CIDR default); mcp publishes "127.0.0.1:8090:8090".
+
+## 8. Settings from the app (added 2026-12-02)
+
+Human-only routes on :8011, each class "never", and refused on :8012 by the gate's
+DENIED_PATH_PREFIXES ("/mcp/settings") whatever their annotation says:
+
+- GET /mcp/settings: the settings in force, where each came from (app, env, default),
+  where each secret comes from (env, generated, missing; never a value), the MCP
+  container's last report and the recent commands.
+- PUT /mcp/settings {enabled, public_base, jarvis_client_id, jarvis_callback_port,
+  extra_allowed_hosts, chatbot_approval_ttl_min, password}: only the fields sent change;
+  null falls back to the environment. The password is required (403 code
+  password_required / password_incorrect) to turn MCP on or change a sign-in field.
+  Validation is backend/mcp_server/config.py's own code.
+- POST /mcp/settings/enrollment-link {username, password}: 201 {link, username,
+  expires_at}; the api keeps only the token's sha256, as a command for the container.
+- POST /mcp/settings/sessions/revoke {session_id} | {all, username?}: 202, no password.
+- POST /mcp/settings/lockouts/clear {username|null, password}: 202.
+
+Password attempts go through the login limiter keyed (username, "mcp-settings"), charged
+before bcrypt; every password-gated request also counts against 20 per 10 minutes per
+operator. Each is an McpAudit row and an "MCP security" notification.
+
+POST /internal/mcp/sync (service-level on :8012): the container posts its status and the
+acknowledgements of commands it ran; the answer is {enabled, settings (with sources),
+commands, poll_s}. The container syncs every 5 s; it serves 503 on its sign-in and /mcp
+paths until a sync says on, at once on a 401/403, and when the last good sync is 15 s old.
+A field the operator saved in the app overrides the container's environment; when the
+result differs from what it runs, the container exits (code 75) and Docker restarts it.
