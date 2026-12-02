@@ -26,7 +26,7 @@ private struct SymbolSearchContent: View {
         self.services = services
         _model = State(initialValue: SymbolSearchModel(
             search: { [unowned services] in try await services.symbolSearchRepository.search($0) },
-            historicals: { [unowned services] in try await services.liveRepository.symbolHistoricals($0, $1) }
+            historicals: { [unowned services] in try await services.liveRepository.symbolHistory($0, $1) }
         ))
     }
 

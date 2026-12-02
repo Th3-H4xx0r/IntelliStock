@@ -64,4 +64,6 @@ def test_brokerage_positions_normalizes_direct_alpaca_response():
         "marketValue": 400.0,
         "unrealizedPnl": 40.0,
         "unrealizedPnlPct": 11.11,
+        "dayPnl": None,
+        "dayPnlPct": None,
     }]

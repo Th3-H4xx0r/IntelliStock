@@ -128,6 +128,11 @@ LIQUIDITY_ADJUSTED_EQUITY_COST_MODEL = ExecutionCostModel(
 #: TQQQ; the first live EB fills must be priced the same way the original 61
 #: were, and this preset updated if it is off by more than 2x.
 #: One-way = 8.0/2 + 0.1 + 0.3 = 4.4 bps.
+#:
+#: 2026-11-30: that measurement now exists (ETF_MEASURED_* below) and puts this
+#: preset about 7x over SPY's pessimistic cost. It is NOT edited to match:
+#: its version and as_dict() feed the provenance receipts of every run that
+#: already used it. A run that wants the measured cost selects "etf-measured".
 ETF_LIQUID_EQUITY_COST_MODEL = ExecutionCostModel(
     version="equity-etf-liquid-v1",
     spread_bps=8.0,
@@ -141,6 +146,62 @@ ETF_LIQUID_EQUITY_COST_MODEL = ExecutionCostModel(
 #: would quietly re-price a thin sector fund at mega-cap-index costs.
 ETF_LIQUID_SYMBOLS = frozenset(
     {"SPY", "QQQ", "TQQQ", "QLD", "SQQQ", "BIL", "GLD", "IWM"}
+)
+
+
+#: MEASURED retail execution cost for liquid ETFs at Alpaca, for market orders
+#: of $5k or less. Not valid above that size, and not for a strategy whose own
+#: entries chase a fast move.
+#:
+#: 2026-11-30 measurement (hunt3 report b1_realcost):
+#:   * Alpaca's SEC Rule 605 (amended) execution-quality files, Aug-Oct 2026,
+#:     market orders <= $5k, every Alpaca customer: effective half-spread
+#:     SPY 0.04-0.05, QQQ 0.07-0.08, IWM 0.07-0.12, TQQQ 0.27-0.40,
+#:     UPRO 0.38-0.58, SSO 0.31-0.37, QLD 0.22-0.29, TLT 0.19-0.20,
+#:     GLD 0.13-0.17, BIL 0.21-0.32 bps (thousands of orders per symbol-month;
+#:     https://alpaca.markets/disclosures/605-reports).
+#:   * 17 real ETF fills on alpaca-main (GLD, XLE, GDX, TQQQ, BIL; one
+#:     price-improved outlier excluded), priced against the SIP NBBO at the
+#:     fill timestamp: median 0.27 bps paid vs mid, mean 0.55.
+#:   * Fees: 0.19 bps per fill all-in on this account's 71 real fills (SEC
+#:     Section 31 on sells, CAT both sides, cent rounding; no commission).
+#:
+#: These use the report's PESSIMISTIC column, not its central one (SPY/QQQ
+#: about 0.2, TQQQ about 0.5): the full quoted half-spread with no price
+#: improvement, at the worst window and era measured (the 09:30 open, 2022
+#: included), plus fees, rounded up.
+#:
+#:   tier A  SPY QQQ IWM                  0.6/2 + 0.1 + 0.2 = 0.6 bps one-way
+#:   tier B  leveraged/inverse and the    3.4/2 + 0.1 + 0.2 = 2.0 bps one-way
+#:           other liquid ETFs the lab lane trades
+#:
+#: slippage 0.1 is the report's latency slack (and the +0.1 bps slippage the
+#: 61 fills above measured); fee 0.2 is the measured 0.19 rounded up. Tier B's
+#: 2.0 is the pessimistic TQQQ/UPRO number (worst quoted half 1.93-1.95 bps)
+#: applied to the whole tier: generous for TLT, GLD and BIL (pessimistic about
+#: 1 bp). SQQQ, TMF and IBIT have no Rule 605 row in the report, so pricing
+#: them here is a judgement, not a measurement. Every symbol outside both
+#: tiers stays on the run's default (23.2 bps nominal).
+ETF_MEASURED_TIER_A_COST_MODEL = ExecutionCostModel(
+    version="equity-etf-measured-a-v1",
+    spread_bps=0.6,
+    slippage_bps=0.1,
+    fee_bps=0.2,
+    latency=timedelta(0),
+)
+
+ETF_MEASURED_TIER_A_SYMBOLS = frozenset({"SPY", "QQQ", "IWM"})
+
+ETF_MEASURED_TIER_B_COST_MODEL = ExecutionCostModel(
+    version="equity-etf-measured-b-v1",
+    spread_bps=3.4,
+    slippage_bps=0.1,
+    fee_bps=0.2,
+    latency=timedelta(0),
+)
+
+ETF_MEASURED_TIER_B_SYMBOLS = frozenset(
+    {"TQQQ", "SQQQ", "UPRO", "SSO", "QLD", "TMF", "TLT", "GLD", "BIL", "IBIT"}
 )
 
 
@@ -237,9 +298,16 @@ class TieredExecutionCostModel:
         return payload
 
 
-#: preset id -> (symbols, model). One preset today.
+#: preset id -> tuple of (symbols, model) tiers. A symbol may sit in only one
+#: tier of a preset (TieredExecutionCostModel refuses an overlap); a symbol in
+#: none pays the run's default. "etf-liquid" is one tier and must stay exactly
+#: as it is, because its composite version and as_dict() hash into receipts.
 COST_TIER_PRESETS = {
-    "etf-liquid": (ETF_LIQUID_SYMBOLS, ETF_LIQUID_EQUITY_COST_MODEL),
+    "etf-liquid": ((ETF_LIQUID_SYMBOLS, ETF_LIQUID_EQUITY_COST_MODEL),),
+    "etf-measured": (
+        (ETF_MEASURED_TIER_A_SYMBOLS, ETF_MEASURED_TIER_A_COST_MODEL),
+        (ETF_MEASURED_TIER_B_SYMBOLS, ETF_MEASURED_TIER_B_COST_MODEL),
+    ),
 }
 
 
@@ -253,9 +321,13 @@ def _tier_label(model) -> str:
 
     Labelled by PRESET rather than by model version because the preset is what
     a run selects and what a reader recognises; an ad-hoc tier built without a
-    preset still gets a stable, unambiguous name.
+    preset still gets a stable, unambiguous name. One id cannot name two
+    tiers, so a multi-tier preset's tiers are labelled by their own versions.
     """
-    for preset, (_symbols, preset_model) in COST_TIER_PRESETS.items():
+    for preset, tiers in COST_TIER_PRESETS.items():
+        if len(tiers) != 1:
+            continue
+        ((_symbols, preset_model),) = tiers
         if preset_model is model or preset_model.version == model.version:
             return preset
     return model.version
@@ -268,9 +340,8 @@ def tiered_cost_model(preset_id, default) -> TieredExecutionCostModel:
         raise ValueError(
             f"unknown execution cost tier preset {preset_id!r}; "
             f"known: {sorted(COST_TIER_PRESETS)}")
-    symbols, model = COST_TIER_PRESETS[key]
     return TieredExecutionCostModel(
-        default=default, tiers={symbols: model},
+        default=default, tiers=dict(COST_TIER_PRESETS[key]),
         version=f"equity-tiered-v1[{key}]")
 
 

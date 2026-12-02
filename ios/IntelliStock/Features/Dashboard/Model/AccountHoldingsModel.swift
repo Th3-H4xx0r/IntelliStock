@@ -39,7 +39,7 @@ nonisolated enum HoldingsSparklines {
         positions: [AccountPosition],
         range: String,
         opens: () async -> [String: Date],
-        historicals: ([String], String) async throws -> [String: [HistPoint]],
+        historicals: ([String], String) async throws -> SymbolHistory,
         now: Date = Date(),
         calendar: Calendar = DartDateTime.localCalendar
     ) async throws -> [String: [Double]] {
@@ -50,7 +50,7 @@ nonisolated enum HoldingsSparklines {
             let hist = try await historicals(symbols, "1D")
             let midnight = calendar.startOfDay(for: now)
             var out: [String: [Double]] = [:]
-            for (sym, pts) in hist {
+            for (sym, pts) in hist.points {
                 var all: [Double] = []
                 var since: [Double] = []
                 for p in pts {
@@ -60,7 +60,9 @@ nonisolated enum HoldingsSparklines {
                 }
                 // Right after 12 AM there may be < 2 post-midnight bars → fall back.
                 let vals = since.count >= 2 ? since : all
-                if vals.count >= 2 { out[sym] = vals }
+                // Led by the previous close, so the row's daily P&L is the
+                // day's change, not the move since the open.
+                if vals.count >= 2 { out[sym] = hist.anchored(sym, vals) }
             }
             return out
         }
@@ -93,7 +95,7 @@ nonisolated enum HoldingsSparklines {
         var out: [String: [Double]] = [:]
         for r in rangeOrder {
             let hist = try await historicals(byRange[r] ?? [], r)
-            for (sym, pts) in hist {
+            for (sym, pts) in hist.points {
                 let boughtAt = openDates[sym]
                 var all: [Double] = []
                 var sinceBuy: [Double] = []
@@ -236,7 +238,7 @@ final class AccountHoldingsModel {
                 positions: holdings.positions,
                 range: range,
                 opens: { [weak self] in await self?.holdingOpens() ?? [:] },
-                historicals: { try await live.symbolHistoricals($0, $1) },
+                historicals: { try await live.symbolHistory($0, $1) },
                 now: self.now()
             )
         }
@@ -287,12 +289,20 @@ nonisolated struct HoldingRowPnl: Equatable, Sendable {
     let abs: Double
     let pct: Double
 
-    /// Daily is derived from the 1D sparkline (start-of-day → now); Total is
-    /// the lifetime unrealized P&L.
+    /// Daily is the broker's own figure for today when it reports one (it
+    /// counts shares bought today from their cost, so the rows add up to the
+    /// account's day), else derived from the 1D sparkline (previous close →
+    /// now); Total is the lifetime unrealized P&L.
     init(position p: AccountPosition, spark: [Double]?, mode: HoldingsPnlMode) {
         let daily = mode == .daily
         var ratio: Double?
         if let s = spark, s.count >= 2, s[0] != 0 { ratio = s[s.count - 1] / s[0] }
+        if daily, let dayPnl = p.dayPnl {
+            hasPnl = true
+            abs = dayPnl
+            pct = p.dayPnlPct ?? ratio.map { ($0 - 1) * 100 } ?? 0
+            return
+        }
         hasPnl = !daily || ratio != nil
         abs = daily ? (ratio.map { p.marketValue * (1 - 1 / $0) } ?? 0) : p.unrealizedPnl
         pct = daily ? (ratio.map { ($0 - 1) * 100 } ?? 0) : p.unrealizedPnlPct

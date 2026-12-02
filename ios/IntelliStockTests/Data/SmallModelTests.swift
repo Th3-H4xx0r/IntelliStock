@@ -34,6 +34,17 @@ struct SymbolSearchModelsTests {
         #expect(searchQuoteFromHistory([5]) == SearchQuote(price: 5))
     }
 
+    @Test func todayChangeIsMeasuredFromThePreviousCloseNotTheOpen() {
+        // SPY opened at 731.60 and trades at 729.45: down on the open, up on the day.
+        let quote = searchQuoteFromHistory([731.60, 729.45], previousClose: 728.28)
+        #expect(close(quote?.changePct, 0.16, 0.01))
+        #expect(close(searchQuoteFromHistory([729.45], previousClose: 728.28)?.changePct, 0.16, 0.01))
+        #expect(close(searchQuoteFromHistory([731.60, 729.45], previousClose: 0)?.changePct, -0.29, 0.01))
+        let series = StockSeries(ts: [], vals: [731.60, 729.45], previousClose: 728.28)
+        #expect(series.baseline == 728.28)
+        #expect(StockSeries(ts: [], vals: [731.60, 729.45]).baseline == 731.60)
+    }
+
     @Test func searchSendsQAndDropsEmptySymbols() async throws {
         let stub = DataStub(json: #"{"results": [{"symbol": "AAPL", "name": "Apple"}, {"symbol": ""}, 3]}"#)
         let rows = try await SymbolSearchRepository(client: stub.client).search("aap")
