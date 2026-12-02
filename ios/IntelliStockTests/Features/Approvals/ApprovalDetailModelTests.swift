@@ -179,14 +179,28 @@ struct ApprovalDetailModelTests {
         let m = await model(source)
         #expect(await m.decide(.approve) == ApprovalDecisionResult(outcome: .rejected, message: "This iPhone isn't an active approver."))
         source.decideError = ApiError(message: "", statusCode: 400)
-        #expect(await m.decide(.approve) == ApprovalDecisionResult(outcome: .rejected, message: "The server refused the decision." + kApprovalClockHint))
+        #expect(await m.decide(.approve) == ApprovalDecisionResult(outcome: .rejected, message: "The server refused the decision."))
     }
 
-    @Test func clockSkew400AddsTheDateAndTimeHint() async {
+    /// The server refuses a timestamp outside its 60 s window with a 403 and
+    /// this detail (mcp_approvals.decide), not a 400.
+    @Test func clockSkew403AddsTheDateAndTimeHint() async {
+        let detail = "ts is more than 60 s from the server clock"
         let source = FakeApprovalsSource(details: [approvalA()])
-        source.decideError = ApiError(message: "ts outside window", statusCode: 400)
+        source.decideError = ApiError(message: detail, statusCode: 403)
         let m = await model(source)
-        #expect(await m.decide(.approve) == ApprovalDecisionResult(outcome: .rejected, message: "ts outside window" + kApprovalClockHint))
+        #expect(await m.decide(.approve) == ApprovalDecisionResult(outcome: .rejected, message: detail + kApprovalClockHint))
+        #expect(m.state.value?.status == "pending")
+    }
+
+    /// The server's 400s are a malformed decision or a fingerprint that isn't
+    /// the approval's; neither is the phone's clock.
+    @Test func a400IsNotBlamedOnTheClock() async {
+        let detail = "body_sha256 does not match the approval"
+        let source = FakeApprovalsSource(details: [approvalA()])
+        source.decideError = ApiError(message: detail, statusCode: 400)
+        let m = await model(source)
+        #expect(await m.decide(.approve) == ApprovalDecisionResult(outcome: .rejected, message: detail))
     }
 
     @Test func a5xxIsTreatedAsUncertain() async {

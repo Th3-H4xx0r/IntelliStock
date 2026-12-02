@@ -17,7 +17,8 @@ nonisolated enum ApprovalDecisionOutcome: Hashable, Sendable {
     case cancelled
     /// Refused on the phone (gate, signer error, expiry during Face ID); nothing was sent.
     case blocked
-    /// 400 or 403: still pending; the message is the server's reason.
+    /// 400 or 403: still pending; the message is the server's reason, with a
+    /// Date & Time hint when the reason is the phone's clock.
     case rejected
     /// 409 or 410: re-read, so the state shows the real status.
     case notPending
@@ -186,9 +187,13 @@ final class ApprovalDetailModel {
             let message = Self.detail(error) ?? approvalNotPendingText(state.value?.status ?? "")
             return Self.result(.notPending, message)
         } catch let error as ApiError where error.statusCode == 403 {
-            return Self.result(.rejected, Self.detail(error) ?? "This iPhone isn't an active approver.")
+            guard let detail = Self.detail(error) else {
+                return Self.result(.rejected, "This iPhone isn't an active approver.")
+            }
+            // The server's 403 for a timestamp outside its 60 s window.
+            return Self.result(.rejected, detail.contains(kApprovalClockDetail) ? detail + kApprovalClockHint : detail)
         } catch let error as ApiError where error.statusCode == 400 {
-            return Self.result(.rejected, (Self.detail(error) ?? "The server refused the decision.") + kApprovalClockHint)
+            return Self.result(.rejected, Self.detail(error) ?? "The server refused the decision.")
         } catch {
             // No status, a 5xx, a body without an approval, or the task
             // cancelled mid-send: the server may have acted, so read it back.

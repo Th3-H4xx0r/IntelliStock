@@ -9,7 +9,10 @@ nonisolated let kApprovalFingerprintMismatch = "The parameters shown don't match
 nonisolated let kApprovalNoKey = "This iPhone has no approval key. Register it again in Settings › Jarvis approvals."
 nonisolated let kApprovalKeyInvalidated = "Face ID changed since this iPhone was registered, so its approval key no longer works. Register it again in Settings › Jarvis approvals."
 nonisolated let kApprovalUncertain = "Couldn't confirm the server got the decision. Showing where the request stands now."
-/// Appended to a 400's message: the usual cause is a phone clock outside the server's 60 s window.
+/// What the server's 403 says when the decision's timestamp is outside its
+/// 60 s window: "ts is more than 60 s from the server clock".
+nonisolated let kApprovalClockDetail = "server clock"
+/// Appended to that 403's message.
 nonisolated let kApprovalClockHint = " If this keeps happening, check that Date & Time is set automatically."
 
 /// What the operator may do with an approval right now.
