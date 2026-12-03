@@ -67,6 +67,13 @@
       </div>
       <div class="flex items-center gap-2 shrink-0">
       <button
+        v-if="regradableIds.length >= 1 || regradingAll"
+        @click="regradeAll"
+        :disabled="regradingAll || !regradableIds.length"
+        class="ui-btn-ghost h-8 px-3 text-xs text-slate-400 disabled:opacity-40"
+        title="Re-score every wheel card at today's prices"
+      >{{ regradingAll ? 'Regrading…' : `Regrade all (${regradableIds.length})` }}</button>
+      <button
         v-if="dismissableIds.length >= 2"
         @click="dismissAll"
         :disabled="dismissingAll"
@@ -383,6 +390,16 @@
         </div>
       </div>
 
+      <div v-if="regradableIds.length >= 1 || regradingAll" class="px-5 py-3 border-t border-white/[0.06] flex justify-end">
+      <button
+        v-if="regradableIds.length >= 1 || regradingAll"
+        @click="regradeAll"
+        :disabled="regradingAll || !regradableIds.length"
+        class="ui-btn h-8 px-3 text-[13px] disabled:opacity-40"
+        title="Re-score every wheel card at today's prices"
+      >{{ regradingAll ? 'Regrading…' : `Regrade all (${regradableIds.length})` }}</button>
+      </div>
+
       <p class="px-5 py-3 border-t border-white/[0.06] text-xs text-slate-500 leading-relaxed">
         Approval rebuilds the order at the live price: shares, stop and target for swing, strike and expiry for the wheel.
       </p>
@@ -548,6 +565,14 @@ const regradeErrors = ref({})    // signal id -> why the last regrade request wa
 const regradeGuard = createInFlightGuard()
 let localRegrades = {}           // signal id -> the queued block a POST returned (applyLocalRegrades)
 let regradeTimer = null
+const regradingAll = ref(false)  // Regrade all is working through the cards
+// The wheel cards a regrade can start on now (pending, none live or in flight).
+const regradableIds = computed(() => signals.value
+  .filter(s => {
+    const c = regradeControl(s, nowMs.value)
+    return c.show && !c.disabled && !regrading.value[s.id]
+  })
+  .map(s => s.id))
 let reloadQueued = false
 let disposed = false
 // Each card's regrade bits, from the clock the list was last read at.
@@ -915,6 +940,21 @@ function syncRegradePoll() {
   } else if (!want && regradeTimer) {
     clearInterval(regradeTimer)
     regradeTimer = null
+  }
+}
+
+// Regrade all: the same request as each card's Regrade, one card after
+// another. Each card shows its own progress, result or refusal.
+async function regradeAll() {
+  if (regradingAll.value) return
+  regradingAll.value = true
+  try {
+    for (const id of [...regradableIds.value]) {
+      const row = signals.value.find(s => s.id === id)
+      if (row) await regrade(row)
+    }
+  } finally {
+    regradingAll.value = false
   }
 }
 
