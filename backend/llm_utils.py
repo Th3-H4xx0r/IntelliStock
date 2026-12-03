@@ -373,6 +373,23 @@ def _structured_cost_override(usage_data: dict | None) -> float | None:
     return None
 
 
+def _openai_sdk_http():
+    """The HTTP library the installed OpenAI SDK is built on: `httpx2` from
+    openai 3.x, `httpx` before. A client timeout must be that library's
+    `Timeout`: openai 3.x refuses an `httpx.Timeout` ("Invalid timeout:
+    expected ... `httpx2.Timeout`"), which failed every structured call."""
+    try:
+        import openai._base_client as _base
+        for _name in ("httpx2", "httpx"):
+            _mod = getattr(_base, _name, None)
+            if _mod is not None and hasattr(_mod, "Timeout"):
+                return _mod
+    except Exception:
+        pass
+    import httpx
+    return httpx
+
+
 def _coerce_timeout_sec(timeout_sec: int | None) -> int:
     """Resolve timeout (seconds) from arg/env with a safe fallback."""
     if timeout_sec is None:
@@ -1095,7 +1112,7 @@ def _build_pydantic_ai_model(provider: str, api_key: str, model: str, provider_c
         (OpenRouter/Nemotron especially) hangs the caller for many minutes —
         the root cause of random backtest freezes. LLM_REQUEST_TIMEOUT (default
         180s) bounds the read; connect is capped at 15s."""
-        import httpx as _httpx
+        _httpx = _openai_sdk_http()
         _read = float(os.environ.get("LLM_REQUEST_TIMEOUT", "180") or 180.0)
         _to = _httpx.Timeout(_read, connect=min(15.0, _read))
         if azure_endpoint is not None:
