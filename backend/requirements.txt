@@ -60,6 +60,13 @@ toon-format
 # - Gemini via Google provider
 # - DeepSeek via OpenAI-compatible provider
 pydantic-ai-slim[google,openai,bedrock]==1.107.0
+# The OpenAI SDK comes in through pydantic-ai's [openai] extra, which leaves its
+# version open. Pinned to what production runs: on 2026-12-03 a rebuild pulled
+# 3.x (built on httpx2, not httpx) and every structured call failed until
+# llm_utils built its timeout for that library. Raise these on purpose, and run
+# tests/test_llm_openai_sdk_timeout.py when you do.
+openai==3.62.2
+httpx2==2.17.0
 # Live-mode trading (V32 Phase 5):
 # - alpaca-py: new TradingClient + TradingStream (supersedes alpaca_trade_api above for live order path)
 # - cryptography: Fernet-encrypted BrokerageAccounts credentials (secret_store.py)
