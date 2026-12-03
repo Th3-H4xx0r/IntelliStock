@@ -584,6 +584,7 @@ def action_mark_discord_message_failed(conn, msg_id, error):
 # ON, push off / opt-in).
 from notification_types import NOTIFICATION_TYPE_KEYS as NOTIFICATION_CATEGORIES
 from notification_types import default_routing as _default_notification_categories
+from notification_types import locked_route as _locked_route
 
 
 def _coerce_route(v):
@@ -599,7 +600,7 @@ def _merge_notification_categories(stored):
     if isinstance(stored, dict):
         for c, v in stored.items():
             if c in cats:
-                cats[c] = _coerce_route(v)
+                cats[c] = _locked_route(c) or _coerce_route(v)
     return cats
 
 
@@ -609,7 +610,7 @@ def _validate_notification_categories(categories):
     for c, v in (categories or {}).items():
         if c not in cats:
             raise ValueError(f"unknown notification category: {c}")
-        cats[c] = _coerce_route(v)
+        cats[c] = _locked_route(c) or _coerce_route(v)
     return cats
 
 
@@ -624,7 +625,8 @@ def _validate_provided_categories(categories):
     for c, v in (categories or {}).items():
         if c not in NOTIFICATION_CATEGORIES:
             raise ValueError(f"unknown notification category: {c}")
-        out[c] = _coerce_route(v)
+        # A locked type (MCP security, finding G-17) keeps its fixed route whatever a session sends.
+        out[c] = _locked_route(c) or _coerce_route(v)
     return out
 
 

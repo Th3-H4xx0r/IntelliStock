@@ -369,6 +369,104 @@ def signin_fingerprint(public_base: str, rp_id: str, client_id: str, redirect_ur
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+# --- public exposure (the operator's choice of address, and what it requires) -------------------------------
+# A host that only a private network reaches: loopback, a private or Tailscale (CGNAT 100.64.0.0/10, ULA) IP
+# literal, or a name under one of these suffixes. Anything else is public. A private-looking name can still be
+# public (Tailscale Funnel serves a ts.net name to the internet), so the operator can declare "public"; a
+# public-looking name can never be declared private.
+# .test, .example and .invalid are reserved (RFC 6761): no public DNS ever answers for them.
+PRIVATE_HOST_SUFFIXES = (".ts.net", ".local", ".internal", ".lan", ".home.arpa", ".localhost", ".test", ".example",
+                         ".invalid")
+EXPOSURES = ("auto", "public", "private")
+_TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
+
+# The header a trusted reverse proxy puts the client's address in. Read only when the socket peer is inside
+# MCP_TRUSTED_PROXIES; never from anyone else.
+CLIENT_IP_HEADERS = ("x-forwarded-for", "cf-connecting-ip", "x-real-ip")
+MAX_TRUSTED_PROXIES = 20
+
+# What a signed-in client may do through the gate: read only; read, write and paper trading; or everything,
+# with the phone approval for real money and irreversible actions (the gate holds those whatever the tier).
+CLIENT_TIERS = ("read", "paper", "full")
+TIER_RANK = {"read": 0, "paper": 1, "full": 2}
+
+# Session lifetimes (refresh families), in days: idle = no refresh for that long ends the session; max = the
+# absolute life from sign-in, which rotation never extends.
+SESSION_IDLE_DAYS_DEFAULT = 14
+SESSION_MAX_DAYS_DEFAULT = 30
+SESSION_DAYS_MAX = 90
+SECONDS_PER_DAY = 86_400
+
+
+def host_is_private(host: Optional[str]) -> bool:
+    """True for a host only a private network can reach (see PRIVATE_HOST_SUFFIXES); False for anything else."""
+    if not isinstance(host, str) or not host:
+        return False
+    text = host.strip("[]").lower()
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return text == "localhost" or text.endswith(PRIVATE_HOST_SUFFIXES)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return (address.is_loopback or address.is_private or address.is_link_local
+            or (isinstance(address, ipaddress.IPv4Address) and address in _TAILSCALE_V4))
+
+
+def exposure_of(public_base: Optional[str], declared: Optional[str] = None) -> str:
+    """"public" or "private" for a public base URL and the operator's declaration (auto, public or private).
+
+    "private" holds only for a private-looking host (host_is_private); a declaration of "private" for any other
+    host is ignored, and anything that is not a valid public base reads "public" (fail closed).
+    """
+    host = public_base_host(public_base) if isinstance(public_base, str) else None
+    if host is None or declared == "public":
+        return "public"
+    return "private" if host_is_private(host) else "public"
+
+
+MIN_PROXY_PREFIX = {4: 8, 6: 16}
+
+
+def parse_trusted_proxies(values: object) -> Optional[tuple]:
+    """The trusted-proxy networks for a list of IPs or CIDRs, or None when any entry breaks a rule.
+
+    An entry must parse as an IP network with host bits clear. A network shorter than MIN_PROXY_PREFIX (/8 for
+    IPv4, /16 for IPv6) is refused unless it is wholly private (fc00::/7 passes, 0.0.0.0/1 does not), since two
+    halves of the internet would trust a forwarded address from anyone (review finding P-6). At most
+    MAX_TRUSTED_PROXIES.
+    """
+    if values is None:
+        return ()
+    if not isinstance(values, (list, tuple)) or len(values) > MAX_TRUSTED_PROXIES:
+        return None
+    out = []
+    for item in values:
+        if not isinstance(item, str) or not item.strip() or len(item) > 64:
+            return None
+        try:
+            network = ipaddress.ip_network(item.strip(), strict=True)
+        except ValueError:
+            return None
+        if network.prefixlen == 0 or (network.prefixlen < MIN_PROXY_PREFIX[network.version]
+                                      and not network.is_private):
+            return None
+        out.append(network)
+    return tuple(dict.fromkeys(out))
+
+
+def valid_client_ip_header(value: object) -> bool:
+    return value is None or value in CLIENT_IP_HEADERS
+
+
+def valid_tier(value: object) -> bool:
+    return isinstance(value, str) and value in CLIENT_TIERS
+
+
+def valid_session_days(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= SESSION_DAYS_MAX
+
+
 def load_settings(env: Mapping[str, str]) -> Settings:
     """Validate every MCP_* variable; raise SettingsError listing all problems."""
     errors: list[str] = []

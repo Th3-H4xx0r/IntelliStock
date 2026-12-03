@@ -75,7 +75,7 @@ from mcp_server.pages import (
     render_page,
     security_headers,
 )
-from mcp_server.throttle import normalize_username
+from mcp_server.throttle import DEVICE_COOKIE, DEVICE_TTL_S, normalize_username
 
 LOGIN_COOKIE = "mcp_login"
 LOGIN_PATH = "/login"
@@ -94,6 +94,8 @@ UNAVAILABLE = "IntelliStock is unavailable. Try again shortly."
 MISCONFIGURED = ("Sign-in is unavailable because this server is misconfigured: IntelliStock refused its "
                  "credentials. Your password was not checked.")
 WRONG_STEP = "This sign-in step is not available now. Start again from your app."
+TOTP_OFF = "Authenticator codes are turned off at this address. Sign in with your passkey."
+USER_AGENT_MAX_CHARS = 160
 FOREIGN_ORIGIN = "This request did not come from the sign-in page."
 BAD_REQUEST = "The request was not understood."
 
@@ -186,7 +188,7 @@ class _LoginPages:
         try:
             self._txn(request, txn_id, "password")
             async with self._turn(request, txn_id, "password", username) as txn:
-                return await self._check_password(txn_id, txn, username, password)
+                return await self._check_password(request, txn_id, txn, username, password)
         except _Refused as refused:
             return self._error_page(refused.status, refused.message)
 
@@ -197,7 +199,8 @@ class _LoginPages:
             txn = self._txn(request, txn_id, "second_factor")
         except _Refused as refused:
             return self._error_page(refused.status, refused.message)
-        return self._page(SECOND_FACTOR_TITLE, login_second_factor_html(txn_id, txn.username, client=self._client(txn)),
+        return self._page(SECOND_FACTOR_TITLE, login_second_factor_html(txn_id, txn.username, client=self._client(txn),
+                                                                        totp=self._totp_allowed(request)),
                           txn=txn)
 
     async def passkey_options(self, request: Request) -> Response:
@@ -206,7 +209,7 @@ class _LoginPages:
             body = await self._json_body(request)
             txn_id = body.get("txn")
             txn = self._txn(request, txn_id, "second_factor")
-            self._check_lockout(txn.username)
+            self._check_lockout(txn.username, request)
         except _Refused as refused:
             return self._json({"error": refused.message}, refused.status)
         options, challenge = self._deps.passkeys.authentication_options(txn.user_id)
@@ -220,7 +223,7 @@ class _LoginPages:
             body = await self._json_body(request)
             txn_id = body.get("txn")
             txn = self._txn(request, txn_id, "second_factor")
-            self._check_lockout(txn.username)
+            self._check_lockout(txn.username, request)
         except _Refused as refused:
             return self._json({"error": refused.message}, refused.status)
         credential = body.get("credential")
@@ -229,8 +232,9 @@ class _LoginPages:
                 challenge = self._spend_challenge(txn)
                 if (challenge is not None and isinstance(credential, dict)
                         and self._deps.passkeys.verify_authentication(txn.user_id, credential, challenge)):
-                    return self._json({"redirect": self._complete(request, txn_id, txn, "passkey")}, txn=txn)
-                self._second_factor_failed(txn_id, txn, "passkey")
+                    redirect, device = self._complete(request, txn_id, txn, "passkey")
+                    return self._with_device(self._json({"redirect": redirect}, txn=txn), device)
+                self._second_factor_failed(request, txn_id, txn, "passkey")
         except _Refused as refused:
             return self._json({"error": refused.message}, refused.status)
         return self._json({"error": FAILED}, 401, txn=txn)
@@ -239,6 +243,9 @@ class _LoginPages:
         """POST /login/totp (txn, code): a 303 to the client's callback with the code on success."""
         if not origin_allowed(request, self._settings):
             return self._error_page(403, FOREIGN_ORIGIN)
+        if not self._totp_allowed(request):
+            # A public address takes a passkey only, unless the operator turned the TOTP fallback on.
+            return self._error_page(403, TOTP_OFF)
         form = await request.form()
         txn_id = _field(form, "txn")
         code = "".join(_field(form, "code").split())  # authenticator apps show "123 456"
@@ -246,13 +253,16 @@ class _LoginPages:
             txn = self._txn(request, txn_id, "second_factor")
             async with self._turn(request, txn_id, "second_factor", txn.username) as txn:
                 if self._deps.totp.verify_and_consume(txn.user_id, code):
-                    return self._redirect(self._complete(request, txn_id, txn, "totp"), txn)
-                alive = self._second_factor_failed(txn_id, txn, "totp")
+                    redirect, device = self._complete(request, txn_id, txn, "totp")
+                    return self._with_device(self._redirect(redirect, txn), device)
+                alive = self._second_factor_failed(request, txn_id, txn, "totp")
         except _Refused as refused:
             return self._error_page(refused.status, refused.message)
         if alive:
             return self._page(SECOND_FACTOR_TITLE, login_second_factor_html(txn_id, txn.username, error=FAILED,
-                                                                            client=self._client(txn)), 401, txn=txn)
+                                                                            client=self._client(txn),
+                                                                            totp=self._totp_allowed(request)),
+                              401, txn=txn)
         return self._page(SECOND_FACTOR_TITLE, message_html(FAILED, error=True), 401, txn=txn)
 
     # --- Steps -----------------------------------------------------------------------------------
@@ -275,18 +285,20 @@ class _LoginPages:
         A locked-out username is turned away before it queues. The caller
         settles the reservation, unless complete_login consumes the transaction.
         """
-        self._check_lockout(username)
+        self._check_lockout(username, request)
         async with self._locks.hold(normalize_username(username)):
             txn = self._txn(request, txn_id, stage)
-            self._check_lockout(username)
+            self._check_lockout(username, request)
             if not self._deps.provider.reserve_attempt(txn_id):
                 raise _Refused(400, EXPIRED)
             yield txn
 
-    async def _check_password(self, txn_id: str, txn: LoginTxn, username: str, password: str) -> Response:
+    async def _check_password(self, request: Request, txn_id: str, txn: LoginTxn, username: str,
+                              password: str) -> Response:
         """The password step, inside the username's turn with its attempt reserved."""
+        device = self._device(request, username)
         if username and password:
-            check = await self._deps.api.verify_password(username, password)
+            check = await self._deps.api.verify_password(username, password, trusted_device=device is not None)
         else:
             check = PasswordCheck("invalid")
         if check.outcome == "throttled":
@@ -300,19 +312,31 @@ class _LoginPages:
             self._deps.provider.update_txn(txn_id, stage="second_factor", user_id=check.user_id,
                                            username=check.username)
             return self._redirect(_second_factor_url(txn_id), txn)
-        self._deps.throttle.record_failure(username, "password")
+        self._deps.throttle.record_failure(username, "password", ip=self._ip(request), device=device)
         alive = self._deps.provider.settle_attempt(txn_id, failed=True)
-        self._deps.audit.record("login_failed", username=username,
+        self._deps.audit.record("login_failed", username=username, ip=self._ip(request),
+                                known_device=device is not None,
                                 reason="not_enrolled" if check.outcome == "ok" else "invalid")
         if alive:
             return self._page(SIGN_IN_TITLE, login_password_html(txn_id, username=username, error=FAILED,
                                                                  client=self._client(txn)), 401, txn=txn)
         return self._page(SIGN_IN_TITLE, message_html(FAILED, error=True), 401, txn=txn)
 
-    def _check_lockout(self, username: str) -> None:
-        seconds = self._deps.throttle.check(username)
+    def _check_lockout(self, username: str, request: Request) -> None:
+        seconds = self._deps.throttle.check(username, ip=self._ip(request), device=self._device(request, username))
         if seconds is not None:
             raise _Refused(429, locked_message(seconds))
+
+    def _ip(self, request: Request) -> Optional[str]:
+        """The client's address: the socket peer, or a trusted proxy's forwarding header (exposure.client_ip)."""
+        return self._deps.policy.client_ip(request.scope)
+
+    def _device(self, request: Request, username: str) -> Optional[str]:
+        """The known device's token hash when this browser's mcp_device cookie belongs to username; else None."""
+        return self._deps.devices.match(request.cookies.get(DEVICE_COOKIE), username)
+
+    def _totp_allowed(self, request: Request) -> bool:
+        return self._deps.policy.totp_allowed(request.scope)
 
     def _enrolled(self, user_id: Optional[str]) -> bool:
         return self._deps.db.query_one("SELECT 1 FROM users WHERE user_id = ?", (user_id,)) is not None
@@ -330,22 +354,44 @@ class _LoginPages:
             )
             return challenge if spent.rowcount == 1 else None
 
-    def _second_factor_failed(self, txn_id: str, txn: LoginTxn, kind: str) -> bool:
+    def _second_factor_failed(self, request: Request, txn_id: str, txn: LoginTxn, kind: str) -> bool:
         """Record a failed passkey or TOTP attempt and settle its reservation; False once that ended the txn."""
-        self._deps.throttle.record_failure(txn.username, kind)
-        self._deps.audit.record(kind + "_failed", username=txn.username, user_id=txn.user_id)
+        self._deps.throttle.record_failure(txn.username, kind, ip=self._ip(request),
+                                           device=self._device(request, txn.username))
+        self._deps.audit.record(kind + "_failed", username=txn.username, user_id=txn.user_id, ip=self._ip(request))
         return self._deps.provider.settle_attempt(txn_id, failed=True)
 
-    def _complete(self, request: Request, txn_id: str, txn: LoginTxn, method: str) -> str:
-        """Trade the transaction for a code: the client's callback URL. _Refused (400) if it ran out meanwhile."""
+    def _complete(self, request: Request, txn_id: str, txn: LoginTxn, method: str) -> tuple:
+        """Trade the transaction for a code: (the client's callback URL, a new device cookie or None).
+
+        _Refused (400) if it ran out meanwhile. A browser that is not yet a known device of the user becomes one.
+        """
+        ip = self._ip(request)
+        user_agent = (request.headers.get("user-agent") or "")[:USER_AGENT_MAX_CHARS]
         try:
-            redirect = self._deps.provider.complete_login(txn_id, txn.user_id)
+            redirect = self._deps.provider.complete_login(txn_id, txn.user_id, client_ip=ip, user_agent=user_agent)
         except LookupError:
             raise _Refused(400, EXPIRED) from None
-        self._deps.throttle.record_success(txn.username)
+        device = self._device(request, txn.username)
+        self._deps.throttle.record_success(txn.username, device=device)
+        new_device = None
+        if device is not None:
+            self._deps.devices.touch(device)
+        else:
+            new_device = self._deps.devices.issue(txn.user_id, txn.username)
         self._deps.audit.record("login_ok", username=txn.username, user_id=txn.user_id, method=method,
+                                client_id=txn.client_id, ip=ip, user_agent=user_agent,
+                                known_device=device is not None, public=self._deps.policy.is_public(request.scope),
                                 tailnet_user=request.headers.get(TAILNET_USER_HEADER))
-        return redirect
+        return redirect, new_device
+
+    @staticmethod
+    def _with_device(response: Response, device: Optional[str]) -> Response:
+        """response with the new known-device cookie, when there is one."""
+        if device is not None:
+            response.headers.append("set-cookie", cookie_header(DEVICE_COOKIE, device, path=LOGIN_PATH,
+                                                                max_age=DEVICE_TTL_S))
+        return response
 
     # --- Responses -------------------------------------------------------------------------------
 

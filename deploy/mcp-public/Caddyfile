@@ -1,0 +1,41 @@
+# Caddy in front of the MCP server on a public hostname (docs/runbooks/mcp-public-exposure.md).
+# Caddy runs on the Docker host and terminates TLS (automatic ACME). Set the app's MCP settings to
+#   trusted_proxies ["172.31.250.1/32"], client_ip_header "x-forwarded-for"
+# (loopback traffic to the published port reaches the container from the docker gateway).
+# Caddy replaces any X-Forwarded-For a client sends (no trusted_proxies here), so the address
+# the MCP server reads is the one Caddy saw. Rate limiting needs the caddy-ratelimit plugin;
+# without it, rely on the MCP server's own limits and add a WAF or fail2ban in front.
+mcp.example.com {
+	encode zstd gzip
+
+	request_body {
+		max_size 1MB
+	}
+
+	# Never served: debug and admin paths do not exist on the MCP server; refuse them at the edge too.
+	@blocked path /admin* /debug* /metrics* /docs* /openapi*
+	respond @blocked 404
+
+	reverse_proxy 127.0.0.1:8090 {
+		# Whole bodies before the MCP server sees them, so slow uploads hold Caddy, not the server's slots.
+		request_buffers 1MB
+		header_up Host {host}
+		header_up X-Forwarded-For {remote_host}
+		transport http {
+			read_timeout 30s
+			write_timeout 60s
+		}
+	}
+
+	# Optional, with github.com/mholt/caddy-ratelimit:
+	# rate_limit {
+	# 	zone signin {
+	# 		match {
+	# 			path /login* /enroll* /token /authorize /register
+	# 		}
+	# 		key {remote_host}
+	# 		events 20
+	# 		window 1m
+	# 	}
+	# }
+}

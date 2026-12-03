@@ -66,7 +66,8 @@ class of its worst one.
   {"id": <user id>, "username": <username>, "via": "mcp", "client": <X-MCP-Client or "jarvis">}
   Human principals are unchanged ({"id", "username"}; no "via" key).
 - Request headers D sends on every call:
-  Authorization, X-MCP-Acting-User, X-MCP-Client: jarvis, X-MCP-Correlation-Id: <uuid4>,
+  Authorization, X-MCP-Acting-User, X-MCP-Client: <the signed-in client's id, 1-64 of
+  A-Z a-z 0-9 . _ - ("jarvis" for a call made outside a signed-in request)>, X-MCP-Correlation-Id: <uuid4>,
   and Idempotency-Key: <1..128 chars [A-Za-z0-9._:-]> on every non-read call.
 
 ## 3. Gate responses (C produces, D consumes)
@@ -143,12 +144,15 @@ service token + CIDR + listener are; acting user header optional)
 - POST /internal/mcp/verify-password {"username": str, "password": str}
   → 200 {"user_id": str, "username": str} | 401 {"detail": "invalid credentials"} |
   429 {"detail": str, "retry_after_s": int}. Uses verify_password + the login limiter
-  keyed (username, "mcp").
+  keyed (username, "mcp"). An optional "trusted_device": true (the MCP server saw its
+  known-device cookie for that username, §10) keys it (username, "mcp-device") instead.
 - POST /internal/mcp/audit-event {"kind": "auth", "event": str, "detail": object}
   → 204. event in: login_ok, login_failed, passkey_failed, totp_failed, lockout,
-  refresh_reuse_revoked, session_revoked, enrolled, disabled, enabled.
-  The API relays refresh_reuse_revoked, lockout and disabled events to Discord through
-  its existing notification path; the MCP container has no webhook of its own.
+  refresh_reuse_revoked, session_revoked, enrolled, disabled, enabled, session_started.
+  The API relays refresh_reuse_revoked, lockout, disabled, enrolled and session_started to
+  Discord through its notification path, in the locked categories mcp_security and
+  mcp_session (§10); the MCP container has no webhook of its own. session_started also
+  pushes to the user's iPhones (category "MCP_SESSION", data {"session_id": <12 hex>}).
 - GET /health (public, existing) gains "mcp_schema_hash": <same hash> — D polls it every
   60 s and refetches the schema when it changes. On :8012, /health and /internal/mcp/*
   need only the service token + CIDR + listener (no X-MCP-Acting-User); every other
@@ -390,3 +394,58 @@ registry client (§9), added from the app's "Connect an app" presets or by hand.
   redirect_uris from the preset; 400 for an unknown preset, a manual one, or one already
   connected). Rules are unchanged: public PKCE clients only, exact https matching, loopback
   matching on any port, and self-registered clients wait for the operator's approval.
+## 11. Public exposure (added 2026-12-02)
+
+Runbook and threat model: docs/runbooks/mcp-public-exposure.md.
+
+- Exposure: `public` unless the public address is a private host (loopback, RFC 1918, CGNAT
+  100.64/10, ULA, or a name under .ts.net .local .internal .lan .home.arpa .localhost .test
+  .example .invalid). The operator may declare a private host public (Tailscale Funnel); a
+  public host can never be declared private. A request carrying Tailscale-Funnel-Request is
+  public whatever the setting.
+- PUT /mcp/settings takes, with the password: exposure (auto|public|private), trusted_proxies
+  (<= 20 IPs/CIDRs, never /0), client_ip_header (x-forwarded-for|cf-connecting-ip|x-real-ip|
+  none), totp_fallback (bool), session_idle_days, session_max_days (1-90), jarvis_tier
+  (read|paper|full). null clears a field (the container's MCP_* environment applies again).
+  Changing public_base, exposure, trusted_proxies, client_ip_header or totp_fallback
+  withdraws the public confirmation.
+- POST /mcp/settings/public-exposure/confirm {password}: 409 {detail, public_readiness} while
+  the address is private or a readiness blocker fails; else records public_confirmed_for =
+  the address in force (with at and by) -> view. POST .../withdraw: clears it, no password.
+  Neither can be set through PUT /mcp/settings.
+- GET /mcp/settings adds `exposure` (in_force, declared, the saved values, public_confirmed,
+  the container's own block), `public_readiness` {exposure, confirmed, ready, checks:
+  [{id, level blocker|warning|manual, ok, text}]}, each client's `tier`, and in status:
+  rp_id, passkeys_by_rp_id, failures_last_hour, recent_auth (the sign-in feed), lockouts
+  with scope user|global|ip|net (`address` for ip and net).
+- The sync answer adds `policy`: only the app-saved values above plus public_confirmed_for.
+  The container clears every app value and the confirmation when the object is missing.
+  On a public address the container answers 503 {"error": "temporarily_unavailable"} on
+  /authorize, /login* and /enroll* until public_confirmed_for equals its public base.
+- Readiness on a public address needs trusted proxies and a client IP header ("none" is a
+  blocker there), and warns when the container's own MCP_TOTP_FALLBACK is on.
+- Client tiers, enforced by the gate after the route policy and before the body is read:
+  read (class read only), paper (no irreversible; a money call that would need an approval
+  is refused 403 and its Idempotency-Key released), full (as before: live money and
+  irreversible calls are held for the phone). Jarvis: jarvis_tier, default full. A registry
+  client: its tier; one saved before tiers existed reads read on a public address and full
+  on a private one. Pending, off or unknown clients, and any client when the cached settings
+  cannot be read: read. New clients: read on a public address, full on a private one; a
+  self-registered client always starts at read. Raising a tier needs the password; lowering
+  it does not. Audit outcome "tier".
+- Re-enrolment (a link for a user already enrolled) needs a step-up on the enrolment page:
+  the user's current passkey (for the RP ID in force), a TOTP code where TOTP is allowed, or a
+  phone approval. With an approval device registered at least 24 h earlier, POST
+  /mcp/settings/enrollment-link holds an McpApprovals row (operation_id approve_mcp_enrollment,
+  client "@operator", money_state irreversible, pushed as "Allow a new MCP sign-in?") and
+  answers approval_id; the enroll command carries approval: true. Only a device registered at
+  least 24 h before the row was created can approve it (403 otherwise). Approving it never
+  replays a request: the decision route queues approve_enrollment {token_hash} and records the
+  row executed. On a public address the route refuses (403) a username other than the caller's
+  own. Links from the admin CLI are preapproved.
+- The decision route checks the client's tier again before replaying: a client that is not
+  "full" by then gets its row failed with {"detail": "mcp: client <id> is at tier <tier> now,
+  not full; nothing ran"}. An approval push names the asking client: "An AI agent (<client id>) wants to act".
+- Notifications (finding G-17): mcp_security (Discord + push) and mcp_session (Discord) are
+  locked types: resolve_routing ignores a stored preference for them and a preferences save
+  cannot change them. Sent with an explicit key only.

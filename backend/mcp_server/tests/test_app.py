@@ -144,11 +144,14 @@ async def test_unknown_host_421_and_hint_logged(http, caplog):
     # Logged once per distinct Host, naming it and the hosts that are allowed.
     assert hints == [
         "Rejected Host header 'evil.test'; allowed: mcp.test:8443. "
-        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host.",
+        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host; to serve a public name, make it the public "
+        "address instead (an extra public host is treated as public but cannot be confirmed).",
         "Rejected Host header 'mcp.test'; allowed: mcp.test:8443. "
-        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host.",
+        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host; to serve a public name, make it the public "
+        "address instead (an extra public host is treated as public but cannot be confirmed).",
         "Rejected Host header 'mcp.test:8443.evil.test'; allowed: mcp.test:8443. "
-        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host.",
+        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host; to serve a public name, make it the public "
+        "address instead (an extra public host is treated as public but cannot be confirmed).",
     ]
     assert (await http.get("/.well-known/oauth-authorization-server")).status_code == 200
 
@@ -227,9 +230,10 @@ async def test_bad_origin_on_mcp_rejected(http, deps):
     token = _token(deps)
     rejected = await http.post("/mcp", json=TOOLS_LIST, headers=_bearer(token, Origin="https://evil.test"))
     assert rejected.status_code == 403
-    for origin in ("http://mcp.test:8443", "https://mcp.test", "null"):
+    # Every Origin is refused, this server's own included: /mcp is for native clients, never a page in a browser.
+    for origin in ("http://mcp.test:8443", "https://mcp.test", "null", PUBLIC_BASE):
         assert (await http.post("/mcp", json=TOOLS_LIST, headers=_bearer(token, Origin=origin))).status_code == 403
-    allowed = await http.post("/mcp", json=TOOLS_LIST, headers=_bearer(token, Origin=PUBLIC_BASE))
+    allowed = await http.post("/mcp", json=TOOLS_LIST, headers=_bearer(token))
     assert allowed.status_code == 200, allowed.text
 
 
@@ -368,13 +372,13 @@ async def test_build_deps_wires_callbacks(deps, clock):
     assert deps.sessions.rotate(deps.sessions.lookup(pair.refresh_token)) is not None
     clock.advance(121)
     assert deps.sessions.lookup(pair.refresh_token) is None
-    # Five failures lock the username; the lockout is audited.
-    for _ in range(5):
+    # Ten failures lock the username (softly); the lockout is audited.
+    for _ in range(10):
         deps.throttle.record_failure(" Operator", "password")
     assert _events(deps.db) == [
         ("refresh_reuse_revoked", {"client_id": "jarvis", "session_id": family_id, "user_id": "u-123",
                                    "username": "operator"}),
-        ("lockout", {"scope": "user", "seconds": 900, "username": "operator"}),
+        ("lockout", {"scope": "user", "seconds": 60, "username": "operator"}),
     ]
     # The verifier sees revocation, the kill switch and the app's switch: nothing verifies until the api has
     # said MCP is on.

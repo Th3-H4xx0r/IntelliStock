@@ -142,6 +142,38 @@ _DDL = (
         redirect_uris TEXT,
         registered_at REAL
     )""",
+    # Browsers that completed a full sign-in (mcp_server.throttle.KnownDevices): the mcp_device cookie's hash.
+    # Added, like the columns below, without a schema version bump: a build from before ignores them.
+    """CREATE TABLE IF NOT EXISTS known_devices (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        username TEXT NOT NULL,
+        created_at REAL,
+        expires_at REAL,
+        last_used_at REAL
+    )""",
+)
+
+# Columns added after version 1, each with an idempotent ALTER TABLE (PRAGMA table_info decides). A build from
+# before them reads and writes the tables by column name, so a rollback still opens the store.
+_ADDED_COLUMNS = (
+    ("login_failures", "ip", "TEXT"),        # the client's address (exposure.client_ip)
+    ("login_failures", "net", "TEXT"),       # its /24 or /64
+    ("login_failures", "device", "TEXT"),    # a known device's token hash: counted against the device only
+    ("passkeys", "rp_id", "TEXT"),           # the WebAuthn RP ID the passkey was registered for
+    ("enrollments", "preapproved", "INTEGER NOT NULL DEFAULT 0"),  # made by the admin CLI: no step-up
+    ("enrollments", "stepped_up_at", "REAL"),
+    ("enrollments", "stepup_via", "TEXT"),
+    ("enrollments", "stepup_challenge", "BLOB"),
+    ("auth_txns", "client_ip", "TEXT"),
+    ("auth_txns", "user_agent", "TEXT"),
+    ("auth_codes", "client_ip", "TEXT"),
+    ("auth_codes", "user_agent", "TEXT"),
+)
+_ADDED_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS login_failures_ip_at ON login_failures (ip, at)",
+    "CREATE INDEX IF NOT EXISTS login_failures_net_at ON login_failures (net, at)",
+    "CREATE INDEX IF NOT EXISTS login_failures_device_at ON login_failures (device, at)",
 )
 
 
@@ -182,6 +214,11 @@ class AuthDB:
                     f"{SCHEMA_VERSION}; refusing to open it"
                 )
             for statement in _DDL:
+                conn.execute(statement)
+            for table, column, kind in _ADDED_COLUMNS:
+                if column not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            for statement in _ADDED_INDEXES:
                 conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -244,6 +281,18 @@ class AuthDB:
             "INSERT INTO server_state (key, value) VALUES (?, ?) "
             "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             (key, "1" if value else "0"),
+        )
+
+    def get_value(self, key: str) -> Optional[str]:
+        """A server_state value; None for a key never set."""
+        row = self.query_one("SELECT value FROM server_state WHERE key = ?", (key,))
+        return None if row is None else row["value"]
+
+    def set_value(self, key: str, value: str) -> None:
+        self.query(
+            "INSERT INTO server_state (key, value) VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (key, value),
         )
 
     def close(self) -> None:

@@ -29,7 +29,7 @@ import notifications
 from api import main
 from api.mcp_gate import _ResponseCapture
 from mcp_helpers import (
-    IDEM, make_probe_app, mcp_client, mcp_env, seed_money_fixture, seed_operator, use_store,
+    IDEM, make_probe_app, mcp_client, mcp_env, seed_client, seed_money_fixture, seed_operator, use_store,
 )
 from mcp_idempotency import (
     IDEMPOTENCY_TABLE, KEY_RE, RESPONSE_CAP_BYTES, TTL_S, IdemLookup, claim, finalize, lookup, record_id,
@@ -378,6 +378,7 @@ def test_a_failed_lookup_is_a_500_with_one_audit_row(store, monkeypatch):
 
 def test_keys_are_scoped_per_client(store):
     app, calls = make_probe_app()
+    seed_client(store, "other", tier="paper")           # a client the registry knows, allowed to write
     a = mcp_client(app).post("/probe/write", json={"n": 1}, headers={"Idempotency-Key": "k-1"})
     b = mcp_client(app, client="other").post("/probe/write", json={"n": 1}, headers={"Idempotency-Key": "k-1"})
     assert a.status_code == b.status_code == 200 and REPLAY not in b.headers

@@ -165,13 +165,13 @@ async def test_the_server_answers_503_while_mcp_is_off_in_the_app(deps, fake):
 async def test_the_report_carries_state_and_never_a_secret(deps, fake, clock, app_env):
     _seed_user(deps.db, clock)
     family_id, _ = deps.sessions.start(user_id="u-123", client_id="jarvis")
-    for _ in range(5):
+    for _ in range(10):
         deps.throttle.record_failure("Operator", "password")
     await deps.sync.tick()
     report = fake.syncs[-1]["status"]
     assert report["configured"] is True and report["enrolled_users"] == 1 and report["active_sessions"] == 1
     assert report["sessions"][0]["id"] == family_id[:12] and report["sessions"][0]["username"] == "operator"
-    assert report["lockouts"] == [{"scope": "user", "username": "operator", "until": pytest.approx(clock() + 900)}]
+    assert report["lockouts"] == [{"scope": "user", "username": "operator", "until": pytest.approx(clock() + 60)}]
     assert report["kill_switch"] is False
     assert report["fingerprint"] == deps.settings.signin_fingerprint
     text = json.dumps(fake.syncs)
@@ -225,9 +225,9 @@ async def test_revoke_one_session_by_its_id(deps, fake, clock):
 
 
 async def test_clear_lockouts_from_the_app(deps, fake, clock):
-    for _ in range(5):
+    for _ in range(10):
         deps.throttle.record_failure("operator", "password")
-    for _ in range(5):
+    for _ in range(10):
         deps.throttle.record_failure("other", "password")
     fake.commands = [_command("clear_lockout", username="Operator")]
     await deps.sync.tick()
@@ -329,7 +329,7 @@ def test_cli_unlock(app_env, clock, capsys):
 
     db = AuthDB(load_settings(app_env).db_path)
     throttle = LoginThrottle(db, clock=clock, on_lockout=lambda *a: None)
-    for _ in range(5):
+    for _ in range(10):
         throttle.record_failure("operator", "password")
     db.close()
     import io

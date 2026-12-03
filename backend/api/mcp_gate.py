@@ -108,7 +108,12 @@ SERVICE_LEVEL_ROUTES = frozenset({
 DENIED_PATH_PREFIXES = ("/mcp/settings",)
 
 DEFAULT_CLIENT = "jarvis"
-CLIENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+# Any registry client id (mcp_server.config.valid_registry_client_id): the MCP server sends the signed-in
+# client's own id, whose tier the gate enforces (mcp_settings.client_tier).
+CLIENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+TIER_READ_DETAIL = "mcp: this client may only read; raise its tier in the MCP settings"
+TIER_PAPER_DETAIL = ("mcp: this client may not make calls that need your approval (real money or "
+                     "irreversible); raise its tier to full in the MCP settings")
 _CORRELATION_ID_MAX = 128
 
 UNAUTHENTICATED_DETAIL = "mcp: unauthenticated"
@@ -571,6 +576,12 @@ class McpGateMiddleware:
             await self._refuse(scope, receive, send, started, principal, operation_id,
                                status=403, detail=NOT_AVAILABLE_DETAIL, outcome="forbidden")
             return
+        # The client's tier (read, paper or full) caps what it may reach, before any body is read.
+        tier = mcp_settings.client_tier(principal["client"])
+        if (tier == "read" and policy["class"] != "read") or (tier == "paper" and policy["class"] == "irreversible"):
+            await self._refuse(scope, receive, send, started, principal, operation_id, status=403,
+                               detail=TIER_READ_DETAIL if tier == "read" else TIER_PAPER_DETAIL, outcome="tier")
+            return
 
         # The whole body before anything decides: the money state, a held
         # approval and the route all see these bytes.
@@ -678,6 +689,17 @@ class McpGateMiddleware:
                                                   body_obj, cfg, operation_id=operation_id)
         reason = approval_reason(policy, money_state)
         audit_fields["money_state"] = reason or money_state
+
+        if reason is not None and tier != "full":
+            # Only a full client may ask for a phone approval: a paper client's live or unknown money call is
+            # refused, and the key it claimed goes back (nothing ran, nothing was held).
+            if backtest_slot:
+                mcp_caps.caps.release_backtest_slot()
+            if idempotent:
+                await _release_key(idem_client, idempotency_key)
+            await self._refuse(scope, receive, send, started, principal, operation_id, status=403,
+                               detail=TIER_PAPER_DETAIL, outcome="tier", **audit_fields)
+            return
 
         if reason is not None:
             if backtest_slot:

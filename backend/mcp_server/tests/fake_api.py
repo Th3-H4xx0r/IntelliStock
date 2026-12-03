@@ -7,6 +7,7 @@ it receives, accepted or not, is appended to .requests.
 import copy
 import hashlib
 import json
+import re
 import uuid
 from typing import Any, Callable, Mapping, Optional, Union
 
@@ -18,7 +19,8 @@ SERVICE_TOKEN = "s" * 40
 BASE_URL = "http://api:8012"
 DEFAULT_USERS = {"operator": ("correct horse", "u-123")}  # username -> (password, user id)
 AUDIT_EVENTS = frozenset({"login_ok", "login_failed", "passkey_failed", "totp_failed", "lockout",
-                          "refresh_reuse_revoked", "session_revoked", "enrolled", "disabled", "enabled"})
+                          "refresh_reuse_revoked", "session_revoked", "enrolled", "disabled", "enabled",
+                          "session_started"})
 DEFAULT_OPENAPI = {"openapi": "3.1.0", "info": {"title": "IntelliStock API", "version": "test"}, "paths": {}}
 # The gate's own refusal on :8012 (contract section 2): MCP_ENABLED unset, a service token mismatch, or a
 # peer outside MCP_ALLOWED_CIDR. verify-password's wrong password is a different 401, "invalid credentials".
@@ -83,6 +85,10 @@ class FakeApi:
         self.signin: dict = {}
         self.commands: list[dict] = []
         self.syncs: list[dict] = []
+        # The sync answer's "policy" object (exposure.ExposurePolicy.update); None leaves it out, as an API
+        # from before public exposure does.
+        self.policy: Optional[dict] = None
+        self.verify_bodies: list[dict] = []
 
     def set_openapi(self, doc: dict) -> None:
         """Serve doc, adding x-mcp-schema-hash unless doc already carries one (to plant a mismatch)."""
@@ -118,7 +124,7 @@ class FakeApi:
     def _authorized(self, request: httpx.Request) -> bool:
         return (self.service_enabled
                 and request.headers.get("authorization") == "Bearer " + SERVICE_TOKEN
-                and request.headers.get("x-mcp-client") == "jarvis"
+                and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", request.headers.get("x-mcp-client") or "") is not None
                 and _is_uuid4(request.headers.get("x-mcp-correlation-id")))
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
@@ -152,13 +158,17 @@ class FakeApi:
         settings = {"public_base": None, "rp_id": None, "jarvis_client_id": "jarvis", "jarvis_redirect_uri": None,
                     "extra_allowed_hosts": [], "sources": sources}
         settings.update(copy.deepcopy(self.signin))
-        return _response(200, {"enabled": self.mcp_enabled, "settings": settings,
-                               "commands": copy.deepcopy(self.commands), "poll_s": 5})
+        answer = {"enabled": self.mcp_enabled, "settings": settings, "commands": copy.deepcopy(self.commands),
+                  "poll_s": 5}
+        if self.policy is not None:
+            answer["policy"] = copy.deepcopy(self.policy)
+        return _response(200, answer)
 
     def _verify_password(self, body: Any) -> httpx.Response:
         if not (isinstance(body, dict) and isinstance(body.get("username"), str)
                 and isinstance(body.get("password"), str)):
             return _response(422, {"detail": "username and password are required strings"})
+        self.verify_bodies.append({key: value for key, value in body.items() if key != "password"})
         known = self.users.get(body["username"])
         if known is None or known[0] != body["password"]:
             return _response(401, {"detail": "invalid credentials"})

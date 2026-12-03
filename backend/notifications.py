@@ -165,10 +165,11 @@ def resolve_routing(conn, channel, content, embed=None, notif_key=None,
     real-money Discord path is never silenced by a routing bug.
     """
     try:
-        from notification_types import classify
+        from notification_types import classify, locked_route
         key = classify(channel, content, embed, notif_key)
         op, cats = _operator_prefs(conn)
-        route = cats.get(key) or {"discord": True, "push": False}
+        # A locked type (MCP security, finding G-17) ignores the stored preference.
+        route = locked_route(key) or cats.get(key) or {"discord": True, "push": False}
         discord = bool(route.get("discord", True))
         push = bool(route.get("push", False))
         out = {"notif_key": key, "discord": discord, "push": push}

@@ -83,7 +83,18 @@ CLIENTS_ID = "clients"
 
 # The four fields the MCP container is built from (a change restarts it), then the switch and the chatbot expiry.
 SIGNIN_FIELDS = ("public_base", "jarvis_client_id", "jarvis_callback_port", "extra_allowed_hosts")
-STORED_FIELDS = ("enabled",) + SIGNIN_FIELDS + ("chatbot_approval_ttl_min", "dcr_enabled")
+# Public exposure (docs/runbooks/mcp-public-exposure.md). Saved here, each is sent to the MCP container in the
+# sync answer's "policy" object and wins over the container's own MCP_* environment.
+POLICY_FIELDS = ("exposure", "trusted_proxies", "client_ip_header", "totp_fallback", "session_idle_days",
+                 "session_max_days", "jarvis_tier")
+# Written only by confirm_public() and clear_public_confirmation(), never from a PUT body.
+CONFIRM_FIELDS = ("public_confirmed_for", "public_confirmed_at", "public_confirmed_by")
+# A change to one of these withdraws the confirmation: the operator confirms an address with its proxies.
+RECONFIRM_FIELDS = ("public_base", "exposure", "trusted_proxies", "client_ip_header", "totp_fallback")
+STORED_FIELDS = (("enabled",) + SIGNIN_FIELDS + ("chatbot_approval_ttl_min", "dcr_enabled") + POLICY_FIELDS
+                 + CONFIRM_FIELDS)
+BODY_FIELDS = tuple(name for name in STORED_FIELDS if name not in CONFIRM_FIELDS)
+CLIENT_IP_HEADER_CHOICES = signin.CLIENT_IP_HEADERS + ("none",)   # "none": nothing in front; the socket peer
 # Effective values whose change means a different sign-in server.
 _SIGNIN_EFFECTIVE = ("public_base", "rp_id", "jarvis_client_id", "jarvis_redirect_uri", "extra_allowed_hosts")
 
@@ -99,7 +110,7 @@ ENROLL_TTL_S = signin.ENROLL_TTL_S   # an enrolment link's life, as the MCP cont
 RECENT_COMMANDS = 20
 RESULT_MAX_CHARS = 200
 ENROLL_TOKEN_PREFIX = "mcpen_"   # mcp_server.admin.ENROLL_TOKEN_PREFIX
-COMMAND_KINDS = ("enroll", "revoke_session", "revoke_all", "clear_lockout", "revoke_client")
+COMMAND_KINDS = ("enroll", "revoke_session", "revoke_all", "clear_lockout", "revoke_client", "approve_enrollment")
 MAX_CLIENTS = 50              # registry entries the operator may add
 MAX_PENDING_CLIENTS = 10      # self-registered clients waiting for approval (mcp_server.clients.MAX_PENDING)
 JARVIS_NAME = "Jarvis"        # the legacy built-in client's name, and the name of its registry entry
@@ -155,6 +166,27 @@ class Effective:
     chatbot_approval_ttl_min: int | None
     dcr_enabled: bool = False
     sources: dict = field(default_factory=dict, compare=False)
+    # "public" or "private" (mcp_server.config.exposure_of): the API's own reading; the container reports its own.
+    exposure: str = "public"
+    # The public-exposure values saved in the app (POLICY_FIELDS), only those saved.
+    policy: dict = field(default_factory=dict, compare=False)
+    public_confirmed_for: str | None = None
+
+    @property
+    def public_confirmed(self) -> bool:
+        """The operator confirmed public exposure for the address in force (confirm_public)."""
+        return self.public_base is not None and self.public_confirmed_for == self.public_base
+
+    def policy_payload(self) -> dict:
+        """The sync answer's "policy" object: the app's saved values and the confirmation; no secret.
+
+        A field left out falls back to the container's MCP_* environment; the
+        container clears every app value and the confirmation when the object
+        is missing (fail closed).
+        """
+        out = {name: value for name, value in self.policy.items() if name != "jarvis_tier"}
+        out["public_confirmed_for"] = self.public_confirmed_for
+        return out
 
     def signin_payload(self) -> dict:
         """What the MCP container builds its server from (POST /internal/mcp/sync); no secret."""
@@ -253,16 +285,43 @@ def effective(stored: Mapping, env: Mapping[str, str] | None = None) -> Effectiv
     dcr_enabled = stored.get("dcr_enabled") is True
     sources["dcr_enabled"] = "app" if isinstance(stored.get("dcr_enabled"), bool) else "default"
 
+    policy = _stored_policy(stored)
+    for name in POLICY_FIELDS:
+        sources[name] = "app" if name in policy else "default"
+    declared = policy.get("exposure") or _env_text(env, "MCP_EXPOSURE")
+    exposure = signin.exposure_of(public_base, declared if declared in signin.EXPOSURES else None)
+
     return Effective(enabled=enabled, public_base=public_base, rp_id=rp_id, jarvis_client_id=client_id,
                      jarvis_callback_port=port, jarvis_redirect_uri=redirect_uri, extra_allowed_hosts=extra_hosts,
-                     chatbot_approval_ttl_min=ttl, dcr_enabled=dcr_enabled, sources=sources)
+                     chatbot_approval_ttl_min=ttl, dcr_enabled=dcr_enabled, sources=sources, exposure=exposure,
+                     policy=policy, public_confirmed_for=_stored_text(stored, "public_confirmed_for"))
+
+
+def _stored_policy(stored: Mapping) -> dict:
+    """The saved POLICY_FIELDS that pass their rule; a value that does not is left out (its fallback applies)."""
+    out: dict = {}
+    if stored.get("exposure") in signin.EXPOSURES:
+        out["exposure"] = stored["exposure"]
+    proxies = stored.get("trusted_proxies")
+    if isinstance(proxies, list) and signin.parse_trusted_proxies(proxies) is not None:
+        out["trusted_proxies"] = list(proxies)
+    if stored.get("client_ip_header") in CLIENT_IP_HEADER_CHOICES:
+        out["client_ip_header"] = stored["client_ip_header"]
+    if isinstance(stored.get("totp_fallback"), bool):
+        out["totp_fallback"] = stored["totp_fallback"]
+    for name in ("session_idle_days", "session_max_days"):
+        if signin.valid_session_days(stored.get(name)):
+            out[name] = stored[name]
+    if signin.valid_tier(stored.get("jarvis_tier")):
+        out["jarvis_tier"] = stored["jarvis_tier"]
+    return out
 
 
 # A request may read the switch from a copy at most CACHE_TTL_S old; the api's
 # listener supervisor refreshes it every second off the event loop, so the
 # gate's hot path almost never touches the store itself.
 _cache_lock = threading.Lock()
-_cache: dict = {"at": float("-inf"), "stored": None}
+_cache: dict = {"at": float("-inf"), "stored": None, "clients": None}
 
 
 def invalidate_cache() -> None:
@@ -281,8 +340,14 @@ def refresh_cache() -> dict | None:
         if _cache.get("readable", True):
             _log.warning("mcp settings unreadable (%s); MCP reads as off until they can be read", exc)
         stored = None
+    # The client registry rides along for the gate's tier check (client_tier); unreadable reads as empty,
+    # so every client but Jarvis is held to "read".
+    try:
+        clients = read_clients()[0] if stored is not None else None
+    except SettingsUnavailable:
+        clients = None
     with _cache_lock:
-        _cache.update(at=time.monotonic(), stored=stored, readable=stored is not None)
+        _cache.update(at=time.monotonic(), stored=stored, readable=stored is not None, clients=clients)
     return None if stored is None else dict(stored)
 
 
@@ -353,6 +418,38 @@ def gate_config(environ: Mapping[str, str] | None = None) -> McpConfig:
 
 
 gate_config.prepare = ensure_fresh  # type: ignore[attr-defined]
+
+
+def client_tier(client_id: object, env: Mapping[str, str] | None = None) -> str:
+    """The tier an MCP client's calls run at (mcp_server.config.CLIENT_TIERS); never reads the store.
+
+    Jarvis has the saved jarvis_tier, else "full". A registry client has its
+    own tier; an entry saved before tiers existed reads "read" while the
+    address is public and "full" otherwise. A client that is off, pending,
+    unknown, or anything when the cached settings cannot be read, is "read"
+    (fail closed). DEFAULT_CLIENT_ID, which the container sends for a call made
+    outside a signed-in request, is Jarvis unless a registry client has that id.
+    """
+    stored = cached_stored(refresh=False)
+    if stored is None or not isinstance(client_id, str):
+        return "read"
+    eff = effective(stored, env)
+    jarvis_tier = eff.policy.get("jarvis_tier", "full")
+    if client_id == eff.jarvis_client_id:
+        return jarvis_tier
+    with _cache_lock:
+        clients = _cache.get("clients")
+    for item in clients or []:
+        if isinstance(item, Mapping) and item.get("client_id") == client_id:
+            if item.get("enabled") is not True or item.get("status") != "approved":
+                return "read"
+            tier = item.get("tier")
+            if signin.valid_tier(tier):
+                return tier
+            return "read" if eff.exposure == "public" else "full"
+    # Only while the registry could be read: a registry client named DEFAULT_CLIENT_ID must never inherit
+    # Jarvis's tier because the registry is down (review finding G-6).
+    return jarvis_tier if client_id == DEFAULT_CLIENT_ID and clients is not None else "read"
 
 
 # -- secrets -------------------------------------------------------------------------
@@ -512,7 +609,7 @@ def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = 
     """
     env = os.environ if env is None else env
     errors: list[str] = []
-    unknown = sorted(str(key) for key in body if key not in STORED_FIELDS and key != "password")
+    unknown = sorted(str(key) for key in body if key not in BODY_FIELDS and key != "password")
     if unknown:
         errors.append("Unknown settings: " + ", ".join(unknown[:10]))
     changes: dict = {}
@@ -563,6 +660,7 @@ def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = 
             changes["dcr_enabled"] = body["dcr_enabled"]
         else:
             errors.append("dcr_enabled must be true or false")
+    _plan_policy(body, changes, errors)
     if errors:
         raise SettingsInvalid(errors)
 
@@ -598,11 +696,54 @@ def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = 
         changed += ("chatbot_approval_ttl_min",)
     if before.dcr_enabled != after.dcr_enabled:
         changed += ("dcr_enabled",)
+    changed += tuple(name for name in POLICY_FIELDS if before.policy.get(name) != after.policy.get(name))
     needs_password = ((after.enabled and not before.enabled) or (after.dcr_enabled and not before.dcr_enabled)
-                      or any(name in _SIGNIN_EFFECTIVE for name in changed))
+                      or any(name in _SIGNIN_EFFECTIVE or name in POLICY_FIELDS for name in changed))
+    if any(name in RECONFIRM_FIELDS for name in changed) and new_stored.get("public_confirmed_for"):
+        # The confirmation named an address with its proxies; public sign-in pauses until it is given again.
+        new_stored.update({name: None for name in CONFIRM_FIELDS})
+        changed += ("public_confirmed_for",)
     rev = stored.get("rev") if isinstance(stored.get("rev"), str) else None
     return Plan(stored=new_stored, before=before, after=after, needs_password=needs_password, changed=changed,
                 rev=rev)
+
+
+def _plan_policy(body: Mapping, changes: dict, errors: list[str]) -> None:
+    """Validate the POLICY_FIELDS in a PUT body into changes (None clears a field: its fallback applies)."""
+    if "exposure" in body:
+        if body["exposure"] is None or body["exposure"] in signin.EXPOSURES:
+            changes["exposure"] = body["exposure"]
+        else:
+            errors.append("Exposure must be auto, public or private")
+    if "trusted_proxies" in body:
+        value = body["trusted_proxies"]
+        parsed = signin.parse_trusted_proxies(value) if value is not None else ()
+        if parsed is None:
+            errors.append(f"Trusted proxies must be at most {signin.MAX_TRUSTED_PROXIES} IP addresses or networks "
+                          "(CIDR with the host bits clear; never /0)")
+        else:
+            changes["trusted_proxies"] = [str(network) for network in parsed] if value is not None else None
+    if "client_ip_header" in body:
+        if body["client_ip_header"] is None or body["client_ip_header"] in CLIENT_IP_HEADER_CHOICES:
+            changes["client_ip_header"] = body["client_ip_header"]
+        else:
+            errors.append("Client IP header must be " + ", ".join(CLIENT_IP_HEADER_CHOICES))
+    if "totp_fallback" in body:
+        if body["totp_fallback"] is None or isinstance(body["totp_fallback"], bool):
+            changes["totp_fallback"] = body["totp_fallback"]
+        else:
+            errors.append("totp_fallback must be true or false")
+    for name, label in (("session_idle_days", "Session idle limit"), ("session_max_days", "Session lifetime")):
+        if name in body:
+            if body[name] is None or signin.valid_session_days(body[name]):
+                changes[name] = body[name]
+            else:
+                errors.append(f"{label} must be a whole number of days from 1 to {signin.SESSION_DAYS_MAX}")
+    if "jarvis_tier" in body:
+        if body["jarvis_tier"] is None or signin.valid_tier(body["jarvis_tier"]):
+            changes["jarvis_tier"] = body["jarvis_tier"]
+        else:
+            errors.append("Tier must be " + ", ".join(signin.CLIENT_TIERS))
 
 
 def save(plan: Plan, *, user: Mapping) -> None:
@@ -738,15 +879,21 @@ def _client_name(value: object, errors: list[str]) -> str | None:
 
 
 def plan_client_create(body: Mapping, clients: Sequence[Mapping], eff: Effective, *,
-                       user: Mapping | None = None, migrated: bool = True) -> dict:
+                       user: Mapping | None = None, migrated: bool = True,
+                       status: Mapping | None = None) -> dict:
     """The registry entry a POST /mcp/settings/clients body makes (approved and enabled); SettingsInvalid.
 
     {"preset": key} adds that platform's client (mcp_client_presets): its name,
     client id and redirect URIs, unless the body gives its own. Until the legacy
     built-in client is in the registry (migrated False), its id stays taken.
+    Its tier is the body's, else "read" on a public address and "full" on a private one.
     """
     errors: list[str] = []
-    unknown = sorted(str(key) for key in body if key not in ("name", "client_id", "redirect_uris", "preset"))
+    unknown = sorted(str(key) for key in body
+                     if key not in ("name", "client_id", "redirect_uris", "preset", "tier"))
+    tier = body.get("tier", _client_default_tier(eff, status or {}))
+    if not signin.valid_tier(tier):
+        errors.append("Tier must be " + ", ".join(signin.CLIENT_TIERS))
     if unknown:
         errors.append("Unknown fields: " + ", ".join(unknown[:10]))
     preset = None
@@ -778,7 +925,7 @@ def plan_client_create(body: Mapping, clients: Sequence[Mapping], eff: Effective
     username = (user or {}).get("username")
     entry = {"client_id": client_id, "name": name, "redirect_uris": uris, "enabled": True, "status": "approved",
              "origin": "operator", "created_at": now, "created_by": username, "approved_at": now,
-             "approved_by": username}
+             "approved_by": username, "tier": tier}
     if preset is not None:
         entry["preset"] = preset["key"]
     return entry
@@ -816,10 +963,15 @@ def plan_client_update(client_id: str, body: Mapping, clients: Sequence[Mapping]
     index = _find_client(client_id, clients)
     before = dict(clients[index])
     errors: list[str] = []
-    unknown = sorted(str(key) for key in body if key not in ("name", "redirect_uris", "enabled"))
+    unknown = sorted(str(key) for key in body if key not in ("name", "redirect_uris", "enabled", "tier"))
     if unknown:
         errors.append("Unknown fields: " + ", ".join(unknown[:10]))
     after = dict(before)
+    if "tier" in body:
+        if signin.valid_tier(body["tier"]):
+            after["tier"] = body["tier"]
+        else:
+            errors.append("Tier must be " + ", ".join(signin.CLIENT_TIERS))
     if "name" in body:
         after["name"] = _client_name(body["name"], errors)
     if "redirect_uris" in body:
@@ -835,9 +987,12 @@ def plan_client_update(client_id: str, body: Mapping, clients: Sequence[Mapping]
         after["status"] = "approved"
         after["approved_at"] = iso_utc(utc_now())
         after["approved_by"] = (user or {}).get("username")
-    changed = tuple(name for name in ("name", "redirect_uris", "enabled", "status")
+    changed = tuple(name for name in ("name", "redirect_uris", "enabled", "status", "tier")
                     if before.get(name) != after.get(name))
-    raises = any(name in changed for name in ("name", "redirect_uris", "status")) or (
+    # A lower tier, like turning the client off, only lowers what an agent can do: no password.
+    tier_raised = "tier" in changed and (signin.TIER_RANK.get(after.get("tier"), 0)
+                                         > signin.TIER_RANK.get(before.get("tier"), -1))
+    raises = any(name in changed for name in ("name", "redirect_uris", "status")) or tier_raised or (
         "enabled" in changed and after["enabled"])
     new_clients = [dict(item) for item in clients]
     new_clients[index] = after
@@ -851,7 +1006,8 @@ def plan_client_remove(client_id: str, clients: Sequence[Mapping]) -> tuple[list
     return [dict(item) for position, item in enumerate(clients) if position != index], dict(clients[index])
 
 
-def ingest_registrations(items: object, eff: Effective) -> tuple[list[str], list[dict]]:
+def ingest_registrations(items: object, eff: Effective, *,
+                         default_tier: str = "read") -> tuple[list[str], list[dict]]:
     """Take the container's reported dynamic registrations: (every id it may forget, the entries added).
 
     Only while dcr_enabled is on, and only up to MAX_PENDING_CLIENTS waiting
@@ -886,7 +1042,7 @@ def ingest_registrations(items: object, eff: Effective) -> tuple[list[str], list
             registered_at = _unix_iso(item.get("registered_at")) or iso_utc(utc_now())
             added.append({"client_id": item["client_id"], "name": name, "redirect_uris": uris, "enabled": False,
                           "status": "pending", "origin": "dcr", "created_at": registered_at, "created_by": None,
-                          "approved_at": None, "approved_by": None})
+                          "approved_at": None, "approved_by": None, "tier": default_tier})
             known.add(item["client_id"])
         if not added:
             return received, []
@@ -949,6 +1105,11 @@ def client_views(clients: Sequence[Mapping], eff: Effective, status: Mapping, *,
             "approved_at": item.get("approved_at"), "approved_by": item.get("approved_by"),
             "last_used_at": last_used.get(item.get("client_id")),
             "active_sessions": sessions.get(item.get("client_id"), 0),
+            # What its calls may do at the gate (client_tier): read, paper or full.
+            # Jarvis (the built-in client, or its registry entry once migrated) runs at jarvis_tier.
+            "tier": (eff.policy.get("jarvis_tier", "full") if builtin or item.get("client_id") == eff.jarvis_client_id
+                     else item.get("tier") if signin.valid_tier(item.get("tier"))
+                     else _client_default_tier(eff, status)),
             "add_command": None if builtin else add_command(item.get("client_id"), uris, eff.public_base),
             "preset": None if preset is None else preset["key"],
             "logo": None if preset is None else preset["logo"],
@@ -957,6 +1118,11 @@ def client_views(clients: Sequence[Mapping], eff: Effective, status: Mapping, *,
                 preset, client_id=item.get("client_id"), redirect_uris=uris, mcp_url=mcp_url, reach=reach),
         })
     return out
+
+
+def other_clients(views: Sequence[Mapping], eff: Effective) -> list:
+    """The client views besides Jarvis (the built-in entry, or the registry entry with its id)."""
+    return [item for item in views if not item.get("builtin") and item.get("client_id") != eff.jarvis_client_id]
 
 
 def _monogram(name: object) -> str:
@@ -980,6 +1146,8 @@ def _summary(kind: str, args: Mapping) -> str:
         return f"Revoke every session of {user}" if user else "Revoke every session"
     if kind == "revoke_client":
         return f"Revoke every session of client {_clean_text(args.get('client_id'), 64) or '?'}"
+    if kind == "approve_enrollment":
+        return f"Phone-approved re-enrolment of {_clean_text(args.get('username'), 64) or '?'}"
     user = _clean_text(args.get("username"), 64)
     return f"Clear the sign-in lockout of {user}" if user else "Clear every sign-in lockout"
 
@@ -997,7 +1165,8 @@ def queue_command(kind: str, args: Mapping, *, user: Mapping) -> dict:
 
 def _public_args(kind: str, args: Mapping) -> dict:
     """A finished command's args, without an enrollment's token hash."""
-    return {key: value for key, value in args.items() if not (kind == "enroll" and key == "token_hash")}
+    return {key: value for key, value in args.items()
+            if not (kind in ("enroll", "approve_enrollment") and key == "token_hash")}
 
 
 def _settle(row: dict, status: str, result: str | None) -> dict | None:
@@ -1096,6 +1265,52 @@ def _unix_iso(value: object) -> str | None:
         return None
 
 
+LOCKOUT_SCOPES = ("user", "global", "ip", "net")
+FEED_EVENTS = ("login_ok", "login_failed", "passkey_failed", "totp_failed", "lockout", "session_started",
+               "enrolled", "refresh_reuse_revoked", "session_revoked")      # mcp_server.settings_sync.FEED_EVENTS
+_FEED_TEXT = {"username": 128, "ip": 64, "client_id": 64, "method": 16, "reason": 32, "scope": 8,
+              "user_agent": 160, "session_id": 12, "via": 16}
+_FEED_FLAGS = ("known_device", "public")
+
+
+def _sanitize_feed(items: object) -> list[dict]:
+    """The container's recent sign-in events, reduced to known fields of known types."""
+    out = []
+    for item in (items if isinstance(items, list) else [])[:50]:
+        if not isinstance(item, Mapping) or item.get("event") not in FEED_EVENTS:
+            continue
+        entry: dict = {"at": _unix_iso(item.get("at")), "event": item["event"]}
+        for name, limit in _FEED_TEXT.items():
+            text = _clean_text(item.get(name), limit)
+            if text is not None:
+                entry[name] = text
+        for name in _FEED_FLAGS:
+            if isinstance(item.get(name), bool):
+                entry[name] = item[name]
+        if _count(item.get("seconds")) is not None:
+            entry["seconds"] = item["seconds"]
+        out.append(entry)
+    return out
+
+
+def _sanitize_exposure(value: object) -> dict | None:
+    """The container's exposure block (mcp_server.exposure.ExposurePolicy.report), known fields only."""
+    if not isinstance(value, Mapping) or value.get("exposure") not in ("public", "private"):
+        return None
+    proxies = value.get("trusted_proxies")
+    parsed = signin.parse_trusted_proxies(proxies) if isinstance(proxies, list) else None
+    header = value.get("client_ip_header")
+    out: dict = {"exposure": value["exposure"],
+                 "trusted_proxies": [str(network) for network in parsed] if parsed is not None else [],
+                 "client_ip_header": header if header in signin.CLIENT_IP_HEADERS else None}
+    for name in ("public_confirmed", "policy_received", "totp_fallback"):
+        out[name] = value.get(name) if isinstance(value.get(name), bool) else None
+    for name in ("session_idle_s", "session_max_s"):
+        seconds = value.get(name)
+        out[name] = seconds if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0 else None
+    return out
+
+
 def sanitize_report(report: object) -> dict:
     """The container's status report reduced to known fields of known types; anything else is dropped."""
     report = report if isinstance(report, Mapping) else {}
@@ -1112,10 +1327,13 @@ def sanitize_report(report: object) -> dict:
                          "expires_at": _unix_iso(item.get("expires_at"))})
     lockouts = []
     for item in (report.get("lockouts") if isinstance(report.get("lockouts"), list) else [])[:50]:
-        if not isinstance(item, Mapping) or item.get("scope") not in ("user", "global"):
+        if not isinstance(item, Mapping) or item.get("scope") not in LOCKOUT_SCOPES:
             continue
+        # The container reports each lockout's key as "username": the user's name, or the address or network.
+        key = _clean_text(item.get("username"), 128)
         lockouts.append({"scope": item["scope"],
-                         "username": _clean_text(item.get("username"), 128) if item["scope"] == "user" else None,
+                         "username": key if item["scope"] == "user" else None,
+                         "address": key if item["scope"] in ("ip", "net") else None,
                          "until": _unix_iso(item.get("until"))})
     last_used = {}
     raw_last_used = report.get("client_last_used") if isinstance(report.get("client_last_used"), Mapping) else {}
@@ -1125,7 +1343,17 @@ def sanitize_report(report: object) -> dict:
             last_used[client_id] = stamp
     schema_hash = report.get("schema_hash")
     fingerprint = report.get("fingerprint")
+    passkeys_by_rp_id = {}
+    raw_passkeys = report.get("passkeys_by_rp_id") if isinstance(report.get("passkeys_by_rp_id"), Mapping) else {}
+    for rp_id, count in list(raw_passkeys.items())[:20]:
+        if isinstance(rp_id, str) and _count(count) is not None and _clean_text(rp_id, 253) == rp_id:
+            passkeys_by_rp_id[rp_id] = count
     return {
+        "exposure": _sanitize_exposure(report.get("exposure")),
+        "rp_id": _clean_text(report.get("rp_id"), 253),
+        "passkeys_by_rp_id": passkeys_by_rp_id,
+        "failures_last_hour": _count(report.get("failures_last_hour")),
+        "recent_auth": _sanitize_feed(report.get("recent_auth")),
         "client_last_used": last_used,
         "enrolled_users": _count(report.get("enrolled_users")),
         "active_sessions": _count(report.get("active_sessions")),
@@ -1146,6 +1374,132 @@ def sanitize_report(report: object) -> dict:
 def record_status(report: object) -> None:
     doc = {"id": STATUS_ID, **sanitize_report(report), "reported_at": iso_utc(utc_now())}
     store.insert(SETTINGS_TABLE, doc, conflict="replace")
+
+
+# -- public exposure: readiness and the operator's confirmation -----------------------
+
+BLOCKER = "blocker"
+WARNING = "warning"
+MANUAL = "manual"
+NOT_READY_DETAIL = "Public sign-in is not ready: fix every blocker in public_readiness first."
+NOT_PUBLIC_DETAIL = "The address in force is private; there is nothing to confirm."
+
+
+def exposure_in_force(eff: Effective, status: Mapping) -> str:
+    """"public" when the API or the container reads the address as public (either one is enough)."""
+    container = status.get("exposure") if isinstance(status.get("exposure"), Mapping) else {}
+    return "public" if "public" in (eff.exposure, container.get("exposure")) else "private"
+
+
+def _client_default_tier(eff: Effective, status: Mapping) -> str:
+    """The tier a client the operator has not set one for gets: read on a public address."""
+    return "read" if exposure_in_force(eff, status) == "public" else "full"
+
+
+def public_readiness(eff: Effective, status: Mapping, *, clients: Sequence[Mapping] = (),
+                     approval_devices: int | None = None, reachable: bool = True) -> dict:
+    """What stands between this deployment and public sign-in (docs/runbooks/mcp-public-exposure.md).
+
+    {"exposure", "confirmed", "ready", "checks"}: each check is {"id", "level", "ok", "text"}; level is
+    "blocker" (confirm_public refuses while it fails), "warning" or "manual" (the operator checks it; the
+    API cannot). ready: every blocker passes. A private address needs none of it.
+    """
+    exposure = exposure_in_force(eff, status)
+    if exposure == "private":
+        return {"exposure": "private", "confirmed": False, "ready": True, "checks": []}
+    container = status.get("exposure") if isinstance(status.get("exposure"), Mapping) else None
+    header = eff.policy.get("client_ip_header")
+    proxies = eff.policy.get("trusted_proxies") or []
+    passkeys = status.get("passkeys_by_rp_id") if isinstance(status.get("passkeys_by_rp_id"), Mapping) else {}
+    full_clients = [item.get("client_id") for item in clients
+                    if isinstance(item, Mapping) and item.get("enabled") is True and item.get("tier") == "full"]
+    checks = [
+        ("address", BLOCKER, eff.public_base is not None,
+         "An https public address is set."),
+        ("container", BLOCKER, reachable and container is not None and container.get("policy_received") is True,
+         "The MCP container is reachable and has taken these settings (it reports its exposure)."),
+        # Never "none" on a public address: the container listens on 127.0.0.1 and mcp_net only, so a proxy always
+        # sits in front, and without its header every client shares one address (review finding P-4).
+        ("client_ip", BLOCKER, header in signin.CLIENT_IP_HEADERS and bool(proxies),
+         "The client address is set: the trusted proxies and the header they write (x-forwarded-for for "
+         "cloudflared, Caddy and Traefik; x-real-ip for the nginx example)."),
+        ("container_client_ip", BLOCKER,
+         container is not None and container.get("client_ip_header") == header
+         and bool(container.get("trusted_proxies")),
+         "The container applies the same trusted proxies and header."),
+        ("passkey", WARNING, bool(eff.rp_id) and (passkeys.get(eff.rp_id) or 0) > 0,
+         f"A passkey is registered for {eff.rp_id or 'the address'}. Without one nobody can sign in on the "
+         "public address: right after confirming, create an enrolment link and enrol on the new address "
+         "(re-enrolment asks for your existing factor or a phone approval)."),
+        ("totp_fallback", WARNING, eff.policy.get("totp_fallback") is not True
+         and not (container or {}).get("totp_fallback"),
+         "The authenticator-code fallback is off: on a public address only a passkey signs in."),
+        ("dcr", WARNING, not eff.dcr_enabled,
+         "Dynamic client registration is off (a registration waits for your approval either way)."),
+        ("client_tiers", WARNING, not full_clients,
+         "No client besides Jarvis has the full tier" + (f" (full: {', '.join(map(str, full_clients[:5]))})"
+                                                         if full_clients else "") + "."),
+        ("approval_device", WARNING, approval_devices is None or approval_devices > 0,
+         "The iPhone app is registered as an approval device (real money and re-enrolment approvals)."),
+        ("egress", MANUAL, None,
+         "The mcp container can reach only the api's MCP port (scripts/mcp_egress_firewall.sh)."),
+        ("edge", MANUAL, None,
+         "The proxy terminates TLS, rate-limits /login*, /enroll* and /token, and (Cloudflare) Access covers "
+         "/login* and /enroll* only."),
+    ]
+    out = [{"id": check_id, "level": level, "ok": ok, "text": text} for check_id, level, ok, text in checks]
+    return {"exposure": "public", "confirmed": eff.public_confirmed,
+            "ready": all(item["ok"] for item in out if item["level"] == BLOCKER), "checks": out}
+
+
+def _confirmation_plan(stored: Mapping, fields: Mapping, env: Mapping[str, str] | None) -> Plan:
+    new_stored = {key: stored.get(key) for key in STORED_FIELDS if key in stored}
+    new_stored.update(fields)
+    rev = stored.get("rev") if isinstance(stored.get("rev"), str) else None
+    return Plan(stored=new_stored, before=effective(stored, env), after=effective(new_stored, env),
+                needs_password=True, changed=("public_confirmed_for",), rev=rev)
+
+
+def confirm_public(stored: Mapping, readiness: Mapping, *, user: Mapping,
+                   env: Mapping[str, str] | None = None) -> Effective:
+    """Record the operator's confirmation of public sign-in for the address in force; SettingsInvalid when the
+    address is private or a blocker fails, SettingsConflict when the row changed meanwhile.
+
+    The caller checks the password. The confirmation names the address: changing it, the exposure, the
+    proxies, the header or the authenticator-code fallback withdraws it (plan_update).
+    """
+    eff = effective(stored, env)
+    if readiness.get("exposure") != "public":
+        raise SettingsInvalid([NOT_PUBLIC_DETAIL])
+    if not readiness.get("ready") or eff.public_base is None:
+        raise SettingsInvalid([NOT_READY_DETAIL])
+    plan = _confirmation_plan(stored, {"public_confirmed_for": eff.public_base,
+                                       "public_confirmed_at": iso_utc(utc_now()),
+                                       "public_confirmed_by": user.get("username")}, env)
+    save(plan, user=user)
+    return plan.after
+
+
+def clear_public_confirmation(stored: Mapping, *, user: Mapping, env: Mapping[str, str] | None = None) -> bool:
+    """Withdraw the confirmation (public sign-in stops within one sync); False when there was none."""
+    if not _stored_text(stored, "public_confirmed_for"):
+        return False
+    save(_confirmation_plan(stored, {name: None for name in CONFIRM_FIELDS}, env), user=user)
+    return True
+
+
+def read_status() -> dict:
+    """The container's last report ({} when none or unreadable)."""
+    try:
+        doc = store.get(SETTINGS_TABLE, STATUS_ID)
+    except Exception:
+        return {}
+    return dict(doc) if isinstance(doc, Mapping) else {}
+
+
+def status_reachable(status: Mapping, now: datetime | None = None) -> bool:
+    age = _age_s(status.get("reported_at"), utc_now() if now is None else now)
+    return age is not None and age <= REACHABLE_WITHIN_S
 
 
 # -- the view the apps show --------------------------------------------------------
@@ -1171,7 +1525,7 @@ def _age_s(stamp: object, now: datetime) -> float | None:
 
 
 def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None,
-         now: datetime | None = None) -> dict:
+         now: datetime | None = None, approval_devices: int | None = None) -> dict:
     """GET /mcp/settings: the settings in force, where each came from, the status and recent commands.
 
     Never a secret: the "secrets" block says only where each one comes from.
@@ -1198,6 +1552,8 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
     registry, _rev, migrated = read_registry(eff, env)
     clients = client_views(registry, eff, status, migrated=migrated)
     names = {item["client_id"]: item["name"] for item in clients}
+    readiness = public_readiness(eff, status, clients=other_clients(clients, eff), approval_devices=approval_devices,
+                                 reachable=reachable)
     sessions = [{**item, "client_name": names.get(item.get("client_id"))} for item in status.get("sessions") or []
                 if isinstance(item, Mapping)]
     mcp_url = f"{eff.public_base}/mcp" if eff.public_base else None
@@ -1219,6 +1575,21 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
         "clients": clients,
         "client_presets": presets.views(registry, public_base=eff.public_base, mcp_url=mcp_url,
                                         dcr_enabled=eff.dcr_enabled),
+        "exposure": {
+            "in_force": readiness["exposure"],
+            "declared": eff.policy.get("exposure", "auto"),
+            "trusted_proxies": list(eff.policy.get("trusted_proxies") or []),
+            "client_ip_header": eff.policy.get("client_ip_header"),
+            "totp_fallback": eff.policy.get("totp_fallback", False),
+            "session_idle_days": eff.policy.get("session_idle_days"),
+            "session_max_days": eff.policy.get("session_max_days"),
+            "jarvis_tier": eff.policy.get("jarvis_tier", "full"),
+            "public_confirmed": eff.public_confirmed,
+            "public_confirmed_at": stored.get("public_confirmed_at") if eff.public_confirmed else None,
+            "public_confirmed_by": stored.get("public_confirmed_by") if eff.public_confirmed else None,
+            "container": status.get("exposure") if reachable else None,
+        },
+        "public_readiness": readiness,
         "sources": dict(eff.sources),
         "secrets": secret_sources(env),
         "status": {
@@ -1235,6 +1606,10 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
             "mcp_schema_hash": status.get("schema_hash"),
             "configured": status.get("configured") if reachable else None,
             "problems": list(status.get("problems") or []) if reachable else [],
+            "rp_id": status.get("rp_id"),
+            "passkeys_by_rp_id": dict(status.get("passkeys_by_rp_id") or {}),
+            "failures_last_hour": status.get("failures_last_hour"),
+            "recent_auth": list(status.get("recent_auth") or []),
         },
         "commands": commands,
         "updated_at": updated_at,

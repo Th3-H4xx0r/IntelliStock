@@ -72,6 +72,7 @@ LIST_STATUSES = ("pending", "all")
 SUMMARY_MAX_CHARS = 200
 STALE_EXECUTION_DETAIL = "mcp: execution outcome unknown (the API restarted mid-execution); check orders"
 PUSH_TITLE = "An AI agent wants to act"
+PUSH_CLIENT_TITLE = "An AI agent ({client}) wants to act"
 PUSH_CATEGORY = "MCP_APPROVAL"
 
 # Per-value cuts for the push. With every value at its cut, each summary shape
@@ -297,10 +298,20 @@ def create_approval(*, principal: dict, operation_id: str, method: str, path: st
     return row
 
 
+def push_title(row: dict) -> str:
+    """The push's title names who asks (review finding G-2): a sign-in enrolment, or the asking client's id."""
+    if row.get("operation_id") == ENROLLMENT_OPERATION:
+        return ENROLLMENT_PUSH_TITLE
+    client = row.get("client")
+    if not isinstance(client, str) or not client:
+        return PUSH_TITLE
+    return PUSH_CLIENT_TITLE.format(client=_text(client)[:64])
+
+
 def send_approval_push(row: dict) -> None:
     """Push the approval to the user's iPhones; best-effort, never raises."""
     try:
-        apns_sender.send_to_user(row["user_id"], title=PUSH_TITLE, body=row["summary"],
+        apns_sender.send_to_user(row["user_id"], title=push_title(row), body=row["summary"],
                                  category=PUSH_CATEGORY, data={"approval_id": row["id"]})
     except Exception as exc:
         # The type only: a message can quote the summary.
@@ -640,10 +651,68 @@ def alert_device_registered(row: dict, username: str) -> None:
             f"for {discord_text(_text(username))}; "
             f"it can approve from {row.get('active_at')}. If this was not you, revoke it in Settings now.")
     try:
-        notifications.notify(category="other", instance_id="mcp", title=DEVICE_ALERT_TITLE, body=body,
+        # A locked category (finding G-17): a stolen app session cannot route it away.
+        notifications.notify(category="mcp_security", instance_id="mcp", title=DEVICE_ALERT_TITLE, body=body,
                              discord_channel="notifications")
     except Exception as exc:
         _log.warning("mcp: device registration alert failed (%s)", type(exc).__name__)
+
+
+# -- re-enrolment approvals (public exposure) -------------------------------------
+# An MCP re-enrolment needs the user's existing factor or a phone approval: with
+# an approval device, creating an enrolment link also holds one of these, and its
+# approval queues the container's approve_enrollment command (api/mcp_routes.py).
+# It never replays a request: the decision route settles it itself.
+ENROLLMENT_OPERATION = "approve_mcp_enrollment"
+ENROLLMENT_PATH = "/mcp/settings/enrollment-approval"
+ENROLLMENT_STATE = "irreversible"
+ENROLLMENT_PUSH_TITLE = "Allow a new MCP sign-in?"
+# Not a valid X-MCP-Client (mcp_gate.CLIENT_RE), so no MCP client can ever see these rows as its own.
+ENROLLMENT_CLIENT = "@operator"
+# A device registered less than this before the enrolment link cannot approve it (review finding A-1): a stolen
+# app session with the password could otherwise register its own device, wait out the 10-minute delay and
+# approve its own re-enrolment. Registering a device alerts the operator (locked mcp_security) at once.
+ENROLLMENT_DEVICE_MIN_AGE_S = 86_400
+ENROLLMENT_DEVICE_TOO_NEW_DETAIL = ("this device was registered too recently to approve an MCP sign-in "
+                                    "enrolment; use a device registered at least 24 hours before the link")
+
+
+def _registered_by(device: dict, when: datetime) -> bool:
+    """The device was registered at or before when (an unreadable stamp: not, fail closed)."""
+    created = _stamp(device.get("created_at"))
+    return created is not None and created <= when
+
+
+def has_active_device(user_id: str, *, now: datetime | None = None, min_age_s: float = 0) -> bool:
+    """The user has an approval device that can sign now (registered, not revoked, past its delay) and was
+    registered at least min_age_s ago."""
+    now = now or utc_now()
+    oldest_allowed = now - timedelta(seconds=min_age_s)
+    for row in list_devices(user_id):
+        if not isinstance(row.get("id"), str):
+            continue
+        device = active_device(user_id=user_id, device_id=row["id"], now=now)
+        if device is not None and _registered_by(device, oldest_allowed):
+            return True
+    return False
+
+
+def create_enrollment_approval(*, user: dict, token_hash: str, created_by: str | None, cfg: McpConfig,
+                               now: datetime | None = None) -> dict | None:
+    """Hold an approval for a re-enrolment of user (pushed to their iPhone); None without an active device
+    registered at least ENROLLMENT_DEVICE_MIN_AGE_S ago."""
+    if not user.get("id") or not has_active_device(user["id"], now=now, min_age_s=ENROLLMENT_DEVICE_MIN_AGE_S):
+        return None
+    username = _text(user.get("username"))
+    summary = (f"Allow a new MCP sign-in (passkey) for {_field(username, _TARGET_MAX)}; "
+               f"link made by {_field(_text(created_by), _TARGET_MAX)}")[:SUMMARY_MAX_CHARS]
+    row = create_approval(principal={"id": user["id"], "username": user.get("username"), "client": ENROLLMENT_CLIENT},
+                          operation_id=ENROLLMENT_OPERATION, method="POST", path=ENROLLMENT_PATH, query={},
+                          body={"token_hash": token_hash, "username": user.get("username")},
+                          money_state=ENROLLMENT_STATE, summary=summary, idempotency_key=None,
+                          correlation_id=None, cfg=cfg, now=now)
+    notify_approval_async(row)
+    return row
 
 
 # -- decisions --------------------------------------------------------------------
@@ -761,6 +830,10 @@ def decide(approval_id: str, payload: dict, *, user: dict, cfg: McpConfig,
     device = active_device(user_id=user_id, device_id=device_id, now=now)
     if device is None:
         raise DecisionError(403, "device is unknown, revoked or not yet active")
+    if row.get("operation_id") == ENROLLMENT_OPERATION:
+        asked = _stamp(row.get("created_at"))
+        if asked is None or not _registered_by(device, asked - timedelta(seconds=ENROLLMENT_DEVICE_MIN_AGE_S)):
+            raise DecisionError(403, ENROLLMENT_DEVICE_TOO_NEW_DETAIL)
     if not verify_signature(device.get("public_key"), signed_message(approval_id, body_sha256, decision, ts),
                             signature):
         raise DecisionError(403, "signature does not verify")

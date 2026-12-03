@@ -70,9 +70,10 @@ def _reject_poison(fake, status):
 
 def test_event_sets_match_the_contract():
     assert AUTH_EVENTS == {"login_ok", "login_failed", "passkey_failed", "totp_failed", "lockout",
-                           "refresh_reuse_revoked", "session_revoked", "enrolled", "disabled", "enabled"}
+                           "refresh_reuse_revoked", "session_revoked", "enrolled", "disabled", "enabled",
+                           "session_started"}
     assert LOCAL_ONLY_EVENTS == {"signing_key_rotated"}
-    assert ALERT_EVENTS == {"refresh_reuse_revoked", "lockout", "disabled"}
+    assert ALERT_EVENTS == {"refresh_reuse_revoked", "lockout", "disabled", "session_started", "enrolled"}
     assert ALERT_EVENTS <= AUTH_EVENTS
     assert not LOCAL_ONLY_EVENTS & AUTH_EVENTS
     assert FORBIDDEN_DETAIL_SUBSTRINGS == ("password", "token", "secret", "code", "credential",

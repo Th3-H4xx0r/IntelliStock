@@ -12,7 +12,9 @@ and a metadata route (registration_endpoint only while registration is on),
 each behind a 16 KiB body limit.
 
 /authorize checks the request (a state of at most MAX_STATE_CHARS, at most
-MAX_LIVE_TXNS transactions in progress), stores a login transaction
+MAX_LIVE_TXNS transactions in progress, at most MAX_LIVE_TXNS_PER_ADDRESS of them
+from the request's client address, so one address cannot fill every slot: review
+finding A-3), stores a login transaction
 (new_token("mcptx_"), kept only as its hash, LOGIN_TXN_TTL_S) and sends the browser to
 /login?txn=<id>. The sign-in pages drive the transaction through the helpers
 below (get_txn, bind_txn_cookie, update_txn, reserve_attempt and
@@ -31,6 +33,7 @@ While the "disabled" flag is set, /authorize answers temporarily_unavailable and
 both grants answer invalid_grant without spending the code or refresh token.
 """
 import json
+import logging
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -63,8 +66,11 @@ from mcp_server.authdb import AuthDB
 from mcp_server.clients import GRANT_TYPES, ClientRegistry, RegistryClient, jarvis_client  # noqa: F401 (re-exported)
 from mcp_server.config import AUTH_CODE_TTL_S, LOGIN_TXN_TTL_S, SCOPE, Settings
 from mcp_server.crypto import hash_token, new_token
+from mcp_server.exposure import REQUEST_CLIENT_IP
 from mcp_server.sessions import IssuedPair, RefreshLookup, SessionService
 from mcp_server.tokens import McpTokenVerifier
+
+logger = logging.getLogger(__name__)
 
 TXN_PREFIX = "mcptx_"
 CODE_PREFIX = "mcpac_"
@@ -75,10 +81,21 @@ MAX_BODY_BYTES = 16_384
 # never in progress at once.
 MAX_STATE_CHARS = 1024
 MAX_LIVE_TXNS = 1000
+MAX_LIVE_TXNS_PER_ADDRESS = 20
 DISABLED_FLAG = "disabled"
 CODE_REPLAY_REASON = "code_replay"
 TOKEN_REVOKED_REASON = "token_revoked"
 TXN_STAGES = ("password", "second_factor")
+
+
+@dataclass(frozen=True)
+class SessionStarted:
+    """A session a spent authorization code started: who, which client, and where the sign-in came from."""
+    family_id: str
+    user_id: str
+    client_id: str
+    client_ip: Optional[str]
+    user_agent: Optional[str]
 REGISTER_PATH = "/register"
 
 # An S256 challenge is the unpadded base64url of a SHA-256 digest: exactly 43 characters.
@@ -142,8 +159,12 @@ class IntelliStockOAuthProvider:
 
     def __init__(self, settings: Settings, db: AuthDB, sessions: SessionService, verifier: McpTokenVerifier, *,
                  clock: Callable[[], float], disabled: Optional[Callable[[], bool]] = None,
-                 registry: Optional[ClientRegistry] = None) -> None:
+                 registry: Optional[ClientRegistry] = None,
+                 on_session: Optional[Callable[[SessionStarted], None]] = None) -> None:
         self._settings = settings
+        # Called once per new session (a code spent), after it commits: the API relays it to the operator's
+        # phone with a one-tap revoke (contract section 4, session_started).
+        self._on_session = on_session
         self._db = db
         self._sessions = sessions
         self._verifier = verifier
@@ -200,17 +221,21 @@ class IntelliStockOAuthProvider:
             raise AuthorizeError("invalid_request", f"state must be at most {MAX_STATE_CHARS} characters")
         scopes = params.scopes or [SCOPE]
         txn_id = new_token(TXN_PREFIX)
+        client_ip = REQUEST_CLIENT_IP.get()
         with self._db.tx() as conn:
             now = self._clock()
             full = conn.execute("SELECT COUNT(*) FROM auth_txns WHERE expires_at > ?",
                                 (now,)).fetchone()[0] >= MAX_LIVE_TXNS
+            if not full and client_ip is not None:
+                full = conn.execute("SELECT COUNT(*) FROM auth_txns WHERE expires_at > ? AND client_ip = ?",
+                                    (now, client_ip)).fetchone()[0] >= MAX_LIVE_TXNS_PER_ADDRESS
             if not full:
                 conn.execute(
                     "INSERT INTO auth_txns (txn_hash, client_id, redirect_uri, code_challenge, state, scopes, "
                     "resource, created_at, expires_at, cookie_hash, stage, user_id, username, webauthn_challenge, "
-                    "attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'password', NULL, NULL, NULL, 0)",
+                    "attempts, client_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'password', NULL, NULL, NULL, 0, ?)",
                     (hash_token(txn_id), client.client_id, redirect_uri, params.code_challenge,
-                     params.state, json.dumps(scopes), params.resource, now, now + LOGIN_TXN_TTL_S),
+                     params.state, json.dumps(scopes), params.resource, now, now + LOGIN_TXN_TTL_S, client_ip),
                 )
         if full:  # raised outside tx(): AuthorizeError is a frozen dataclass, which a context manager cannot re-raise
             raise AuthorizeError("temporarily_unavailable", "too many sign-ins are in progress")
@@ -248,6 +273,7 @@ class IntelliStockOAuthProvider:
         if self._disabled():
             raise TokenError("invalid_grant", "server disabled")
         code_hash = authorization_code.code_hash
+        started: Optional[SessionStarted] = None
         with self._db.tx() as conn:
             spent = conn.execute("UPDATE auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL",
                                  (self._clock(), code_hash))
@@ -255,12 +281,25 @@ class IntelliStockOAuthProvider:
                 family_id, pair = self._sessions.start(user_id=authorization_code.subject,
                                                        client_id=client.client_id)
                 conn.execute("UPDATE auth_codes SET family_id = ? WHERE code_hash = ?", (family_id, code_hash))
-                return _oauth_token(pair)
-            # Replayed, or lost the race: the winner's family is committed and visible under this lock.
-            row = conn.execute("SELECT family_id FROM auth_codes WHERE code_hash = ?", (code_hash,)).fetchone()
-        if row is not None and row["family_id"] is not None:
-            self._sessions.revoke(row["family_id"], CODE_REPLAY_REASON)
-        raise TokenError("invalid_grant", "authorization code was already used")
+                where = conn.execute("SELECT client_ip, user_agent FROM auth_codes WHERE code_hash = ?",
+                                     (code_hash,)).fetchone()
+                started = SessionStarted(family_id=family_id, user_id=authorization_code.subject,
+                                         client_id=client.client_id, client_ip=where["client_ip"],
+                                         user_agent=where["user_agent"])
+                token = _oauth_token(pair)
+            else:
+                # Replayed, or lost the race: the winner's family is committed and visible under this lock.
+                row = conn.execute("SELECT family_id FROM auth_codes WHERE code_hash = ?", (code_hash,)).fetchone()
+        if started is None:
+            if row is not None and row["family_id"] is not None:
+                self._sessions.revoke(row["family_id"], CODE_REPLAY_REASON)
+            raise TokenError("invalid_grant", "authorization code was already used")
+        if self._on_session is not None:
+            try:
+                self._on_session(started)
+            except Exception as exc:  # an alert must never cost the client its token
+                logger.warning("session alert failed (%s)", type(exc).__name__)
+        return token
 
     async def load_refresh_token(self, client: OAuthClientInformationFull,
                                  refresh_token: str) -> Optional[McpRefreshToken]:
@@ -405,7 +444,8 @@ class IntelliStockOAuthProvider:
                          (txn_hash,))
             return live
 
-    def complete_login(self, txn_id: str, user_id: str) -> str:
+    def complete_login(self, txn_id: str, user_id: str, *, client_ip: Optional[str] = None,
+                       user_agent: Optional[str] = None) -> str:
         """Trade a signed-in transaction for an authorization code: the redirect URL with code and state.
 
         The transaction must be live, at stage second_factor, and name user_id (the
@@ -425,9 +465,10 @@ class IntelliStockOAuthProvider:
             conn.execute("DELETE FROM auth_txns WHERE txn_hash = ?", (txn_hash,))
             conn.execute(
                 "INSERT INTO auth_codes (code_hash, client_id, redirect_uri, code_challenge, resource, scopes, "
-                "user_id, expires_at, used_at, family_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+                "user_id, expires_at, used_at, family_id, client_ip, user_agent) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
                 (hash_token(code), row["client_id"], row["redirect_uri"], row["code_challenge"], row["resource"],
-                 row["scopes"], user_id, now + AUTH_CODE_TTL_S),
+                 row["scopes"], user_id, now + AUTH_CODE_TTL_S, client_ip, user_agent),
             )
         return construct_redirect_uri(row["redirect_uri"], code=code, state=row["state"])
 
@@ -471,15 +512,32 @@ _INACTIVE_TEXT = {
 }
 
 
-def build_auth_routes(provider: IntelliStockOAuthProvider, settings: Settings) -> List[Route]:
+def build_auth_routes(provider: IntelliStockOAuthProvider, settings: Settings, *,
+                      is_public: Optional[Callable[[Request], bool]] = None) -> List[Route]:
     """Metadata, /authorize, /token and /register on the SDK handlers. No /revoke, no CORS.
 
     /authorize answers a known client that may not sign in (pending approval or
-    turned off) with a page saying so, and never redirects to it. /register
-    answers 404 while dynamic registration is off, 429 while too many
-    registrations wait or the hourly limit is reached.
+    turned off) with a page saying so, and never redirects to it; on a public
+    address (is_public) it answers exactly as for an unknown client id, so a
+    stranger cannot learn which ids exist, their names or their state. /token
+    refuses a resource (RFC 8707) other than this server's /mcp with
+    invalid_target: the SDK's handler does not check it, and every token this
+    server issues is for that one audience. /register answers 404 while
+    dynamic registration is off, 429 while too many registrations wait or the
+    hourly limit is reached.
     """
     registry = provider.registry
+    public = is_public or (lambda request: False)
+    token_handler = TokenHandler(provider, ClientAuthenticator(provider)).handle
+
+    async def token(request: Request) -> Response:
+        form = await request.form()  # cached on the request: the SDK's handler reads the same form
+        resources = form.getlist("resource")
+        if any(value != settings.resource_url for value in resources) or len(resources) > 1:
+            return JSONResponse({"error": "invalid_target",
+                                 "error_description": "this server issues tokens for its /mcp endpoint only"},
+                                status_code=400, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+        return await token_handler(request)
     documents = {on: MetadataHandler(build_as_metadata(settings, registration=on)) for on in (False, True)}
     authorize = AuthorizationHandler(provider).handle
     register = RegistrationHandler(provider, ClientRegistrationOptions(
@@ -492,6 +550,12 @@ def build_auth_routes(provider: IntelliStockOAuthProvider, settings: Settings) -
         params = request.query_params if request.method == "GET" else await request.form()
         client_id = params.get("client_id")
         reason = registry.inactive_reason(client_id)
+        if reason is not None and public(request):
+            body = {"error": "invalid_request", "error_description": f"Client ID '{client_id}' not found"}
+            state = params.get("state")
+            if isinstance(state, str) and state:
+                body["state"] = state
+            return JSONResponse(body, status_code=400, headers={"Cache-Control": "no-store"})
         if reason is not None:
             from mcp_server.pages import message_html, render_page  # pages imports this module
 
@@ -513,7 +577,6 @@ def build_auth_routes(provider: IntelliStockOAuthProvider, settings: Settings) -
     return [
         Route("/.well-known/oauth-authorization-server", endpoint=_body_limited(metadata), methods=["GET"]),
         Route("/authorize", endpoint=_body_limited(authorize_or_explain), methods=["GET", "POST"]),
-        Route("/token", endpoint=_body_limited(TokenHandler(provider, ClientAuthenticator(provider)).handle),
-              methods=["POST"]),
+        Route("/token", endpoint=_body_limited(token), methods=["POST"]),
         Route(REGISTER_PATH, endpoint=_body_limited(register_or_refuse), methods=["POST"]),
     ]

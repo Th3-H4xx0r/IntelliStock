@@ -242,7 +242,9 @@ services:
   mcp:
     # MCP server for AI apps (Claude Code, Codex, Jarvis, ...; backend/mcp_server): its own
     # OAuth sign-in in front of the api's private MCP port. Reachable only on
-    # 127.0.0.1:8090, which tailscale serve on the host fronts: no Traefik labels.
+    # 127.0.0.1:8090, which a reverse proxy on the host fronts: tailscale serve, or for
+    # a public address cloudflared, Caddy or nginx (docs/runbooks/mcp-public-exposure.md,
+    # deploy/mcp-public/). No Traefik labels here; deploy/mcp-public has an override.
     # No env_file either, so none of the stack's other secrets reach it, and no
     # docker.sock. Until its settings are complete it idles: /healthz answers and
     # everything else is 503. One uvicorn worker, by design (see __main__.py).
@@ -286,6 +288,13 @@ services:
       - MCP_JARVIS_REDIRECT_URI=${MCP_JARVIS_REDIRECT_URI:-}
       - MCP_TOTP_ENC_KEY=${MCP_TOTP_ENC_KEY:-}
       - MCP_EXTRA_ALLOWED_HOSTS=${MCP_EXTRA_ALLOWED_HOSTS:-}
+      # Public exposure: fallbacks only; a value saved in the app's MCP settings wins.
+      - MCP_EXPOSURE=${MCP_EXPOSURE:-auto}
+      - MCP_TRUSTED_PROXIES=${MCP_TRUSTED_PROXIES:-}
+      - MCP_CLIENT_IP_HEADER=${MCP_CLIENT_IP_HEADER:-}
+      - MCP_TOTP_FALLBACK=${MCP_TOTP_FALLBACK:-false}
+      - MCP_SESSION_IDLE_DAYS=${MCP_SESSION_IDLE_DAYS:-14}
+      - MCP_SESSION_MAX_DAYS=${MCP_SESSION_MAX_DAYS:-30}
       - MCP_LOG_LEVEL=${MCP_LOG_LEVEL:-info}
       - MCP_SECRETS_DIR=/secrets
     deploy:
@@ -648,9 +657,10 @@ networks:
   # Postgres are out of reach because they bind 127.0.0.1 by default
   # (RETHINKDB_BIND_ADDR, NEO4J_BIND_ADDR, POSTGRES_BIND_ADDR); setting any of
   # them to another address puts that database back in reach, a tailnet
-  # address included: the container can reach every host address. A
-  # DOCKER-USER rule on the host admitting new connections from 172.31.250.10
-  # only to the api's :8012 would close the rest.
+  # address included: the container can reach every host address.
+  # scripts/mcp_egress_firewall.sh --apply (DOCKER-USER and INPUT rules admitting new
+  # connections from 172.31.250.10 only to the api's :8012) closes the rest; it is a
+  # readiness item before the MCP server is served on a public address.
   mcp_net:
     name: intellistock_mcp_net
     driver: bridge

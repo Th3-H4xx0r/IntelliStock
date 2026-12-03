@@ -9,7 +9,17 @@ refused.
 
 A passkeys row is (credential_id, user_id, public_key = the COSE key,
 sign_count, transports = a JSON array of transport names, created_at,
-last_used_at). Enrollment writes it from a NewPasskey; this module reads it and,
+last_used_at, rp_id = the RP ID it was registered for).
+
+A passkey works only for the RP ID it was registered for, so changing the
+sign-in address (a tailnet host to a public one) leaves the old passkeys
+unusable at the new address. Each row therefore keeps its rp_id: sign-in lists
+and accepts only the passkeys of the RP ID in force, re-enrolment replaces only
+those, and the old address's passkeys stay for a rollback. backfill_rp_id gives
+rows from before the column the RP ID the server last ran with (server_state
+"rp_id"), on the first start of this build; a row still without one (written by
+an older build after a rollback) is offered at any address, and WebAuthn's own
+RP ID check then refuses it anywhere but its own. Enrollment writes it from a NewPasskey; this module reads it and,
 after each sign-in, moves sign_count and last_used_at.
 
 Registration options exclude no credentials. Enrollment replaces all of a
@@ -55,6 +65,7 @@ from webauthn.helpers.structs import (
 from mcp_server.authdb import AuthDB
 
 RP_NAME = "IntelliStock MCP"
+RP_ID_STATE_KEY = "rp_id"
 CEREMONY_TIMEOUT_MS = 120_000
 PUB_KEY_ALGS = [COSEAlgorithmIdentifier.ECDSA_SHA_256, COSEAlgorithmIdentifier.EDDSA]
 _TRANSPORTS = {transport.value for transport in AuthenticatorTransport}
@@ -83,6 +94,33 @@ class PasskeyService:
         self._origin = origin
         self._clock = clock
         self._rp_name = rp_name
+
+    @property
+    def rp_id(self) -> str:
+        return self._rp_id
+
+    def backfill_rp_id(self) -> int:
+        """Give rows without an rp_id the one the server last ran with (this one, first time); record this one.
+
+        Returns how many rows were given one.
+        """
+        with self._db.tx() as conn:
+            last = conn.execute("SELECT value FROM server_state WHERE key = ?", (RP_ID_STATE_KEY,)).fetchone()
+            filled = conn.execute("UPDATE passkeys SET rp_id = ? WHERE rp_id IS NULL",
+                                  (self._rp_id if last is None else last["value"],)).rowcount
+            conn.execute("INSERT INTO server_state (key, value) VALUES (?, ?) "
+                         "ON CONFLICT (key) DO UPDATE SET value = excluded.value", (RP_ID_STATE_KEY, self._rp_id))
+        return filled
+
+    def count_by_rp_id(self) -> dict:
+        """{rp_id: number of passkeys} over every user: what the app's readiness check reads."""
+        rows = self._db.query("SELECT rp_id, COUNT(*) AS n FROM passkeys GROUP BY rp_id")
+        return {row["rp_id"] or "": row["n"] for row in rows}
+
+    def has_passkey(self, user_id: str) -> bool:
+        """True when the user has a passkey for the RP ID in force."""
+        return self._db.query_one("SELECT 1 FROM passkeys WHERE user_id = ? AND (rp_id = ? OR rp_id IS NULL)",
+                                  (user_id, self._rp_id)) is not None
 
     def registration_options(self, *, user_id: str, username: str) -> tuple[str, bytes]:
         """(options JSON for navigator.credentials.create(), the challenge to keep for verify_registration)."""
@@ -143,8 +181,9 @@ class PasskeyService:
         except Exception:
             return False
         row = self._db.query_one(
-            "SELECT public_key, sign_count FROM passkeys WHERE credential_id = ? AND user_id = ?",
-            (parsed.raw_id, user_id),
+            "SELECT public_key, sign_count FROM passkeys WHERE credential_id = ? AND user_id = ? "
+            "AND (rp_id = ? OR rp_id IS NULL)",
+            (parsed.raw_id, user_id, self._rp_id),
         )
         if row is None:
             return False
@@ -172,8 +211,9 @@ class PasskeyService:
     def _descriptors(self, user_id: str) -> list[PublicKeyCredentialDescriptor]:
         """The user's passkeys, oldest first, as options list them."""
         rows = self._db.query(
-            "SELECT credential_id, transports FROM passkeys WHERE user_id = ? ORDER BY created_at, credential_id",
-            (user_id,),
+            "SELECT credential_id, transports FROM passkeys WHERE user_id = ? AND (rp_id = ? OR rp_id IS NULL) "
+            "ORDER BY created_at, credential_id",
+            (user_id, self._rp_id),
         )
         return [PublicKeyCredentialDescriptor(id=bytes(row["credential_id"]), transports=_transports(row["transports"]))
                 for row in rows]

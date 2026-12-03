@@ -11,7 +11,7 @@ from mcp_server.authdb import SCHEMA_VERSION, AuthDB
 TABLES = {
     "users", "passkeys", "enrollments", "auth_txns", "auth_codes", "refresh_families",
     "refresh_tokens", "signing_keys", "login_failures", "lockouts", "auth_events", "server_state",
-    "client_registrations",
+    "client_registrations", "known_devices",
 }
 
 
@@ -78,7 +78,26 @@ def test_all_tables_exist(db):
     indexes = db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'login_failures' "
                        "AND sql IS NOT NULL")
     columns = {tuple(col["name"] for col in db.query(f"PRAGMA index_info({row['name']})")) for row in indexes}
-    assert columns == {("username", "at"), ("at",)}
+    assert columns == {("username", "at"), ("at",), ("ip", "at"), ("net", "at"), ("device", "at")}
+
+
+def test_columns_added_after_version_1_and_reopen_is_idempotent(db_path):
+    """A store from before the public-exposure columns gains them on open, without a version bump."""
+    import sqlite3
+
+    first = AuthDB(db_path)
+    first.close()
+    conn = sqlite3.connect(db_path)
+    conn.execute("ALTER TABLE passkeys DROP COLUMN rp_id")  # as a store from before this build
+    conn.close()
+    second = AuthDB(db_path)
+    try:
+        cols = {row["name"] for row in second.query("PRAGMA table_info(passkeys)")}
+        assert "rp_id" in cols
+        assert second.query_one("PRAGMA user_version")[0] == 1
+    finally:
+        second.close()
+    AuthDB(db_path).close()  # a third open finds every column there and changes nothing
 
 
 def test_reopen_keeps_rows_and_schema(db_path):

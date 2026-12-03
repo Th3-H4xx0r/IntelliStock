@@ -355,7 +355,7 @@ async def test_fake_api_checks_service_headers_and_routes(fake):
             "X-MCP-Correlation-Id": str(uuid.uuid4())}
     variants = [
         {**good, "Authorization": "Bearer " + "w" * 40},
-        {**good, "X-MCP-Client": "other"},
+        {**good, "X-MCP-Client": "not/a client"},
         {**good, "X-MCP-Correlation-Id": str(uuid.uuid1())},
         {**good, "X-MCP-Correlation-Id": "not-a-uuid"},
         {key: value for key, value in good.items() if key != "X-MCP-Correlation-Id"},
