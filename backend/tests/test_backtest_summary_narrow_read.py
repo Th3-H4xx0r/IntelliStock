@@ -63,11 +63,15 @@ def test_the_named_arrays_are_exactly_what_the_whole_document_carries(seeded, bi
 @requires_pg
 @pytest.mark.parametrize("bid", [820001, 820002])
 def test_the_summary_is_unchanged(seeded, bid, monkeypatch):
-    from interactive_utils import action_summarize_backtest
-    narrow = action_summarize_backtest(None, bid)
+    import interactive_utils as iu
+    iu._SUMMARY_CURVE_CACHE.clear()
+    narrow = iu.action_summarize_backtest(None, bid)
     real_assemble = brs.assemble
     monkeypatch.setattr(brs, "assemble", lambda b, keys=None: real_assemble(b))
-    assert narrow == action_summarize_backtest(None, bid)
+    monkeypatch.setattr(brs, "assemble_curve", lambda b, whole: real_assemble(b)["portfolio_value_history"])
+    monkeypatch.setattr(brs, "final_curve_identity", lambda b: None)
+    assert narrow == iu.action_summarize_backtest(None, bid)
+    iu._SUMMARY_CURVE_CACHE.clear()
 
 
 @requires_pg

@@ -33,6 +33,9 @@ def summarize(monkeypatch):
     def run(doc):
         monkeypatch.setattr(store, "table_list", lambda: ["BacktestResults"])
         monkeypatch.setattr(brs, "assemble", lambda bid, keys=None: dict(doc))
+        monkeypatch.setattr(brs, "assemble_curve",
+                            lambda bid, whole: list(doc.get("portfolio_value_history") or []))
+        monkeypatch.setattr(brs, "final_curve_identity", lambda bid: None)
         return iu.action_summarize_backtest(None, doc["id"])
     return run
 

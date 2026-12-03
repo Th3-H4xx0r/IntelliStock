@@ -21,6 +21,9 @@ from __future__ import annotations
 
 import math
 
+# How many points of the curve the summary's equity_curve shows.
+EQUITY_CURVE_POINTS = 512
+
 
 def _values(history) -> list:
     """Ordered, positive portfolio values. Malformed points are skipped."""
@@ -50,7 +53,11 @@ def max_drawdown(history) -> dict:
     because "no drawdown" and "not measured" must not read the same to a
     promotion gate.
     """
-    values = _values(history)
+    return _drawdown_of(_values(history))
+
+
+def _drawdown_of(values) -> dict:
+    """max_drawdown over values already read by _values."""
     if len(values) < 2:
         return {"max_drawdown_pct": None, "peak_value": None,
                 "trough_value": None, "peak_index": None, "trough_index": None}
@@ -73,13 +80,21 @@ def max_drawdown(history) -> dict:
 
 def period_returns(history) -> list:
     """Simple point-to-point returns of the curve."""
-    values = _values(history)
+    return _returns_of(_values(history))
+
+
+def _returns_of(values) -> list:
     return [(b - a) / a for a, b in zip(values, values[1:]) if a > 0]
 
 
 def volatility(history) -> float | None:
     """Sample standard deviation of the point-to-point returns."""
-    rets = period_returns(history)
+    return _volatility_of(_values(history))
+
+
+def _volatility_of(values) -> float | None:
+    """volatility over values already read by _values."""
+    rets = _returns_of(values)
     if len(rets) < 2:
         return None
     mean = sum(rets) / len(rets)
@@ -87,33 +102,41 @@ def volatility(history) -> float | None:
     return math.sqrt(var)
 
 
-def downsample(history, max_points: int = 512) -> list:
+def downsample(history, max_points: int = EQUITY_CURVE_POINTS) -> list:
     """Even-stride sample of the curve, first and last always retained.
 
     The row has to stay a reasonable size; an hourly year is ~1,750 points and
     a promotion review needs the SHAPE plus exact endpoints, not every bar.
+    Only dict points count; downsample_indices says which of them are kept.
     """
     points = [p for p in (history or []) if isinstance(p, dict)]
-    if max_points <= 0 or len(points) <= max_points:
-        return list(points)
-    stride = len(points) / float(max_points)
-    picked = [points[min(len(points) - 1, int(i * stride))] for i in range(max_points)]
-    if picked[0] is not points[0]:
-        picked[0] = points[0]
-    if picked[-1] is not points[-1]:
-        picked[-1] = points[-1]
+    return [points[i] for i in downsample_indices(len(points), max_points)]
+
+
+def downsample_indices(count: int, max_points: int = EQUITY_CURVE_POINTS) -> list:
+    """The positions downsample keeps out of count dict points, in order.
+
+    A reader that has every point's value but only some points whole (the
+    backtest summary) reads whole exactly the points these name.
+    """
+    if max_points <= 0 or count <= max_points:
+        return list(range(count))
+    stride = count / float(max_points)
+    picked = [min(count - 1, int(i * stride)) for i in range(max_points)]
+    picked[0] = 0
+    picked[-1] = count - 1
     return picked
 
 
-def risk_metrics(history, max_curve_points: int = 512) -> dict:
+def risk_metrics(history, max_curve_points: int = EQUITY_CURVE_POINTS) -> dict:
     """The block the result row should carry so the gate can be evaluated."""
-    values = _values(history)
-    dd = max_drawdown(history)
+    values = _values(history)   # read once: a 5-year 15-minute curve is 92k points
+    dd = _drawdown_of(values)
     return {
         "max_drawdown_pct": dd["max_drawdown_pct"],
         "max_drawdown_peak_value": dd["peak_value"],
         "max_drawdown_trough_value": dd["trough_value"],
-        "return_volatility": volatility(history),
+        "return_volatility": _volatility_of(values),
         "observation_count": len(values),
         "equity_curve": downsample(history, max_curve_points),
     }

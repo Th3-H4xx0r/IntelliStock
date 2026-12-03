@@ -6021,15 +6021,15 @@ def action_summarize_backtest(conn, backtest_id):
         bid = int(backtest_id)
     except (TypeError, ValueError):
         raise ValueError("Backtest ID must be an integer")
-    from db import store as _store
     import backtest_result_store as _brs
     tables = store.table_list()   # BacktestInstances
-    if "BacktestResults" not in _store.table_list():
+    if "BacktestResults" not in tables:
         raise ValueError("BacktestResults table not found")
-    # The summary reads two of the six step arrays. The whole document also
-    # carries the decisions, prices and logs -- 1.39M rows and 395 MB for a
-    # four-year 15-minute run, which took 30 s to fetch and then went unused.
-    doc = _brs.assemble(bid, keys=("backtest_trades", "portfolio_value_history"))
+    # The summary reads the trades and the equity curve, not the decisions,
+    # prices and logs (1.39M rows and 395 MB for a five-year 15-minute run,
+    # 30 s to fetch). The curve is read below, as values plus the points the
+    # equity_curve shows.
+    doc = _brs.assemble(bid, keys=("backtest_trades",))
     if doc is None:
         raise ValueError("Backtest result not found: %s" % bid)
 
@@ -6150,13 +6150,10 @@ def action_summarize_backtest(conn, backtest_id):
         else None
     )
     from backtest_risk_metrics import (
-        risk_metrics as _risk_metrics,
         sleeve_churn as _sleeve_churn,
         sleeve_symbols_from_schema as _sleeve_syms_from_schema,
     )
-    portfolio_value_history = doc.get("portfolio_value_history") or []
-    start_val = portfolio_value_history[0].get("value") if portfolio_value_history else None
-    end_val = portfolio_value_history[-1].get("value") if len(portfolio_value_history) > 1 else start_val
+    curve = _summary_curve_block(bid)
     return {
         "id": bid,
         "status": doc.get("status"),
@@ -6178,8 +6175,8 @@ def action_summarize_backtest(conn, backtest_id):
         "pnl_percent_per_stock": doc.get("pnl_percent_per_stock") or {},
         "stock_price_change": doc.get("stock_price_change") or {},
         "time_elapsed_seconds": time_elapsed_seconds,
-        "portfolio_start_value": start_val,
-        "portfolio_end_value": end_val,
+        "portfolio_start_value": curve["portfolio_start_value"],
+        "portfolio_end_value": curve["portfolio_end_value"],
         "total_trades": total_trades,
         "total_buys": total_buys,
         "total_sells": total_sells,
@@ -6191,8 +6188,8 @@ def action_summarize_backtest(conn, backtest_id):
         "avg_winning_round_trip": sum(p for p in cycle_pnls if p > 0) / winning if winning else None,
         "avg_losing_round_trip": sum(p for p in cycle_pnls if p < 0) / losing if losing else None,
         "total_round_trip_pnl": sum(cycle_pnls) if cycle_pnls else None,
-        "portfolio_value_high": max(float(h.get("value") or 0) for h in portfolio_value_history) if portfolio_value_history else None,
-        "portfolio_value_low": min(float(h.get("value") or 0) for h in portfolio_value_history) if portfolio_value_history else None,
+        "portfolio_value_high": curve["portfolio_value_high"],
+        "portfolio_value_low": curve["portfolio_value_low"],
         # high/low are run EXTREMES and cannot express a drawdown: bt 820236's
         # low ($5,869.45) sits below its $6,000 start, so it PRECEDES the peak
         # ($6,974.29) and the 15.84% that falls out of them is not a decline
@@ -6200,7 +6197,7 @@ def action_summarize_backtest(conn, backtest_id):
         # against the equity curve, which the run built and then discarded, so
         # they could not be computed at all. Carry the ordered series and the
         # true peak-to-trough with it.
-        "risk_metrics": _risk_metrics(portfolio_value_history),
+        "risk_metrics": curve["risk_metrics"],
         # The core is a residual of the satellite, and its funding release is
         # exempt from the rebalance cadence, so it saw-tooths on the one lane
         # the turnover budget does not police. bt 820236: 26 SPY fills, 17
@@ -6231,6 +6228,54 @@ def action_summarize_backtest(conn, backtest_id):
         # when scoring failed. The web and iOS backtest pages render it.
         "tr_scorecard": doc.get("tr_scorecard"),
     }
+
+
+# The summary's equity-curve figures of FINALIZED curves, by
+# (backtest id, the final copy's identity). A finalized curve does not change;
+# finalize_steps rewriting it changes its identity. A running backtest has no
+# final copy and is never cached.
+_SUMMARY_CURVE_CACHE: "dict" = {}
+_SUMMARY_CURVE_CACHE_MAX = 16
+_SUMMARY_CURVE_LOCK = threading.Lock()
+
+
+def _summary_curve_block(bid):
+    """The summary fields read off the equity curve: start, end, high and low
+    values and the risk_metrics block.
+
+    The curve is read as every point's value, whole only at the points
+    risk_metrics' equity_curve shows (backtest_result_store.assemble_curve):
+    a five-year 15-minute curve is 92k points that each carry their prices and
+    a positions snapshot, and decoding all of them to use one number each was
+    most of the 1.8 s the summary took. A finalized curve's figures are kept
+    (up to _SUMMARY_CURVE_CACHE_MAX backtests) while its identity holds.
+    """
+    import copy as _copy
+    import backtest_result_store as _brs
+    from backtest_risk_metrics import EQUITY_CURVE_POINTS, downsample_indices, risk_metrics
+
+    identity = _brs.final_curve_identity(bid)
+    if identity is not None:
+        with _SUMMARY_CURVE_LOCK:
+            hit = _SUMMARY_CURVE_CACHE.get((bid, identity))
+        if hit is not None:
+            return _copy.deepcopy(hit)
+    history = _brs.assemble_curve(bid, lambda count: downsample_indices(count, EQUITY_CURVE_POINTS))
+    start_val = history[0].get("value") if history else None
+    block = {
+        "portfolio_start_value": start_val,
+        "portfolio_end_value": history[-1].get("value") if len(history) > 1 else start_val,
+        "portfolio_value_high": max(float(h.get("value") or 0) for h in history) if history else None,
+        "portfolio_value_low": min(float(h.get("value") or 0) for h in history) if history else None,
+        "risk_metrics": risk_metrics(history),
+    }
+    # Kept only when the final copy is the same one after the read as before.
+    if identity is not None and _brs.final_curve_identity(bid) == identity:
+        with _SUMMARY_CURVE_LOCK:
+            _SUMMARY_CURVE_CACHE[(bid, identity)] = _copy.deepcopy(block)
+            while len(_SUMMARY_CURVE_CACHE) > _SUMMARY_CURVE_CACHE_MAX:
+                _SUMMARY_CURVE_CACHE.pop(next(iter(_SUMMARY_CURVE_CACHE)))
+    return block
 
 
 _EVIDENCE_SUMMARY_FIELDS = (
