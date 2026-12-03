@@ -314,3 +314,148 @@ def test_rate_limiter_window():
     assert limiter.hit("b") is None
     now[0] = 60.0
     assert limiter.hit("a") is None
+
+
+# -- adversarial review fixes (2026-12-02) --------------------------------------------------------------------
+
+
+def test_trusted_proxies_refuse_halves_of_the_internet():
+    """Review finding P-6: 0.0.0.0/1 plus 128.0.0.0/1 used to pass the /0 guard."""
+    from mcp_server.config import parse_trusted_proxies
+    for bad in (["0.0.0.0/1", "128.0.0.0/1"], ["::/1"], ["8000::/1"], ["1.0.0.0/7"], ["2000::/3"]):
+        assert parse_trusted_proxies(bad) is None, bad
+    for good in (["10.0.0.0/8"], ["172.31.250.1/32"], ["fc00::/7"], ["104.16.0.0/13"], ["2400:cb00::/32"]):
+        assert parse_trusted_proxies(good) is not None, good
+
+
+def _req(host=None, *, peer=("198.51.100.1", 5000), path="/login", method="GET", headers=()):
+    raw = [(b"host", host.encode())] if host is not None else []
+    raw += [(name.encode(), value.encode()) for name, value in headers]
+    return {"type": "http", "path": path, "method": method, "headers": raw, "client": peer}
+
+
+def test_a_public_host_is_public_on_a_private_base(env):
+    """Review finding P-2: a public name added to MCP_EXTRA_ALLOWED_HOSTS while the base is a tailnet name was
+    read as private (TOTP allowed, nothing to confirm). Its requests are public now, so sign-in there waits for a
+    confirmation the operator can only give for a public base."""
+    settings = load_settings({**env, "MCP_PUBLIC_BASE": "https://s7.tail.ts.net:8443", "MCP_RP_ID": "s7.tail.ts.net",
+                              "MCP_EXTRA_ALLOWED_HOSTS": "mcp.example.com"})
+    policy = ExposurePolicy(settings)
+    assert policy.exposure == "private"
+    for host in ("s7.tail.ts.net:8443", "s7.tail.ts.net", "127.0.0.1:8090", "localhost:8090", "mcp:8090", "[::1]:8090",
+                 None):
+        assert not policy.is_public(_req(host)), host
+        assert policy.totp_allowed(_req(host)) and not policy.signin_blocked(_req(host)), host
+    for host in ("mcp.example.com", "MCP.Example.com:443", "8.8.4.4"):
+        assert policy.is_public(_req(host)) and policy.signin_blocked(_req(host)), host
+        assert not policy.totp_allowed(_req(host)), host
+
+
+def test_limit_key_counts_an_ipv6_client_by_its_64():
+    from mcp_server.exposure import limit_key
+    assert limit_key("203.0.113.9") == "203.0.113.9"
+    assert limit_key("2001:db8:1:2::1") == limit_key("2001:db8:1:2:ffff::9") == "2001:db8:1:2::/64"
+    assert limit_key("2001:db8:1:3::1") != limit_key("2001:db8:1:2::1") and limit_key(None) is None
+
+
+class _Recorder:
+    def __init__(self):
+        self.calls = 0
+
+    async def __call__(self, scope, receive, send):
+        self.calls += 1
+        message = await receive() if scope["method"] == "POST" else None
+        body = b"ok" if message is None else message.get("body", b"")
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": body})
+
+
+async def _call(app, scope, body_parts=(b"",), hang=False):
+    import asyncio
+    parts = list(body_parts)
+    sent = []
+
+    async def receive():
+        if hang:
+            await asyncio.sleep(3600)
+        part = parts.pop(0) if parts else b""
+        return {"type": "http.request", "body": part, "more_body": bool(parts)}
+
+    async def send(message):
+        sent.append(message)
+
+    await app(scope, receive, send)
+    return next(m["status"] for m in sent if m["type"] == "http.response.start")
+
+
+def _confirmed(settings):
+    policy = ExposurePolicy(settings)
+    policy.update({"public_confirmed_for": PUBLIC})
+    assert policy.confirmed
+    return policy
+
+
+async def test_sign_in_paths_are_limited_per_address(settings):
+    """Review finding A-3: one address filled every sign-in slot with GET /authorize. /authorize is limited per
+    address on its own, the other sign-in paths together; an IPv6 client by its /64."""
+    inner = _Recorder()
+    edge = EdgeMiddleware(inner, policy=_confirmed(settings), authorize_per_ip=RateLimiter(3),
+                          signin_per_ip=RateLimiter(5))
+    for _ in range(3):
+        assert await _call(edge, _req("mcp.example.net", path="/authorize")) == 200
+    assert await _call(edge, _req("mcp.example.net", path="/authorize")) == 429
+    assert await _call(edge, _req("mcp.example.net", path="/authorize", peer=("198.51.100.2", 1))) == 200
+    assert await _call(edge, _req("mcp.example.net", path="/login")) == 200
+    assert await _call(edge, _req("mcp.example.net", path="/login")) == 429       # 5 sign-in requests in all
+    for address in ("2001:db8::1", "2001:db8::2", "2001:db8::3"):
+        assert await _call(edge, _req("mcp.example.net", path="/authorize", peer=(address, 1))) == 200
+    assert await _call(edge, _req("mcp.example.net", path="/authorize", peer=("2001:db8::4", 1))) == 429
+    assert await _call(edge, _req("mcp.example.net", path="/authorize", peer=("2001:db8:0:1::4", 1))) == 200
+    assert await _call(edge, _req("mcp.example.net", path="/.well-known/oauth-authorization-server")) == 200
+
+
+async def test_one_address_cannot_hold_every_body_slot(settings):
+    """Review finding P-1: 64 POSTs that never send their body held every uvicorn slot for 15 s. An address may
+    have MAX_BODY_READS_PER_ADDRESS bodies arriving at once; the sign-in paths wait SIGNIN_BODY_DEADLINE_S."""
+    import asyncio
+    inner = _Recorder()
+    edge = EdgeMiddleware(inner, policy=_confirmed(settings), max_body_reads=2, body_deadline_s=0.5,
+                          signin_body_deadline_s=0.05)
+    post = dict(path="/mcp", method="POST")
+    slow = [asyncio.create_task(_call(edge, _req("mcp.example.net", **post), hang=True)) for _ in range(2)]
+    await asyncio.sleep(0.01)
+    assert await _call(edge, _req("mcp.example.net", **post)) == 429                   # a third, same address
+    assert await _call(edge, _req("mcp.example.net", peer=("198.51.100.2", 1), **post)) == 200
+    assert await asyncio.gather(*slow) == [408, 408]
+    assert await _call(edge, _req("mcp.example.net", **post)) == 200                   # the slots came back
+    started = asyncio.get_running_loop().time()
+    assert await _call(edge, _req("mcp.example.net", path="/login", method="POST"), hang=True) == 408
+    assert asyncio.get_running_loop().time() - started < 0.4                            # the sign-in deadline
+
+
+async def test_one_address_cannot_fill_every_sign_in_transaction(app, deps):
+    """Review finding A-3: at most MAX_LIVE_TXNS_PER_ADDRESS transactions in progress from one address."""
+    from mcp.server.auth.provider import AuthorizationParams, AuthorizeError
+    from mcp_server.exposure import REQUEST_CLIENT_IP
+    from mcp_server.oauth_provider import MAX_LIVE_TXNS_PER_ADDRESS
+    client = await deps.provider.get_client(deps.settings.jarvis_client_id)
+    params = AuthorizationParams(state=None, scopes=None, code_challenge="A" * 43,
+                                 redirect_uri=deps.settings.jarvis_redirect_uri,
+                                 redirect_uri_provided_explicitly=True, resource=deps.settings.resource_url)
+    token = REQUEST_CLIENT_IP.set(CLIENT)
+    try:
+        for _ in range(MAX_LIVE_TXNS_PER_ADDRESS):
+            await deps.provider.authorize(client, params)
+        try:
+            await deps.provider.authorize(client, params)
+            refused = None
+        except AuthorizeError as exc:       # a frozen dataclass: pytest.raises cannot hold it
+            refused = exc.error
+        assert refused == "temporarily_unavailable"
+    finally:
+        REQUEST_CLIENT_IP.reset(token)
+    token = REQUEST_CLIENT_IP.set(OTHER_CLIENT)
+    try:
+        assert (await deps.provider.authorize(client, params)).startswith(PUBLIC + "/login?txn=")
+    finally:
+        REQUEST_CLIENT_IP.reset(token)

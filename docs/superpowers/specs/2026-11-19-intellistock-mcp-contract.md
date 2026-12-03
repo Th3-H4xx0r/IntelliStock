@@ -422,6 +422,8 @@ Runbook and threat model: docs/runbooks/mcp-public-exposure.md.
   The container clears every app value and the confirmation when the object is missing.
   On a public address the container answers 503 {"error": "temporarily_unavailable"} on
   /authorize, /login* and /enroll* until public_confirmed_for equals its public base.
+- Readiness on a public address needs trusted proxies and a client IP header ("none" is a
+  blocker there), and warns when the container's own MCP_TOTP_FALLBACK is on.
 - Client tiers, enforced by the gate after the route policy and before the body is read:
   read (class read only), paper (no irreversible; a money call that would need an approval
   is refused 403 and its Idempotency-Key released), full (as before: live money and
@@ -433,11 +435,17 @@ Runbook and threat model: docs/runbooks/mcp-public-exposure.md.
   it does not. Audit outcome "tier".
 - Re-enrolment (a link for a user already enrolled) needs a step-up on the enrolment page:
   the user's current passkey (for the RP ID in force), a TOTP code where TOTP is allowed, or a
-  phone approval. With an active approval device, POST /mcp/settings/enrollment-link holds an
-  McpApprovals row (operation_id approve_mcp_enrollment, money_state irreversible, pushed
-  like any approval) and answers approval_id; the enroll command carries approval: true.
-  Approving it never replays a request: the decision route queues approve_enrollment
-  {token_hash} and records the row executed. Links from the admin CLI are preapproved.
+  phone approval. With an approval device registered at least 24 h earlier, POST
+  /mcp/settings/enrollment-link holds an McpApprovals row (operation_id approve_mcp_enrollment,
+  client "@operator", money_state irreversible, pushed as "Allow a new MCP sign-in?") and
+  answers approval_id; the enroll command carries approval: true. Only a device registered at
+  least 24 h before the row was created can approve it (403 otherwise). Approving it never
+  replays a request: the decision route queues approve_enrollment {token_hash} and records the
+  row executed. On a public address the route refuses (403) a username other than the caller's
+  own. Links from the admin CLI are preapproved.
+- The decision route checks the client's tier again before replaying: a client that is not
+  "full" by then gets its row failed with {"detail": "mcp: client <id> is at tier <tier> now,
+  not full; nothing ran"}. An approval push names the asking client: "An AI agent (<client id>) wants to act".
 - Notifications (finding G-17): mcp_security (Discord + push) and mcp_session (Discord) are
   locked types: resolve_routing ignores a stored preference for them and a preferences save
   cannot change them. Sent with an explicit key only.

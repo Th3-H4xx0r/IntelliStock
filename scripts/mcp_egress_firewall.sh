@@ -17,8 +17,8 @@
 #   scripts/mcp_egress_firewall.sh --apply    apply them (idempotent)
 #   scripts/mcp_egress_firewall.sh --check    exit 0 when applied, 1 otherwise
 #   scripts/mcp_egress_firewall.sh --remove   take them out
-# Not persistent across a reboot or a Docker restart that flushes DOCKER-USER: re-run --apply from
-# a systemd unit after docker.service (docs/runbooks/mcp-public-exposure.md shows one).
+# Not persistent across a reboot: deploy/mcp-public/mcp-egress-firewall.service re-applies it every
+# time docker.service starts. Run --check from monitoring: it fails when a rule is missing or extra.
 set -euo pipefail
 
 MCP_IP="${MCP_IP:-172.31.250.10}"          # the mcp service's pinned address (docker-compose.yml)
@@ -43,8 +43,14 @@ jumps() {
 }
 
 applied() {
+  # The chain holds exactly our rules (an emptied or edited chain is NOT applied), and both jumps exist.
   "$IPT" -S "$CHAIN" >/dev/null 2>&1 || return 1
-  local jump
+  local rule jump count
+  while read -r rule; do
+    eval "$IPT" "${rule/-A/-C}" >/dev/null 2>&1 || return 1
+  done < <(rules)
+  count=$("$IPT" -S "$CHAIN" | sed -n "/^-A $CHAIN /p" | wc -l)
+  [ "$count" -eq "$(rules | wc -l)" ] || return 1
   while read -r jump; do
     # shellcheck disable=SC2086
     "$IPT" -C $jump >/dev/null 2>&1 || return 1

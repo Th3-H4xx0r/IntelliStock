@@ -226,7 +226,9 @@ class HostGuardMiddleware:
         if host not in self._logged and len(self._logged) < MAX_LOGGED_HOSTS:
             self._logged.add(host)
             logger.warning("Rejected Host header %r; allowed: %s. Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve "
-                           "rewrites Host.", host[:200], self._allowed_text)
+                           "rewrites Host; to serve a public name, make it the public address instead (an extra "
+                           "public host is treated as public but cannot be confirmed).", host[:200],
+                           self._allowed_text)
         await JSONResponse({"error": "misdirected request"}, status_code=421)(scope, receive, send)
 
 

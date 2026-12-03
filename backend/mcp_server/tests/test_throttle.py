@@ -239,3 +239,46 @@ def test_purge_keeps_lockouts_that_still_matter(throttle, clock, db):
     throttle.purge()
     assert _rows(db, "lockouts") == 0
     assert _rows(db, "login_failures") == 0
+
+
+# -- adversarial review fixes (2026-12-02) --------------------------------------------------------------------
+
+
+def test_a_success_spends_failures_for_the_user_scope_only(throttle, clock, lockouts):
+    """Review finding A-5: record_success used to delete the username's failures, so every operator sign-in handed
+    a guesser on the same address fresh attempts. Now the address keeps counting them; the user's count restarts."""
+    for _ in range(4):
+        throttle.record_failure("operator", "password", ip="203.0.113.9")
+    throttle.record_success("operator")
+    assert throttle.record_failure("operator", "password", ip="203.0.113.9") == 60      # the 5th from that address
+    assert lockouts == [("ip", "203.0.113.9", 60)]
+    clock.advance(61)
+    for n in range(9):                                       # 9 from 9 networks: the user count is 9
+        throttle.record_failure("operator", "password", ip=f"198.51.{n}.7")
+    throttle.record_success("operator")
+    clock.advance(1)
+    throttle.record_failure("operator", "password", ip="192.0.2.77")                    # 1 after the success
+    assert throttle.check("operator", ip="192.0.2.78") is None
+    assert [scope for scope, _, _ in lockouts] == ["ip"]
+    # The success row never reads as a lockout, and a real one after it starts at level 1.
+    assert [kind for kind, _, _ in throttle.active_lockouts()] == []
+    for n in range(8):
+        throttle.record_failure("operator", "password", ip=f"100.{n}.0.1")
+    assert lockouts[-1][0] == "ip"                                                      # 9 since the success
+    throttle.record_failure("operator", "password", ip="100.9.0.1")
+    assert lockouts[-1] == ("user", "operator", 60)
+
+
+def test_an_enrolment_ignores_the_network_and_global_lockouts(throttle, clock, lockouts):
+    """Review finding A-4: a sprayed global lockout blocked every enrolment, the CLI's preapproved link included."""
+    from mcp_server.throttle import ENROLL_SCOPES
+    for n in range(DEFAULT_LIMITS["global"].limit):
+        throttle.record_failure(f"guess{n}", "password", ip=f"198.51.{n % 3}.{n}")
+    assert ("global", None, 600) in lockouts
+    assert throttle.check("operator", ip="203.0.113.9") == 600
+    assert throttle.check("operator", ip="203.0.113.9", scopes=ENROLL_SCOPES) is None
+    # An enrolment's own failures count for its address and user only.
+    for _ in range(4):
+        assert throttle.record_failure("operator", "enroll", ip="203.0.113.9", scopes=ENROLL_SCOPES) is None
+    assert throttle.record_failure("operator", "enroll", ip="203.0.113.9", scopes=ENROLL_SCOPES) == 60
+    assert lockouts[-1] == ("ip", "203.0.113.9", 60)

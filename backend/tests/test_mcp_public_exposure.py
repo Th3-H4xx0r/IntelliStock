@@ -241,13 +241,52 @@ def test_readiness_names_every_blocker(store):
     assert private == {"exposure": "private", "confirmed": False, "ready": True, "checks": []}
 
 
-def test_header_without_proxies_is_a_blocker_and_none_is_an_explicit_choice():
+def test_a_public_address_needs_trusted_proxies_and_their_header():
+    """A header without proxies, no header, and "none" (review finding P-4: every client would share the proxy's
+    address) are all blockers on a public address; proxies and a header the container applies too pass."""
     status = {"exposure": {"exposure": "public", "policy_received": True, "trusted_proxies": [],
                            "client_ip_header": None}}
-    for policy, ready in (({"client_ip_header": "x-forwarded-for"}, False), ({"client_ip_header": "none"}, True),
-                          ({}, False)):
+    for policy in ({"client_ip_header": "x-forwarded-for"}, {"client_ip_header": "none"}, {},
+                   {"client_ip_header": "none", "trusted_proxies": ["172.31.250.1/32"]}):
         eff = mcp_settings.effective({"public_base": PUBLIC, **policy}, {})
-        assert mcp_settings.public_readiness(eff, status)["ready"] is ready, policy
+        assert mcp_settings.public_readiness(eff, status)["ready"] is False, policy
+    proxied = {"client_ip_header": "x-forwarded-for", "trusted_proxies": ["172.31.250.1/32"]}
+    status["exposure"].update(proxied)
+    eff = mcp_settings.effective({"public_base": PUBLIC, **proxied}, {})
+    assert mcp_settings.public_readiness(eff, status)["ready"] is True
+
+
+def test_readiness_reads_the_totp_fallback_the_container_applies():
+    """Review finding G-3: MCP_TOTP_FALLBACK=true in the container's environment fails the check too."""
+    status = {"exposure": {"exposure": "public", "policy_received": True, "totp_fallback": True}}
+    eff = mcp_settings.effective({"public_base": PUBLIC}, {})
+    checks = {item["id"]: item for item in mcp_settings.public_readiness(eff, status)["checks"]}
+    assert checks["totp_fallback"]["ok"] is False and checks["totp_fallback"]["level"] == mcp_settings.WARNING
+    status["exposure"]["totp_fallback"] = False
+    checks = {item["id"]: item for item in mcp_settings.public_readiness(eff, status)["checks"]}
+    assert checks["totp_fallback"]["ok"] is True
+
+
+def test_a_registry_client_named_jarvis_never_gets_jarvis_tier_from_an_unreadable_registry(store, monkeypatch):
+    """Review finding G-6: the DEFAULT_CLIENT_ID fallback applies only while the registry can be read."""
+    _save(store, public_base=PUBLIC, jarvis_client_id="jarvis-mac")
+    seed_client(store, "jarvis", tier="read")
+    assert _fresh_tier("jarvis") == "read" and _fresh_tier("jarvis-mac") == "full"
+
+    def unreadable():
+        raise mcp_settings.SettingsUnavailable("down")
+
+    monkeypatch.setattr(mcp_settings, "read_clients", unreadable)
+    assert _fresh_tier("jarvis") == "read" and mcp_settings.client_tier("jarvis-mac") == "full"
+
+
+def test_the_approval_push_names_who_asks():
+    """Review finding G-2: a third-party client's request no longer reads as Jarvis's."""
+    assert mcp_approvals.push_title({}) == "An AI agent wants to act"
+    assert mcp_approvals.push_title({"client": "jarvis"}) == "An AI agent (jarvis) wants to act"
+    assert mcp_approvals.push_title({"client": "claude-code"}) == "An AI agent (claude-code) wants to act"
+    assert mcp_approvals.push_title({"client": "@operator", "operation_id": mcp_approvals.ENROLLMENT_OPERATION}) \
+        == "Allow a new MCP sign-in?"
 
 
 def test_confirm_needs_readiness_then_the_password(api, human, store, notify_mock):
@@ -345,13 +384,26 @@ def test_a_new_session_is_relayed_and_pushed_with_a_revoke_action(monkeypatch, n
 # -- re-enrolment approved on the phone ------------------------------------------------------------------
 
 
+PWUSER = {"id": "u-pw", "username": "pwuser"}
+
+
+def _device(*, age: timedelta) -> SimpleNamespace:
+    key, pub = p256_keypair()
+    row = register_device(user=PWUSER, name="iPhone", public_key_b64=pub, now=T0 - age)
+    return SimpleNamespace(key=key, id=row["id"])
+
+
 @pytest.fixture
 def device(store, monkeypatch):
+    """pwuser's iPhone, registered a day and ten minutes before T0: old enough to approve a re-enrolment."""
     monkeypatch.setattr(mcp_approvals, "utc_now", lambda: T0)
-    key, pub = p256_keypair()
-    row = register_device(user={"id": "u-pw", "username": "pwuser"}, name="iPhone", public_key_b64=pub,
-                          now=T0 - timedelta(seconds=601))
-    return SimpleNamespace(key=key, id=row["id"])
+    return _device(age=timedelta(days=1, seconds=601))
+
+
+def _decision(row, device, ts=None) -> dict:
+    ts = int(T0.timestamp()) if ts is None else ts
+    return {"decision": "approve", "body_sha256": row["body_sha256"], "ts": ts, "device_id": device.id,
+            "signature": sign_decision(device.key, row["id"], row["body_sha256"], "approve", ts)}
 
 
 def _commands(store, kind):
@@ -368,9 +420,11 @@ def test_an_enrolment_link_holds_a_phone_approval_that_unlocks_it(api, human, st
     row = store.get(APPROVALS_TABLE, approval_id)
     assert row["operation_id"] == mcp_approvals.ENROLLMENT_OPERATION and row["user_id"] == "u-pw"
     assert row["body"]["token_hash"] == enroll["args"]["token_hash"]
-    ts = int(T0.timestamp())
-    decision = {"decision": "approve", "body_sha256": row["body_sha256"], "ts": ts, "device_id": device.id,
-                "signature": sign_decision(device.key, row["id"], row["body_sha256"], "approve", ts)}
+    # Review finding G-5: an id no MCP client can have, so no client sees the row as its own.
+    assert row["client"] == mcp_approvals.ENROLLMENT_CLIENT
+    assert not mcp_approvals._visible_to(row, {"id": "u-pw", "via": "mcp", "client": "operator"})
+    assert mcp_approvals.push_title(row) == mcp_approvals.ENROLLMENT_PUSH_TITLE
+    decision = _decision(row, device)
     res = api.post(f"/mcp/approvals/{approval_id}/decision", json=decision, headers=human)
     assert res.status_code == 200, res.text
     assert res.json()["status"] == "executed"
@@ -378,6 +432,46 @@ def test_an_enrolment_link_holds_a_phone_approval_that_unlocks_it(api, human, st
     assert approve["args"]["token_hash"] == enroll["args"]["token_hash"]
     # Decided once: a second approval of the same row is refused.
     assert api.post(f"/mcp/approvals/{approval_id}/decision", json=decision, headers=human).status_code == 409
+
+
+def test_a_device_registered_within_a_day_cannot_approve_a_re_enrolment(api, human, store, device):
+    """Review finding A-1: a stolen session with the password registers its own device, waits out the 10-minute
+    activation and approves its own re-enrolment. A device younger than a day at the link cannot approve it."""
+    _save(store, enabled=True, public_base=PUBLIC, jarvis_callback_port=33418)
+    fresh = _device(age=timedelta(seconds=601))                     # active, but registered 10 minutes ago
+    res = api.post(SETTINGS + "/enrollment-link", json={"username": "pwuser", "password": PASSWORD}, headers=human)
+    assert res.status_code == 201, res.text
+    row = store.get(APPROVALS_TABLE, res.json()["approval_id"])
+    res = api.post(f"/mcp/approvals/{row['id']}/decision", json=_decision(row, fresh), headers=human)
+    assert res.status_code == 403 and res.json()["detail"] == mcp_approvals.ENROLLMENT_DEVICE_TOO_NEW_DETAIL
+    assert _commands(store, "approve_enrollment") == []
+    assert store.get(APPROVALS_TABLE, row["id"])["status"] == "pending"
+    # The operator's own, older device still can.
+    res = api.post(f"/mcp/approvals/{row['id']}/decision", json=_decision(row, device), headers=human)
+    assert res.status_code == 200 and res.json()["status"] == "executed"
+
+
+def test_only_a_new_device_holds_no_phone_approval(api, human, store, monkeypatch):
+    monkeypatch.setattr(mcp_approvals, "utc_now", lambda: T0)
+    _device(age=timedelta(hours=23))
+    _save(store, enabled=True, public_base=PUBLIC, jarvis_callback_port=33418)
+    res = api.post(SETTINGS + "/enrollment-link", json={"username": "pwuser", "password": PASSWORD}, headers=human)
+    assert res.status_code == 201 and res.json()["approval_id"] is None
+    assert store.run(APPROVALS_TABLE) == []
+
+
+def test_a_public_address_takes_enrolment_links_for_the_caller_only(api, human, store):
+    """Review finding A-2: a stolen session with the password could create a user and enrol it with no step-up.
+    On a public address the app makes links for its own user only; on a tailnet address for anyone."""
+    _save(store, enabled=True, public_base=PUBLIC, jarvis_callback_port=33418)
+    res = api.post(SETTINGS + "/enrollment-link", json={"username": "operator", "password": PASSWORD}, headers=human)
+    assert res.status_code == 403 and res.json()["detail"] == mcp_settings_routes.OWN_LINK_ONLY_DETAIL
+    assert _commands(store, "enroll") == []
+    assert api.post(SETTINGS + "/enrollment-link", json={"username": " PWUSER ", "password": PASSWORD},
+                    headers=human).status_code == 201
+    _save(store, public_base=TAILNET)
+    assert api.post(SETTINGS + "/enrollment-link", json={"username": "operator", "password": PASSWORD},
+                    headers=human).status_code == 201
 
 
 def test_without_an_approval_device_the_link_needs_an_existing_factor(api, human, store):

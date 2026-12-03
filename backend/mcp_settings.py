@@ -447,7 +447,9 @@ def client_tier(client_id: object, env: Mapping[str, str] | None = None) -> str:
             if signin.valid_tier(tier):
                 return tier
             return "read" if eff.exposure == "public" else "full"
-    return jarvis_tier if client_id == DEFAULT_CLIENT_ID else "read"
+    # Only while the registry could be read: a registry client named DEFAULT_CLIENT_ID must never inherit
+    # Jarvis's tier because the registry is down (review finding G-6).
+    return jarvis_tier if client_id == DEFAULT_CLIENT_ID and clients is not None else "read"
 
 
 # -- secrets -------------------------------------------------------------------------
@@ -1416,18 +1418,21 @@ def public_readiness(eff: Effective, status: Mapping, *, clients: Sequence[Mappi
          "An https public address is set."),
         ("container", BLOCKER, reachable and container is not None and container.get("policy_received") is True,
          "The MCP container is reachable and has taken these settings (it reports its exposure)."),
-        ("client_ip", BLOCKER, header == "none" or (header in signin.CLIENT_IP_HEADERS and bool(proxies)),
-         "The client address is set: the trusted proxies and the header they write (Cloudflare: "
-         "cf-connecting-ip), or \"none\" when nothing sits in front of the server."),
+        # Never "none" on a public address: the container listens on 127.0.0.1 and mcp_net only, so a proxy always
+        # sits in front, and without its header every client shares one address (review finding P-4).
+        ("client_ip", BLOCKER, header in signin.CLIENT_IP_HEADERS and bool(proxies),
+         "The client address is set: the trusted proxies and the header they write (x-forwarded-for for "
+         "cloudflared, Caddy and Traefik; x-real-ip for the nginx example)."),
         ("container_client_ip", BLOCKER,
-         container is not None and (header == "none" or (container.get("client_ip_header") == header
-                                                         and bool(container.get("trusted_proxies")))),
+         container is not None and container.get("client_ip_header") == header
+         and bool(container.get("trusted_proxies")),
          "The container applies the same trusted proxies and header."),
         ("passkey", WARNING, bool(eff.rp_id) and (passkeys.get(eff.rp_id) or 0) > 0,
          f"A passkey is registered for {eff.rp_id or 'the address'}. Without one nobody can sign in on the "
          "public address: right after confirming, create an enrolment link and enrol on the new address "
          "(re-enrolment asks for your existing factor or a phone approval)."),
-        ("totp_fallback", WARNING, eff.policy.get("totp_fallback") is not True,
+        ("totp_fallback", WARNING, eff.policy.get("totp_fallback") is not True
+         and not (container or {}).get("totp_fallback"),
          "The authenticator-code fallback is off: on a public address only a passkey signs in."),
         ("dcr", WARNING, not eff.dcr_enabled,
          "Dynamic client registration is off (a registration waits for your approval either way)."),

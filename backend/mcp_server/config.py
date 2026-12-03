@@ -425,11 +425,16 @@ def exposure_of(public_base: Optional[str], declared: Optional[str] = None) -> s
     return "private" if host_is_private(host) else "public"
 
 
+MIN_PROXY_PREFIX = {4: 8, 6: 16}
+
+
 def parse_trusted_proxies(values: object) -> Optional[tuple]:
     """The trusted-proxy networks for a list of IPs or CIDRs, or None when any entry breaks a rule.
 
-    An entry must parse as an IP network with host bits clear; 0.0.0.0/0 and ::/0 (and any prefix of length
-    0) are refused, since they would trust a forwarded address from anyone. At most MAX_TRUSTED_PROXIES.
+    An entry must parse as an IP network with host bits clear. A network shorter than MIN_PROXY_PREFIX (/8 for
+    IPv4, /16 for IPv6) is refused unless it is wholly private (fc00::/7 passes, 0.0.0.0/1 does not), since two
+    halves of the internet would trust a forwarded address from anyone (review finding P-6). At most
+    MAX_TRUSTED_PROXIES.
     """
     if values is None:
         return ()
@@ -443,7 +448,8 @@ def parse_trusted_proxies(values: object) -> Optional[tuple]:
             network = ipaddress.ip_network(item.strip(), strict=True)
         except ValueError:
             return None
-        if network.prefixlen == 0:
+        if network.prefixlen == 0 or (network.prefixlen < MIN_PROXY_PREFIX[network.version]
+                                      and not network.is_private):
             return None
         out.append(network)
     return tuple(dict.fromkeys(out))

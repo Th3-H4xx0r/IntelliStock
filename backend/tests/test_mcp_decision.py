@@ -166,6 +166,26 @@ def test_an_approval_does_not_run_once_its_target_money_state_rose(store, probe,
     assert calls["count"].get("probe_act", 0) == 0 and _status(store, row) == "failed"
 
 
+def test_a_client_lowered_while_its_call_waits_gets_nothing_run(store, probe, device, human):
+    """Review finding G-2: the decision rechecks the client's tier. The operator lowers a full client (or turns
+    it off) while its live call waits for the phone: approving it runs nothing."""
+    app, calls = probe
+    seed_client(store, "trader", tier="full")
+    row = _hold(app, store, client="trader")
+    seed_client(store, "trader", tier="read")
+    res = _post(app, row, decide_json(row, device), human)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert (body["status"], body["result_status"]) == ("failed", None)
+    assert body["result"] == {"detail": "mcp: client trader is at tier read now, not full; nothing ran"}
+    assert calls["count"].get("probe_act", 0) == 0
+    seed_client(store, "trader2", tier="full")
+    row = _hold(app, store, client="trader2")
+    seed_client(store, "trader2", tier="full", enabled=False)
+    assert _post(app, row, decide_json(row, device), human).json()["status"] == "failed"
+    assert calls["count"].get("probe_act", 0) == 0
+
+
 def test_an_approval_runs_when_its_target_money_state_held_or_fell(store, probe, device, human):
     app, calls = probe
     live = _hold(app, store)                                     # alpaca-main, live

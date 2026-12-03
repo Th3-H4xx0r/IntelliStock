@@ -15,9 +15,11 @@ ingress:
       # The container serves plain http behind the tunnel; TLS ends at Cloudflare.
       connectTimeout: 10s
       keepAliveTimeout: 30s
-      # cloudflared sets Cf-Connecting-Ip from the real client; the MCP server reads it only
-      # from its trusted proxy (the docker gateway, 172.31.250.1, that loopback traffic
-      # arrives from) once the app's MCP settings say client_ip_header=cf-connecting-ip.
+      # Cloudflare appends the visitor's address to X-Forwarded-For; the MCP server reads it
+      # only from its trusted proxy (the docker gateway, 172.31.250.1, that loopback traffic
+      # arrives from) once the app's MCP settings say client_ip_header=x-forwarded-for. Not
+      # cf-connecting-ip: if tailscale serve also fronts 127.0.0.1:8090, it passes a client's
+      # own Cf-Connecting-Ip through, so anyone on the tailnet or Funnel could name any address.
       httpHostHeader: mcp.example.com
   # Anything else (another hostname pointed at this tunnel) gets nothing.
   - service: http_status:404

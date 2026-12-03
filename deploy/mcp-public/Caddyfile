@@ -17,6 +17,8 @@ mcp.example.com {
 	respond @blocked 404
 
 	reverse_proxy 127.0.0.1:8090 {
+		# Whole bodies before the MCP server sees them, so slow uploads hold Caddy, not the server's slots.
+		request_buffers 1MB
 		header_up Host {host}
 		header_up X-Forwarded-For {remote_host}
 		transport http {

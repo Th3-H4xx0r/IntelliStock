@@ -63,6 +63,10 @@ NO_TOKEN_DETAIL = ("MCP cannot be turned on: there is no service token. Set MCP_
                    "mount the MCP secrets volume (MCP_SECRETS_DIR) so the server can generate one.")
 NOT_ON_DETAIL = "Turn MCP on and set its public address first."
 UNKNOWN_USER_DETAIL = "No IntelliStock user has that name."
+# Review finding A-2: on a public address an app session can make a link only for its own user, so a stolen
+# session (with the password) cannot create a user and enrol it with no step-up. Others: the admin CLI.
+OWN_LINK_ONLY_DETAIL = ("On a public address you can create an enrolment link only for yourself. Enrol other "
+                        "users with the admin CLI in the mcp container.")
 CONFLICT_DETAIL = "The MCP settings were changed elsewhere meanwhile; reload them and try again."
 NO_CLIENT_DETAIL = "No MCP client has that id."
 BUILTIN_CLIENT_DETAIL = "This client is set by the server's environment (MCP_JARVIS_CLIENT_ID)."
@@ -311,6 +315,10 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
             raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
         if not eff.enabled or not eff.public_base:
             return _error(409, NOT_ON_DETAIL)
+        caller = (current_user.get("username") or "").strip().lower()
+        if username.lower() != caller and \
+                mcp_settings.exposure_in_force(eff, mcp_settings.read_status()) == "public":
+            return _error(403, OWN_LINK_ONLY_DETAIL, errors=[OWN_LINK_ONLY_DETAIL])
         refused = check_password(request, current_user, payload.get("password"), operation_id=operation_id,
                                  action="create an enrolment link")
         if refused is not None:

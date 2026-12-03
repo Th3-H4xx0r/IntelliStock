@@ -144,11 +144,14 @@ async def test_unknown_host_421_and_hint_logged(http, caplog):
     # Logged once per distinct Host, naming it and the hosts that are allowed.
     assert hints == [
         "Rejected Host header 'evil.test'; allowed: mcp.test:8443. "
-        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host.",
+        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host; to serve a public name, make it the public "
+        "address instead (an extra public host is treated as public but cannot be confirmed).",
         "Rejected Host header 'mcp.test'; allowed: mcp.test:8443. "
-        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host.",
+        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host; to serve a public name, make it the public "
+        "address instead (an extra public host is treated as public but cannot be confirmed).",
         "Rejected Host header 'mcp.test:8443.evil.test'; allowed: mcp.test:8443. "
-        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host.",
+        "Set MCP_EXTRA_ALLOWED_HOSTS if tailscale serve rewrites Host; to serve a public name, make it the public "
+        "address instead (an extra public host is treated as public but cannot be confirmed).",
     ]
     assert (await http.get("/.well-known/oauth-authorization-server")).status_code == 200
 

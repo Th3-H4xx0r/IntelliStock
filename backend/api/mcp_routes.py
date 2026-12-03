@@ -69,6 +69,7 @@ NOT_FOUND_DETAIL = mcp_approvals.NOT_FOUND_DETAIL
 _APPROVED_MONEY_RANK = {"protected": 0, "unknown": 1, "live": 2}
 MONEY_STATE_ROSE_DETAIL = ("mcp: the target's money state is {now} now, above the {approved} this approval "
                            "showed; nothing ran")
+TIER_LOWERED_DETAIL = "mcp: client {client} is at tier {tier} now, not full; nothing ran"
 DEVICE_NOT_FOUND_DETAIL = "device not found"
 
 # -- internal routes (contract §4) ------------------------------------------------
@@ -394,8 +395,13 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
             # step-up (mcp_server/enroll.py), and the row settles here.
             return await run_in_threadpool(_settle_enrollment_approval, row, current_user, cfg)
         if row["status"] == "approved":
-            rose = await run_in_threadpool(_money_state_rose, request.app, row, cfg)
-            if rose is not None:
+            # The client's tier now, not when it asked (review finding G-2): a client lowered or turned off while
+            # its call waited gets nothing run.
+            tier = await run_in_threadpool(mcp_settings.client_tier, row.get("client"))
+            rose = None if tier != "full" else await run_in_threadpool(_money_state_rose, request.app, row, cfg)
+            if tier != "full":
+                status_code, body = None, {"detail": TIER_LOWERED_DETAIL.format(client=row.get("client"), tier=tier)}
+            elif rose is not None:
                 # Nothing runs: the approval showed a lower money state.
                 status_code, body = None, {"detail": MONEY_STATE_ROSE_DETAIL.format(
                     now=rose, approved=row["money_state"])}

@@ -24,8 +24,14 @@ the operator's own browser signs in through any lockout an attacker sets. The AP
 separate bucket for it too (contract section 4: trusted_device).
 
 A lockout spends the failures that set it: only failures after a scope's last lockout count toward its next one,
-so the first attempt after a lockout ends never re-locks at once. record_success deletes that username's failures
-(and the device's) and keeps its lockout row, so a success does not reset the backoff level.
+so the first attempt after a lockout ends never re-locks at once. record_success spends the username's failures
+for the user scope only (it moves that scope's set_at to now, keeping its level, so a success does not reset the
+backoff); the address, network and global scopes still count them, so the operator signing in never hands a
+guesser fresh attempts (review finding A-5). A known device's failures are deleted.
+
+An enrolment (a 256-bit single-use link already in hand) is checked and counted in the ip and user scopes only
+(ENROLL_SCOPES): a guesser spraying the global or a network lockout cannot keep the operator from enrolling
+(review finding A-4).
 
 record_failure is one BEGIN IMMEDIATE transaction, so two processes on the file never both set the same lockout.
 on_lockout(scope, key, seconds) runs once per lockout set, after the transaction commits and outside it: scope
@@ -35,7 +41,7 @@ import hmac
 import math
 import sqlite3
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from mcp_server.authdb import AuthDB
 from mcp_server.crypto import hash_token, new_token
@@ -46,6 +52,7 @@ LEVEL_MEMORY_S = 86_400
 FAILURE_RETENTION_S = 86_400
 GLOBAL_SCOPE = "global"
 SCOPES = ("ip", "net", "user", "global")
+ENROLL_SCOPES = ("ip", "user")
 _USER_SCOPE_PREFIX = "user:"  # keeps a username "global" off the global row
 _IP_SCOPE_PREFIX = "ip:"
 _NET_SCOPE_PREFIX = "net:"
@@ -141,7 +148,8 @@ class LoginThrottle:
         self._limits = {**DEFAULT_LIMITS, **(limits or {})}
         self._device_max_failures = device_max_failures
 
-    def _scopes(self, name: str, ip: Optional[str]) -> List[Tuple[str, str, Optional[str], str, tuple]]:
+    def _scopes(self, name: str, ip: Optional[str],
+                 kinds: Sequence[str] = SCOPES) -> List[Tuple[str, str, Optional[str], str, tuple]]:
         """(kind, lockout row key, reported key, failure filter, its parameters) for every scope that applies."""
         out = []
         net = network_of(ip)
@@ -150,20 +158,21 @@ class LoginThrottle:
             out.append(("net", _NET_SCOPE_PREFIX + net, net, " AND net = ?", (net,)))
         out.append(("user", _user_scope(name), name, " AND username = ?", (name,)))
         out.append(("global", GLOBAL_SCOPE, None, "", ()))
-        return out
+        return [item for item in out if item[0] in kinds]
 
-    def check(self, username: str, *, ip: Optional[str] = None, device: Optional[str] = None) -> Optional[int]:
+    def check(self, username: str, *, ip: Optional[str] = None, device: Optional[str] = None,
+              scopes: Sequence[str] = SCOPES) -> Optional[int]:
         """Whole seconds left on the longest lockout that applies; None if none does, or for a known device."""
         if device is not None:
             return None
         now = self._clock()
-        keys = [key for _, key, _, _, _ in self._scopes(normalize_username(username), ip)]
+        keys = [key for _, key, _, _, _ in self._scopes(normalize_username(username), ip, scopes)]
         rows = self._db.query(f"SELECT until FROM lockouts WHERE scope IN ({', '.join('?' * len(keys))})", keys)
         left = max((row["until"] - now for row in rows), default=0)
         return math.ceil(left) if left > 0 else None  # rounded up: never 0 while still locked
 
     def record_failure(self, username: str, kind: str, *, ip: Optional[str] = None,
-                       device: Optional[str] = None) -> Optional[int]:
+                       device: Optional[str] = None, scopes: Sequence[str] = SCOPES) -> Optional[int]:
         """Count one failed step; the longest lockout it set, in seconds, or None.
 
         A known device's failure counts against the device alone; DEVICE_MAX_FAILURES in a row forget it.
@@ -184,7 +193,7 @@ class LoginThrottle:
             now = self._clock()
             conn.execute("INSERT INTO login_failures (username, kind, at, ip, net) VALUES (?, ?, ?, ?, ?)",
                          (name, kind, now, ip, network_of(ip)))
-            for scope, key, shown, where, params in self._scopes(name, ip):
+            for scope, key, shown, where, params in self._scopes(name, ip, scopes):
                 seconds = self._maybe_lock(conn, now, key, where + " AND device IS NULL", params,
                                            self._limits[scope])
                 if seconds is not None:
@@ -194,10 +203,15 @@ class LoginThrottle:
         return max((seconds for _, _, seconds in triggered), default=None)
 
     def record_success(self, username: str, *, device: Optional[str] = None) -> None:
-        """Delete the username's failures (and the device's); its lockout row, and so its backoff level, stays."""
+        """Spend the username's failures for its user scope (set_at = now; the level stays) and delete the device's.
+
+        The failures themselves stay, so the address, network and global scopes keep counting them.
+        """
         with self._db.tx() as conn:
-            conn.execute("DELETE FROM login_failures WHERE username = ? AND device IS NULL",
-                         (normalize_username(username),))
+            now = self._clock()
+            conn.execute("INSERT INTO lockouts (scope, until, level, set_at) VALUES (?, ?, 0, ?) "
+                         "ON CONFLICT (scope) DO UPDATE SET set_at = MAX(lockouts.set_at, excluded.set_at)",
+                         (_user_scope(normalize_username(username)), now, now))
             if device is not None:
                 conn.execute("DELETE FROM login_failures WHERE device = ?", (device,))
 

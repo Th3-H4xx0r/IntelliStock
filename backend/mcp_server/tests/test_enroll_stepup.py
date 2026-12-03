@@ -179,3 +179,17 @@ def test_a_shorter_lifetime_applies_to_sessions_already_running(db, clock, setti
     clock.advance(2 * DAY)
     limits["max"] = DAY                                          # the operator shortened it in the app
     assert not sessions.is_active(family_id)
+
+
+
+async def test_a_sprayed_global_lockout_never_blocks_enrolling(browser, deps, device):
+    """Review finding A-4: 50 failures from a few networks locked every new browser out, enrolment included, and
+    re-enrolling forgets the known devices that would have got through. A link is a single-use capability: its
+    password step is checked against its address and user only."""
+    for n in range(50):
+        deps.throttle.record_failure(f"guess{n}", "password", ip=f"198.51.{n % 3}.{n}")
+    assert deps.throttle.check("operator", ip="127.0.0.1") is not None          # sign-in is locked
+    path = _app_link(deps)
+    await _open(browser, deps.settings, path)
+    response = await _password(browser, deps.settings)
+    assert response.status_code == 303, response.text

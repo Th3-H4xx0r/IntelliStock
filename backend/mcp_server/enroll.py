@@ -97,6 +97,7 @@ from mcp_server.pages import (
     security_headers,
 )
 from mcp_server.passkeys import NewPasskey, PasskeyError
+from mcp_server.throttle import ENROLL_SCOPES
 
 ENROLL_COOKIE = "mcp_enroll"
 ENROLL_COOKIE_PREFIX = "mcpec_"
@@ -447,7 +448,9 @@ class _EnrollPages:
         return row
 
     def _check_lockout(self, username: str, request: Request) -> None:
-        seconds = self._deps.throttle.check(username, ip=self._deps.policy.client_ip(request.scope))
+        # ip and user only (throttle.ENROLL_SCOPES): a sprayed global or network lockout never blocks enrolling.
+        seconds = self._deps.throttle.check(username, ip=self._deps.policy.client_ip(request.scope),
+                                            scopes=ENROLL_SCOPES)
         if seconds is not None:
             raise _Refused(429, locked_message(seconds))
 
@@ -469,7 +472,8 @@ class _EnrollPages:
         return moved == 1
 
     def _stepup_failed(self, request: Request, row: sqlite3.Row) -> None:
-        self._deps.throttle.record_failure(row["username"], STEPUP_KIND, ip=self._deps.policy.client_ip(request.scope))
+        self._deps.throttle.record_failure(row["username"], STEPUP_KIND, ip=self._deps.policy.client_ip(request.scope),
+                                           scopes=ENROLL_SCOPES)
         self._deps.audit.record("login_failed", username=row["username"], reason="stepup", via="enroll",
                                 ip=self._deps.policy.client_ip(request.scope))
 
@@ -519,7 +523,8 @@ class _EnrollPages:
             if moved != 1:
                 raise _Refused(400, EXPIRED)
             return self._redirect(ENROLL_PATH)
-        self._deps.throttle.record_failure(username, THROTTLE_KIND, ip=self._deps.policy.client_ip(request.scope))
+        self._deps.throttle.record_failure(username, THROTTLE_KIND, ip=self._deps.policy.client_ip(request.scope),
+                                           scopes=ENROLL_SCOPES)
         self._deps.audit.record("login_failed", username=username, reason="invalid", via="enroll",
                                 ip=self._deps.policy.client_ip(request.scope))
         return self._page(ENROLL_TITLE, enroll_password_html(username, error=WRONG_PASSWORD), 401)

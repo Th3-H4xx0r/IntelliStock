@@ -4,7 +4,8 @@ The sign-in address is the operator's choice (MCP_PUBLIC_BASE or the app's MCP s
 network reaches (config.host_is_private: loopback, a private or Tailscale address, a *.ts.net name) is "private";
 anything else is "public". The operator can declare a private-looking host public (Tailscale Funnel serves a ts.net
 name to the internet), never the reverse. A request that carries Tailscale's Tailscale-Funnel-Request header is
-public whatever the setting: the header only ever makes a request stricter.
+public whatever the setting, and so is one whose Host is not a private host (a public name added to
+MCP_EXTRA_ALLOWED_HOSTS while the base is private: review finding P-2): both only ever make a request stricter.
 
 On a public address:
 
@@ -21,6 +22,7 @@ MCP_TRUSTED_PROXIES, MCP_CLIENT_IP_HEADER, MCP_TOTP_FALLBACK, MCP_SESSION_IDLE_D
 the default. The confirmation never comes from the environment: an API that sends no policy (older than this
 container) leaves a public address unconfirmed, so it fails closed.
 """
+import contextvars
 import ipaddress
 import logging
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -33,11 +35,15 @@ from mcp_server.config import (
     SESSION_MAX_DAYS_DEFAULT,
     Settings,
     exposure_of,
+    host_is_private,
     parse_trusted_proxies,
     valid_session_days,
 )
 
 FUNNEL_HEADER = b"tailscale-funnel-request"
+# The client address of the request being served, set by edge.EdgeMiddleware, so code the SDK calls without the
+# request (OAuthProvider.authorize) can still cap work per address.
+REQUEST_CLIENT_IP: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("mcp_client_ip", default=None)
 _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 MAX_FORWARDED_HOPS = 20  # an X-Forwarded-For longer than this is read only from its right end
 
@@ -103,6 +109,35 @@ def client_ip(scope: Mapping[str, Any], trusted: Sequence[Network], header: Opti
         return str(peer_ip)
     address = _parse_ip(values[0])
     return str(address) if address is not None else str(peer_ip)
+
+
+def limit_key(ip: Optional[str]) -> Optional[str]:
+    """What per-address limits count by: an IPv4 address itself, an IPv6 address's /64 (a host gets a whole /64,
+    so counting single IPv6 addresses would let one client rotate past every limit). None for no address."""
+    address = _parse_ip(ip) if ip else None
+    if address is None:
+        return None
+    return str(address) if address.version == 4 else network_of(str(address))
+
+
+def request_host(scope: Mapping[str, Any]) -> Optional[str]:
+    """The request's Host without its port, lower-cased; None when absent or repeated."""
+    values = _header_values(scope, b"host")
+    if len(values) != 1:
+        return None
+    host = values[0].strip().lower()
+    if host.startswith("["):
+        host = host[1:host.index("]")] if "]" in host else ""
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host or None
+
+
+def _host_reads_public(host: Optional[str]) -> bool:
+    """A Host the internet could have sent: not a private host, and not a single-label name (mcp, localhost)."""
+    if host is None or host_is_private(host):
+        return False
+    return "." in host or ":" in host
 
 
 def network_of(ip: Optional[str]) -> Optional[str]:
@@ -192,10 +227,13 @@ class ExposurePolicy:
         return min(self._get("session_idle_days") * SECONDS_PER_DAY, max_s), max_s
 
     def is_public(self, scope: Optional[Mapping[str, Any]] = None) -> bool:
-        """True for a public address, and for any request Tailscale Funnel delivered."""
+        """True for a public address, for any request Tailscale Funnel delivered, and for any request whose Host is
+        a public name (an extra allowed host): a private base never makes a public name private."""
         if self.exposure == "public":
             return True
-        return scope is not None and bool(_header_values(scope, FUNNEL_HEADER))
+        if scope is None:
+            return False
+        return bool(_header_values(scope, FUNNEL_HEADER)) or _host_reads_public(request_host(scope))
 
     def signin_blocked(self, scope: Optional[Mapping[str, Any]] = None) -> bool:
         """True while a public request meets an address the operator has not confirmed for public exposure."""

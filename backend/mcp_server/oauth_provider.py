@@ -12,7 +12,9 @@ and a metadata route (registration_endpoint only while registration is on),
 each behind a 16 KiB body limit.
 
 /authorize checks the request (a state of at most MAX_STATE_CHARS, at most
-MAX_LIVE_TXNS transactions in progress), stores a login transaction
+MAX_LIVE_TXNS transactions in progress, at most MAX_LIVE_TXNS_PER_ADDRESS of them
+from the request's client address, so one address cannot fill every slot: review
+finding A-3), stores a login transaction
 (new_token("mcptx_"), kept only as its hash, LOGIN_TXN_TTL_S) and sends the browser to
 /login?txn=<id>. The sign-in pages drive the transaction through the helpers
 below (get_txn, bind_txn_cookie, update_txn, reserve_attempt and
@@ -64,6 +66,7 @@ from mcp_server.authdb import AuthDB
 from mcp_server.clients import GRANT_TYPES, ClientRegistry, RegistryClient, jarvis_client  # noqa: F401 (re-exported)
 from mcp_server.config import AUTH_CODE_TTL_S, LOGIN_TXN_TTL_S, SCOPE, Settings
 from mcp_server.crypto import hash_token, new_token
+from mcp_server.exposure import REQUEST_CLIENT_IP
 from mcp_server.sessions import IssuedPair, RefreshLookup, SessionService
 from mcp_server.tokens import McpTokenVerifier
 
@@ -78,6 +81,7 @@ MAX_BODY_BYTES = 16_384
 # never in progress at once.
 MAX_STATE_CHARS = 1024
 MAX_LIVE_TXNS = 1000
+MAX_LIVE_TXNS_PER_ADDRESS = 20
 DISABLED_FLAG = "disabled"
 CODE_REPLAY_REASON = "code_replay"
 TOKEN_REVOKED_REASON = "token_revoked"
@@ -217,17 +221,21 @@ class IntelliStockOAuthProvider:
             raise AuthorizeError("invalid_request", f"state must be at most {MAX_STATE_CHARS} characters")
         scopes = params.scopes or [SCOPE]
         txn_id = new_token(TXN_PREFIX)
+        client_ip = REQUEST_CLIENT_IP.get()
         with self._db.tx() as conn:
             now = self._clock()
             full = conn.execute("SELECT COUNT(*) FROM auth_txns WHERE expires_at > ?",
                                 (now,)).fetchone()[0] >= MAX_LIVE_TXNS
+            if not full and client_ip is not None:
+                full = conn.execute("SELECT COUNT(*) FROM auth_txns WHERE expires_at > ? AND client_ip = ?",
+                                    (now, client_ip)).fetchone()[0] >= MAX_LIVE_TXNS_PER_ADDRESS
             if not full:
                 conn.execute(
                     "INSERT INTO auth_txns (txn_hash, client_id, redirect_uri, code_challenge, state, scopes, "
                     "resource, created_at, expires_at, cookie_hash, stage, user_id, username, webauthn_challenge, "
-                    "attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'password', NULL, NULL, NULL, 0)",
+                    "attempts, client_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'password', NULL, NULL, NULL, 0, ?)",
                     (hash_token(txn_id), client.client_id, redirect_uri, params.code_challenge,
-                     params.state, json.dumps(scopes), params.resource, now, now + LOGIN_TXN_TTL_S),
+                     params.state, json.dumps(scopes), params.resource, now, now + LOGIN_TXN_TTL_S, client_ip),
                 )
         if full:  # raised outside tx(): AuthorizeError is a frozen dataclass, which a context manager cannot re-raise
             raise AuthorizeError("temporarily_unavailable", "too many sign-ins are in progress")

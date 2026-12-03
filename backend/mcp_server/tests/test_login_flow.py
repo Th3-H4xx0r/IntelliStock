@@ -307,7 +307,9 @@ async def test_password_then_passkey_returns_code_redirect(browser, deps, settin
     # A full sign-in makes this browser a known device of the user (throttle.KnownDevices).
     assert "mcp_device=mcpdv_" in response.headers["set-cookie"]
     assert "Path=/login" in response.headers["set-cookie"] and "HttpOnly" in response.headers["set-cookie"]
-    assert _failures(db) == []  # a completed sign-in clears the failed password before it
+    # A completed sign-in spends the failed password before it for the user's own count only; the address,
+    # network and global counts keep it, so a sign-in never hands a guesser fresh attempts (review finding A-5).
+    assert _failures(db) == [("operator", "password")]
 
 
 async def test_password_then_totp(browser, deps, settings, enrolled, clock, db):
