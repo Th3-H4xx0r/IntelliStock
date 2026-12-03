@@ -1,8 +1,9 @@
 """The OAuth 2.1 authorization server on the SDK's own handlers: clients, login transactions, codes, grants.
 
-The clients are Jarvis and the operator's registry (mcp_server.clients): all
-public (no secret, PKCE S256 instead). Jarvis has one exact loopback redirect
-URI; a registry client's loopback URIs match on any port (RFC 8252). Dynamic
+The clients are the operator's registry (mcp_server.clients) and, until the
+registry lists every client, the legacy built-in one: all public (no secret,
+PKCE S256 instead). The built-in client has one exact loopback redirect URI; a
+registry client's loopback URIs match on any port (RFC 8252). Dynamic
 registration (RFC 7591 /register, the SDK's RegistrationHandler) answers only
 while the operator has turned it on in the app, and what it registers waits for
 the operator's approval. There is no revocation endpoint and no CORS; the
@@ -160,7 +161,7 @@ class IntelliStockOAuthProvider:
     # --- SDK protocol -------------------------------------------------------------------------
 
     async def get_client(self, client_id: str) -> Optional[OAuthClientInformationFull]:
-        """Jarvis, or a registry client that is approved and enabled; None for any other id."""
+        """A registry client that is approved and enabled (or the built-in one); None for any other id."""
         return self.registry.lookup(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
@@ -170,11 +171,12 @@ class IntelliStockOAuthProvider:
         self.registry.register(client_info)
 
     def _redirect_for(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> Optional[str]:
-        """The redirect URI a transaction keeps: Jarvis's registered one, or the one a registry client named."""
+        """The redirect URI a transaction keeps: the built-in client's registered one, or the one a registry client
+        named."""
         if not params.redirect_uri_provided_explicitly:
             return None
         requested = str(params.redirect_uri)
-        if self.registry.is_jarvis(client.client_id):
+        if self.registry.is_builtin(client.client_id):
             return requested if requested == self._settings.jarvis_redirect_uri else None
         if isinstance(client, RegistryClient) and self.registry.is_active(client.client_id) \
                 and client.redirect_allowed(requested):

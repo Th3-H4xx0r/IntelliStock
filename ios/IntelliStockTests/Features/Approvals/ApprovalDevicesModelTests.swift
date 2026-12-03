@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import IntelliStock
 
-/// Registering this iPhone as a Jarvis approver: a new key, a Face ID
+/// Registering this iPhone as an agent approver: a new key, a Face ID
 /// self-test, the public key posted, the record kept; and listing and
 /// removing approver devices. No Secure Enclave, no prompt, no network.
 @Suite(.serialized)
@@ -95,7 +95,7 @@ struct ApprovalDevicesModelTests {
         let store = ApprovalDeviceStore(storage: InMemorySecureStorage())
         let m = make(source, signer: signer, store: store)
         #expect(await m.register(name: "iPhone") == "Registration cancelled.")
-        #expect(signer.reasons == ["Register this iPhone to approve Jarvis's requests"])
+        #expect(signer.reasons == ["Register this iPhone to approve AI agents' requests"])
         #expect(source.registerCalls.isEmpty)
         #expect(signer.publicKey() == nil)
         #expect(store.record(for: base) == nil)

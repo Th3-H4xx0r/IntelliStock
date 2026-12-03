@@ -13,11 +13,8 @@ struct SettingsView: View {
     @State private var actionBusy = false
     @State private var toast: Toast?
     @State private var licensesOpen = false
-    /// Security › MCP (Jarvis): built on first appearance.
+    /// Security › MCP server's status line: built on first appearance.
     @State private var mcp: McpSettingsModel?
-    @State private var mcpPrompt: McpPrompt?
-    @State private var mcpConfirm: ConfirmRequest?
-    @State private var mcpConfirmRunning = false
 
     var body: some View {
         let lock = services.lock
@@ -73,24 +70,13 @@ struct SettingsView: View {
                 }
 
                 NavigationLink(value: Route.approvalDevices) {
-                    SettingsRow(icon: "verified_user", tile: "checkmark.shield", title: "Jarvis approvals",
-                                subtitle: "Approve agent actions with Face ID on this iPhone") { EmptyView() }
+                    SettingsRow(icon: "verified_user", tile: "checkmark.shield", title: "Agent approvals",
+                                subtitle: "Approve AI agents' actions with Face ID") { EmptyView() }
                 }
 
-                if let mcp {
-                    McpSettingsRow(model: mcp, prompt: $mcpPrompt, confirm: $mcpConfirm, toast: $toast)
+                NavigationLink(value: Route.mcpServer) {
+                    SettingsRow(icon: "hub", tile: "server.rack", title: "MCP server", subtitle: mcpSubtitle) { EmptyView() }
                 }
-            }
-
-            // The MCP row's disclosure: its settings, status and actions.
-            if let mcp, mcp.expanded {
-                McpSettingsSections(
-                    model: mcp,
-                    thisDeviceId: services.approvalDeviceStore.record(for: services.apiClient.baseURL)?.deviceId,
-                    prompt: $mcpPrompt,
-                    confirm: $mcpConfirm,
-                    toast: $toast
-                )
             }
 
             DSSection("Preferences") {
@@ -195,21 +181,6 @@ struct SettingsView: View {
         .confirmAlert($confirm, isRunning: $actionBusy)
         .toast($toast)
         .sheet(isPresented: $licensesOpen) { SettingsLicensesSheet() }
-        .confirmAlert($mcpConfirm, isRunning: $mcpConfirmRunning)
-        .sheet(item: $mcpPrompt) { prompt in
-            if let mcp {
-                McpPasswordSheet(prompt: prompt, model: mcp, username: services.session.username) { message in
-                    toast = Toast(message, style: .success)
-                }
-            }
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("Done") { formEndEditing() }
-            }
-        }
         .task {
             biometricsAvailable = await services.biometrics.canCheck()
         }
@@ -219,10 +190,23 @@ struct SettingsView: View {
         .task(id: mcp == nil) {
             await mcp?.load()
         }
-        .onDisappear { mcp?.stopFollowUp() }
+        .onAppear {
+            // Back from the MCP server screen: show what changed there.
+            if let mcp, mcp.settings.value != nil { Task { await mcp.refresh() } }
+        }
     }
 
-    /// The MCP settings, with the approval devices from the Jarvis approvals screen's model.
+    /// The MCP server row's line: "Off", "On · reachable · 2 apps signed in".
+    private var mcpSubtitle: String {
+        guard let mcp else { return "Let AI apps use IntelliStock" }
+        switch mcp.settings {
+        case .loading: return "Let AI apps use IntelliStock"
+        case .failed(let error): return mcpSettingsErrorText(error)
+        case .loaded(let s): return mcpStatusLine(s)
+        }
+    }
+
+    /// The MCP settings model, read only for the row's status line.
     private func makeMcpModel() -> McpSettingsModel {
         let services = services
         return McpSettingsModel(

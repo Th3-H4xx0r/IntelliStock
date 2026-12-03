@@ -3,7 +3,7 @@ import Observation
 
 /// Shown when a route itself is missing (a 404 with no detail of the
 /// server's own): the server predates the approvals routes.
-nonisolated let kApprovalsNotOnServer = "This server doesn't have Jarvis approvals yet. Update the backend, then try again."
+nonisolated let kApprovalsNotOnServer = "This server doesn't have agent approvals yet. Update the backend, then try again."
 /// The server's 404 for an approval id it doesn't hold for this user:
 /// unknown, purged, or made for another account.
 nonisolated let kApprovalNotFound = "This request isn't on this server for the signed-in account."
@@ -43,7 +43,7 @@ nonisolated func approvalsErrorText(_ error: any Error) -> String {
     return routeMiss ? kApprovalsNotOnServer : api.message
 }
 
-/// Settings › Jarvis approvals: registers this iPhone as an approver, lists
+/// Settings › Agent approvals: registers this iPhone as an approver, lists
 /// the approver devices, and removes them.
 ///
 /// Registering makes a new key, proves it signs (Face ID, then a signature
@@ -53,7 +53,7 @@ nonisolated func approvalsErrorText(_ error: any Error) -> String {
 /// the device's signatures 10 minutes after it registers.
 @Observable
 final class ApprovalDevicesModel {
-    static let faceIDReason = "Register this iPhone to approve Jarvis's requests"
+    static let faceIDReason = "Register this iPhone to approve AI agents' requests"
 
     private(set) var devices: Loadable<[McpApprovalDevice]> = .loading
     private(set) var registering = false

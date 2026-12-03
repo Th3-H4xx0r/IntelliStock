@@ -12,7 +12,8 @@ from this origin, and submit forms to this origin or to one client's callback:
 Chrome applies form-action to the redirect that follows a form POST, and POST
 /login/totp answers with a 303 to that callback. A sign-in page names the
 callback origin of its own transaction (the client that started it, on the port
-it asked for); every other page names Jarvis's, as it always did.
+it asked for); every other page names the legacy built-in client's, when one is
+configured, else only this origin.
 
 A sign-in page also says which client is asking and where the sign-in goes back
 to (client_html), above the password and the second-factor forms, with a
@@ -83,12 +84,14 @@ def redirect_origin_of(redirect_uri: str) -> str:
 def security_headers(settings: Settings, *, redirect_origin: Optional[str] = None) -> Dict[str, str]:
     """The headers on every page, redirect and JSON answer of the sign-in and enrollment routes.
 
-    redirect_origin is the callback origin of the sign-in the response belongs to; Jarvis's without one.
+    redirect_origin is the callback origin of the sign-in the response belongs to; without one, the legacy
+    built-in client's, when there is one.
     """
+    targets = " ".join(item for item in ("'self'", redirect_origin or settings.redirect_origin) if item)
     return {
         "Content-Security-Policy": (
             "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
-            f"form-action 'self' {redirect_origin or settings.redirect_origin}; frame-ancestors 'none'; "
+            f"form-action {targets}; frame-ancestors 'none'; "
             "base-uri 'none'"
         ),
         "X-Frame-Options": "DENY",

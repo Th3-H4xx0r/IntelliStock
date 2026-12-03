@@ -15,12 +15,13 @@ struct McpSettingsRepositoryTests {
 
     @Test func putSendsOnlyTheChangeAndThePassword() async throws {
         let stub = DataStub(json: McpFixtures.fullText)
-        let change = McpSettingsChange(enabled: true, publicBase: .some("https://server7.tail1234.ts.net:8443"), jarvisCallbackPort: .some(8765))
+        let change = McpSettingsChange(enabled: true, publicBase: .some("https://server7.tail1234.ts.net:8443"))
         let s = try await McpSettingsRepository(client: stub.client).update(change, password: "pw")
         let r = try #require(stub.last)
         #expect(r.method == "PUT" && r.path == "/mcp/settings")
         #expect(r.value(forHTTPHeaderField: "Content-Type") == "application/json")
-        #expect(r.bodyBytes == #"{"enabled":true,"public_base":"https://server7.tail1234.ts.net:8443","jarvis_callback_port":8765,"password":"pw"}"#)
+        #expect(r.bodyBytes == #"{"enabled":true,"public_base":"https://server7.tail1234.ts.net:8443","password":"pw"}"#)
+        #expect(!r.bodyBytes.contains("jarvis"))
         #expect(s.enabled)
     }
 
@@ -68,8 +69,14 @@ struct McpSettingsRepositoryTests {
         _ = try await repo.revokeAllSessions(username: "pranav")
         #expect(stub.last?.bodyBytes == #"{"all":true,"username":"pranav"}"#)
 
+        // One app's sessions: its client id alone, no password.
+        _ = try await repo.revokeClientSessions("claude-code")
+        #expect(stub.last?.method == "POST" && stub.last?.path == "/mcp/settings/sessions/revoke")
+        #expect(stub.last?.bodyBytes == #"{"client_id":"claude-code"}"#)
+
         stub.respond(status: 202, json: "{}")
         #expect(try await repo.revokeSession("x") == nil)
+        #expect(try await repo.revokeClientSessions("x") == nil)
     }
 
     @Test func clearLockoutsSendsTheUsernameOrNull() async throws {
@@ -93,6 +100,16 @@ struct McpSettingsRepositoryTests {
         #expect(r.method == "POST" && r.path == "/mcp/settings/clients")
         #expect(r.value(forHTTPHeaderField: "Content-Type") == "application/json")
         #expect(r.bodyBytes == #"{"name":"Claude Code","client_id":"claude-code","redirect_uris":["http://localhost/callback"],"password":"pw"}"#)
+        #expect(s == McpFixtures.settings())
+    }
+
+    @Test func addPresetPostsOnlyTheKeyAndPassword() async throws {
+        let stub = DataStub(status: 201, json: McpFixtures.fullText)
+        let s = try await McpSettingsRepository(client: stub.client).addPreset(McpPresetClient(key: "codex"), password: "pw")
+        let r = try #require(stub.last)
+        #expect(r.method == "POST" && r.path == "/mcp/settings/clients")
+        #expect(r.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        #expect(r.bodyBytes == #"{"preset":"codex","password":"pw"}"#)
         #expect(s == McpFixtures.settings())
     }
 

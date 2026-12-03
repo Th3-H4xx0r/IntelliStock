@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// More › Approvals: the requests Jarvis made that wait for the operator
+/// More › Approvals: the requests AI agents made that wait for the operator
 /// (live money, or something it can't undo), soonest expiry first with a
 /// live countdown, then the recent ones. Polls every 15 s; pull to refresh.
 /// A request opens its detail, where it is approved or denied.
@@ -12,7 +12,7 @@ struct ApprovalsView: View {
     /// the prompt.
     @State private var registered = true
 
-    static let subtitle = "Requests from Jarvis that wait for you"
+    static let subtitle = "Requests from AI agents that wait for you"
 
     var body: some View {
         Group {
@@ -78,7 +78,7 @@ struct ApprovalsView: View {
 
                 DSSection("Waiting for you") {
                     if state.waiting.isEmpty {
-                        EmptyState(title: "Nothing waiting", subtitle: "Jarvis's live-money and can't-undo requests show up here.")
+                        EmptyState(title: "Nothing waiting", subtitle: "AI agents' live-money and can't-undo requests show up here.")
                     } else {
                         ForEach(state.waiting) { approval in
                             NavigationLink(value: Route.approval(approval.id)) {

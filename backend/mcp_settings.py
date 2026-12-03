@@ -10,9 +10,8 @@ human-only routes in api/mcp_settings_routes.py:
   deployment configured by environment keeps working untouched until someone
   saves a value in the app, which then wins.
 - row "status": the MCP container's last report (POST /internal/mcp/sync).
-- row "clients": the OAuth client registry besides Jarvis (see "the client
-  registry" below), with its own revision, so a registry change never races a
-  settings save.
+- row "clients": the OAuth client registry (see "the client registry" below),
+  with its own revision, so a registry change never races a settings save.
 
 McpAdminCommands holds what the operator asked the MCP container to do
 (enroll, revoke sessions, clear lockouts). The container owns that state in its
@@ -32,10 +31,16 @@ value, which could turn back on something the operator turned off.
 The sign-in rules are imported from mcp_server.config, the module the MCP
 container validates its own settings with, so both apply the same code.
 
-The client registry. Jarvis stays the client the sign-in settings build, and
-the view lists it first. Every other client is a registry entry: name, client
-id, 1 to 5 redirect URIs (loopback ones match any port at sign-in, RFC 8252;
-https ones match exactly), enabled, and status "approved" or "pending". The
+The client registry. Every client is a registry entry: name, client id, 1 to 5
+redirect URIs (loopback ones match any port at sign-in, RFC 8252; https ones
+match exactly), enabled, status "approved" or "pending", and the platform
+preset it came from (mcp_client_presets), if any. The legacy built-in client
+(MCP_JARVIS_CLIENT_ID and MCP_JARVIS_REDIRECT_URI, or the jarvis_* fields saved
+in the app) is no longer special: read_registry() seeds it into the registry
+once, with the same client id and redirect URI so its sessions carry on, and
+marks the row migrated; from then on every sync answer says "registry_only" and
+the MCP container stops using its built-in client. The jarvis_* keys stay in
+the view, deprecated, for app builds that still read them. The
 operator adds clients in the app (approved at once, with the password); a
 client that registered itself (RFC 7591, only while dcr_enabled is on, which it
 is not by default) arrives through the container's report as "pending" and
@@ -64,6 +69,7 @@ from datetime import datetime, timezone
 
 from db import store
 from db.store import P
+import mcp_client_presets as presets
 from mcp_policy import McpConfig, iso_utc, parse_iso_utc, utc_now
 from mcp_server import config as signin
 
@@ -94,13 +100,13 @@ RECENT_COMMANDS = 20
 RESULT_MAX_CHARS = 200
 ENROLL_TOKEN_PREFIX = "mcpen_"   # mcp_server.admin.ENROLL_TOKEN_PREFIX
 COMMAND_KINDS = ("enroll", "revoke_session", "revoke_all", "clear_lockout", "revoke_client")
-MAX_CLIENTS = 50              # registry entries besides Jarvis
+MAX_CLIENTS = 50              # registry entries the operator may add
 MAX_PENDING_CLIENTS = 10      # self-registered clients waiting for approval (mcp_server.clients.MAX_PENDING)
-JARVIS_NAME = "Jarvis"
-CLIENT_PRESETS = (
-    {"key": "claude-code", "name": "Claude Code", "client_id": "claude-code",
-     "redirect_uris": ["http://localhost/callback"]},
-)
+JARVIS_NAME = "Jarvis"        # the legacy built-in client's name, and the name of its registry entry
+MIGRATED_FIELD = "builtin_migrated"   # on the clients row: the legacy built-in client is in the registry
+LEGACY_FIELDS = ("jarvis_client_id", "jarvis_callback_port")
+LEGACY_MOVED = ("The client id and callback port are now set on the app itself, under Connected apps; "
+                "this server no longer has a built-in client")
 
 SECRETS_DIR_ENV = "MCP_SECRETS_DIR"
 SERVICE_TOKEN_FILE = "service_token"
@@ -493,15 +499,16 @@ def _check_public_base(value: object, errors: list[str]) -> str | None:
 
 
 def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = None, *,
-                registry_ids: Sequence[str] = ()) -> Plan:
+                registry_ids: Sequence[str] = (), migrated: bool = False) -> Plan:
     """Validate a PUT /mcp/settings body against the saved row; SettingsInvalid listing every problem.
 
     Only the fields present in body change. None clears a field (the
     environment's value applies again); for the chatbot expiry None and 0 both
     mean "never expire". The password is required when MCP goes from off to on,
     dynamic client registration goes from off to on, or a sign-in setting in
-    force changes. Jarvis's client id may not be one a registry client has
-    (registry_ids).
+    force changes. The legacy built-in client's id may not be one a registry client has
+    (registry_ids). Once that client is in the registry (migrated), its jarvis_* fields
+    can no longer be changed here.
     """
     env = os.environ if env is None else env
     errors: list[str] = []
@@ -519,20 +526,22 @@ def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = 
         value = _check_public_base(body["public_base"], errors)
         if len(errors) == before:
             changes["public_base"] = value
-    if "jarvis_client_id" in body:
+    if migrated and any(name in body for name in LEGACY_FIELDS):
+        errors.append(LEGACY_MOVED)
+    elif "jarvis_client_id" in body:
         value = body["jarvis_client_id"]
         if value is None or (isinstance(value, str) and signin.valid_client_id(value.strip())):
             changes["jarvis_client_id"] = value.strip() if isinstance(value, str) else None
         else:
             errors.append("Client id must be 1-64 characters from A-Z a-z 0-9 . _ -")
-    if "jarvis_callback_port" in body:
+    if not migrated and "jarvis_callback_port" in body:
         value = body["jarvis_callback_port"]
         try:
             if value is not None:
                 signin.redirect_uri_for(value)
             changes["jarvis_callback_port"] = value
         except ValueError:
-            errors.append("Jarvis callback port must be a whole number from 10 to 65535")
+            errors.append("The callback port must be a whole number from 10 to 65535")
     if "extra_allowed_hosts" in body:
         value = body["extra_allowed_hosts"]
         if value is None:
@@ -562,18 +571,20 @@ def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = 
     new_stored.update(changes)
     after = effective(new_stored, env)
     if after.enabled:
-        if after.public_base is None or after.jarvis_callback_port is None:
-            errors.append("Set the public address and the Jarvis callback port before turning MCP on")
+        if after.public_base is None:
+            errors.append("Set the public address before turning MCP on")
         host = signin.public_base_host(after.public_base) if after.public_base else None
         if after.public_base is not None and host is None:
             errors.append("The public address in force is not valid: set it here")
         elif host is not None and (after.rp_id is None or signin.rp_id_problem(after.rp_id, host) is not None):
             errors.append("The passkey host (MCP_RP_ID) does not match the public address: save the public "
                           "address here to derive it")
+        # The legacy built-in client's settings, when the server still has them, must be valid: the MCP
+        # container refuses to start on an invalid one.
         if after.jarvis_callback_port is None and after.jarvis_redirect_uri is not None:
-            errors.append("The Jarvis callback in force is not valid: set the callback port here")
+            errors.append("MCP_JARVIS_REDIRECT_URI on the server is not valid: fix or remove it")
         if not signin.valid_client_id(after.jarvis_client_id):
-            errors.append("The client id in force is not valid: set it here")
+            errors.append("MCP_JARVIS_CLIENT_ID on the server is not valid: fix or remove it")
         if not all(signin.valid_extra_host(item) for item in after.extra_allowed_hosts):
             errors.append("The extra allowed hosts in force are not valid: set them here")
     if after.jarvis_client_id != before.jarvis_client_id and after.jarvis_client_id in registry_ids:
@@ -633,10 +644,13 @@ def read_clients() -> tuple[list[dict], str | None]:
     return clients, rev
 
 
-def save_clients(clients: Sequence[Mapping], rev: str | None, *, user: Mapping | None) -> None:
-    """Write the registry over the revision it was read at; SettingsConflict when another save came first."""
+def save_clients(clients: Sequence[Mapping], rev: str | None, *, user: Mapping | None,
+                 migrated: bool = False) -> str:
+    """Write the registry over the revision it was read at; the new revision. SettingsConflict when another save
+    came first. migrated: the legacy built-in client is in the registry (read_registry)."""
+    new_rev = uuid.uuid4().hex
     doc = {"id": CLIENTS_ID, "clients": [dict(item) for item in clients], "updated_at": iso_utc(utc_now()),
-           "updated_by": (user or {}).get("username"), "rev": uuid.uuid4().hex}
+           "updated_by": (user or {}).get("username"), "rev": new_rev, MIGRATED_FIELD: bool(migrated)}
     if store.get(SETTINGS_TABLE, CLIENTS_ID) is None:
         try:
             store.insert(SETTINGS_TABLE, {"id": CLIENTS_ID})
@@ -645,6 +659,62 @@ def save_clients(clients: Sequence[Mapping], rev: str | None, *, user: Mapping |
     when = P.field("rev").is_null() if rev is None else P.field("rev").eq(rev)
     if store.replace_if(SETTINGS_TABLE, CLIENTS_ID, when=when, doc=doc) is None:
         raise SettingsConflict()
+    return new_rev
+
+
+def _legacy_entry(eff: Effective, clients: Sequence[Mapping]) -> dict | None | bool:
+    """The registry entry the legacy built-in client becomes: None when there is nothing to add (no callback set,
+    or the registry has its id already), False when it cannot be one (an id or redirect URI the registry refuses)."""
+    if eff.jarvis_redirect_uri is None:
+        return None
+    uri = signin.canonical_redirect_uri(eff.jarvis_redirect_uri)
+    if uri is None or not signin.valid_registry_client_id(eff.jarvis_client_id):
+        return False
+    if any(item.get("client_id") == eff.jarvis_client_id for item in clients):
+        return None
+    now = iso_utc(utc_now())
+    return {"client_id": eff.jarvis_client_id, "name": JARVIS_NAME, "redirect_uris": [uri], "enabled": True,
+            "status": "approved", "origin": "migrated", "preset": "jarvis", "created_at": now, "created_by": None,
+            "approved_at": now, "approved_by": None}
+
+
+def read_registry(eff: Effective | None = None, env: Mapping[str, str] | None = None
+                  ) -> tuple[list[dict], str | None, bool]:
+    """(the registry's clients, its revision, migrated), seeding the legacy built-in client into it once.
+
+    The seed keeps that client's id and exact redirect URI, approved and on, so
+    its refresh tokens and sessions carry on. migrated False means the seed
+    could not be made (the store refused it, or the legacy id or callback is one
+    the registry refuses): the MCP container then keeps the built-in client.
+    SettingsUnavailable when the row cannot be read.
+    """
+    for _attempt in range(3):
+        try:
+            doc = store.get(SETTINGS_TABLE, CLIENTS_ID)
+        except Exception as exc:
+            raise SettingsUnavailable(type(exc).__name__) from None
+        doc = doc if isinstance(doc, Mapping) else {}
+        clients = [dict(item) for item in (doc.get("clients") or []) if isinstance(item, Mapping)]
+        rev = doc.get("rev") if isinstance(doc.get("rev"), str) else None
+        if doc.get(MIGRATED_FIELD) is True:
+            return clients, rev, True
+        if eff is None:
+            eff = effective(read_stored(), env)
+        entry = _legacy_entry(eff, clients)
+        if entry is False:
+            return clients, rev, False
+        seeded = [*clients, entry] if entry else clients
+        try:
+            new_rev = save_clients(seeded, rev, user=None, migrated=True)
+        except SettingsConflict:
+            continue
+        except Exception as exc:
+            _log.warning("mcp clients: the legacy client was not moved into the registry (%s)", type(exc).__name__)
+            return clients, rev, False
+        if entry:
+            _log.info("mcp clients: moved the built-in client %s into the registry", entry["client_id"])
+        return seeded, new_rev, True
+    return clients, rev, False
 
 
 def _redirect_uris(value: object, errors: list[str]) -> list[str] | None:
@@ -668,18 +738,36 @@ def _client_name(value: object, errors: list[str]) -> str | None:
 
 
 def plan_client_create(body: Mapping, clients: Sequence[Mapping], eff: Effective, *,
-                       user: Mapping | None = None) -> dict:
-    """The registry entry a POST /mcp/settings/clients body makes (approved and enabled); SettingsInvalid."""
+                       user: Mapping | None = None, migrated: bool = True) -> dict:
+    """The registry entry a POST /mcp/settings/clients body makes (approved and enabled); SettingsInvalid.
+
+    {"preset": key} adds that platform's client (mcp_client_presets): its name,
+    client id and redirect URIs, unless the body gives its own. Until the legacy
+    built-in client is in the registry (migrated False), its id stays taken.
+    """
     errors: list[str] = []
-    unknown = sorted(str(key) for key in body if key not in ("name", "client_id", "redirect_uris"))
+    unknown = sorted(str(key) for key in body if key not in ("name", "client_id", "redirect_uris", "preset"))
     if unknown:
         errors.append("Unknown fields: " + ", ".join(unknown[:10]))
+    preset = None
+    if "preset" in body:
+        preset = presets.get(body["preset"])
+        if preset is None or not presets.registerable(preset):
+            errors.append("Unknown app preset" if preset is None else f"{preset['name']} is added by hand")
+            preset = None
+        elif presets.client_for(preset, clients) is not None:
+            errors.append(f"{preset['name']} is already connected")
+            preset = None
+        else:
+            body = {"name": preset["name"], "client_id": preset["client_id"],
+                    "redirect_uris": list(preset["redirect_uris"]), **body}
     name = _client_name(body.get("name"), errors)
     client_id = body.get("client_id")
     client_id = client_id.strip() if isinstance(client_id, str) else client_id
     if not signin.valid_registry_client_id(client_id):
         errors.append("Client id must be 1-64 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit")
-    elif client_id == eff.jarvis_client_id or any(item.get("client_id") == client_id for item in clients):
+    elif ((not migrated and client_id == eff.jarvis_client_id)
+          or any(item.get("client_id") == client_id for item in clients)):
         errors.append("Another MCP client already has that client id")
     uris = _redirect_uris(body.get("redirect_uris"), errors)
     if len(clients) >= MAX_CLIENTS:
@@ -688,9 +776,12 @@ def plan_client_create(body: Mapping, clients: Sequence[Mapping], eff: Effective
         raise SettingsInvalid(errors)
     now = iso_utc(utc_now())
     username = (user or {}).get("username")
-    return {"client_id": client_id, "name": name, "redirect_uris": uris, "enabled": True, "status": "approved",
-            "origin": "operator", "created_at": now, "created_by": username, "approved_at": now,
-            "approved_by": username}
+    entry = {"client_id": client_id, "name": name, "redirect_uris": uris, "enabled": True, "status": "approved",
+             "origin": "operator", "created_at": now, "created_by": username, "approved_at": now,
+             "approved_by": username}
+    if preset is not None:
+        entry["preset"] = preset["key"]
+    return entry
 
 
 @dataclass(frozen=True)
@@ -776,7 +867,7 @@ def ingest_registrations(items: object, eff: Effective) -> tuple[list[str], list
     if not eff.dcr_enabled:
         return received, []
     for _attempt in range(3):
-        clients, rev = read_clients()
+        clients, rev, migrated = read_registry(eff)
         known = {item.get("client_id") for item in clients} | {eff.jarvis_client_id}
         waiting = sum(1 for item in clients if item.get("status") == "pending")
         added = []
@@ -800,7 +891,7 @@ def ingest_registrations(items: object, eff: Effective) -> tuple[list[str], list
         if not added:
             return received, []
         try:
-            save_clients([*clients, *added], rev, user=None)
+            save_clients([*clients, *added], rev, user=None, migrated=migrated)
         except SettingsConflict:
             continue
         return received, added
@@ -827,8 +918,12 @@ def add_command(client_id: str, redirect_uris: Sequence[str], public_base: str |
     return None
 
 
-def client_views(clients: Sequence[Mapping], eff: Effective, status: Mapping) -> list[dict]:
-    """The registry as the apps show it: Jarvis first, then each client with its last use and sessions."""
+def client_views(clients: Sequence[Mapping], eff: Effective, status: Mapping, *, migrated: bool = True) -> list[dict]:
+    """The registry as the apps show it: each client with its last use, sessions, platform and setup steps.
+
+    Until the legacy built-in client is in the registry (migrated False) it is
+    listed first, read-only, as it always was.
+    """
     last_used = status.get("client_last_used") if isinstance(status.get("client_last_used"), Mapping) else {}
     sessions: dict = {}
     for item in status.get("sessions") or []:
@@ -837,11 +932,14 @@ def client_views(clients: Sequence[Mapping], eff: Effective, status: Mapping) ->
     jarvis = {"client_id": eff.jarvis_client_id, "name": JARVIS_NAME,
               "redirect_uris": [eff.jarvis_redirect_uri] if eff.jarvis_redirect_uri else [], "enabled": True,
               "status": "approved", "origin": "builtin", "builtin": True, "loopback_any_port": False,
-              "created_at": None, "created_by": None, "approved_at": None, "approved_by": None}
+              "preset": "jarvis", "created_at": None, "created_by": None, "approved_at": None, "approved_by": None}
+    mcp_url = f"{eff.public_base}/mcp" if eff.public_base else None
+    reach = presets.address_reach(eff.public_base)
     out = []
-    for item in [jarvis, *clients]:
+    for item in ([] if migrated else [jarvis]) + list(clients):
         uris = list(item.get("redirect_uris") or [])
         builtin = item is jarvis
+        preset = presets.preset_of(item)
         out.append({
             "client_id": item.get("client_id"), "name": item.get("name"), "redirect_uris": uris,
             "enabled": item.get("enabled") is True, "status": item.get("status"),
@@ -852,8 +950,21 @@ def client_views(clients: Sequence[Mapping], eff: Effective, status: Mapping) ->
             "last_used_at": last_used.get(item.get("client_id")),
             "active_sessions": sessions.get(item.get("client_id"), 0),
             "add_command": None if builtin else add_command(item.get("client_id"), uris, eff.public_base),
+            "preset": None if preset is None else preset["key"],
+            "logo": None if preset is None else preset["logo"],
+            "monogram": preset["monogram"] if preset is not None else _monogram(item.get("name")),
+            "setup_steps": [] if preset is None else presets.render_steps(
+                preset, client_id=item.get("client_id"), redirect_uris=uris, mcp_url=mcp_url, reach=reach),
         })
     return out
+
+
+def _monogram(name: object) -> str:
+    """One or two letters for a client without a platform logo."""
+    words = [word for word in re.split(r"[^A-Za-z0-9]+", str(name or "")) if word]
+    if not words:
+        return "?"
+    return (words[0][0] + (words[1][0] if len(words) > 1 else "")).upper()
 
 
 # -- commands for the MCP container -------------------------------------------------
@@ -1084,23 +1195,30 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
         commands = recent_commands()
     except Exception:
         commands = []
-    clients = client_views(read_clients()[0], eff, status)
+    registry, _rev, migrated = read_registry(eff, env)
+    clients = client_views(registry, eff, status, migrated=migrated)
     names = {item["client_id"]: item["name"] for item in clients}
     sessions = [{**item, "client_name": names.get(item.get("client_id"))} for item in status.get("sessions") or []
                 if isinstance(item, Mapping)]
+    mcp_url = f"{eff.public_base}/mcp" if eff.public_base else None
     return {
         "enabled": eff.enabled,
         "public_base": eff.public_base,
+        "public_reach": presets.address_reach(eff.public_base),
         "rp_id": eff.rp_id,
+        # Deprecated: the legacy built-in client's settings, kept for app builds that still read them. That client
+        # is now an entry of "clients" (registry_migrated), and these can no longer be changed.
         "jarvis_client_id": eff.jarvis_client_id,
         "jarvis_callback_port": eff.jarvis_callback_port,
         "jarvis_redirect_uri": eff.jarvis_redirect_uri,
+        "registry_migrated": migrated,
         "extra_allowed_hosts": list(eff.extra_allowed_hosts),
         "chatbot_approval_ttl_min": eff.chatbot_approval_ttl_min,
         "dcr_enabled": eff.dcr_enabled,
-        "mcp_url": f"{eff.public_base}/mcp" if eff.public_base else None,
+        "mcp_url": mcp_url,
         "clients": clients,
-        "client_presets": [dict(preset, redirect_uris=list(preset["redirect_uris"])) for preset in CLIENT_PRESETS],
+        "client_presets": presets.views(registry, public_base=eff.public_base, mcp_url=mcp_url,
+                                        dcr_enabled=eff.dcr_enabled),
         "sources": dict(eff.sources),
         "secrets": secret_sources(env),
         "status": {

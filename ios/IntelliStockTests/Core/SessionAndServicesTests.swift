@@ -557,7 +557,7 @@ struct RoutePathTests {
         .strategy("s1"), .brokerages, .crypto, .cryptoInstance("c1"), .search,
         .stock(StockRoute(symbol: "BRK/B")), .agentRuns, .nexus, .learning, .analysis(nil), .analysis("BRK/B"),
         .models, .tokenUsage,
-        .settings, .notificationSettings, .connect, .onboarding,
+        .settings, .notificationSettings, .approvalDevices, .mcpServer, .connect, .onboarding,
     ])
     func pathRoundTrips(route: Route) {
         #expect(Route(path: route.path) == route)

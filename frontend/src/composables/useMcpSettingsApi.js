@@ -1,5 +1,4 @@
-// Requests for the MCP (Jarvis) settings row (components/mcp/McpSettingsCard.vue)
-// and its clients (components/mcp/McpClientsSection.vue).
+// Requests for the MCP server page (components/mcp/McpSettingsCard.vue and its sections).
 // Every call returns { ok, status, body, retryAfter } (status 0 when the server
 // can't be reached; retryAfter is the Retry-After header, for a 429) so the
 // card can tell a wrong password (403) from a rate limit (429) or a rejected
@@ -66,7 +65,7 @@ export function createEnrollmentLink(username, password) {
   return request('POST', '/mcp/settings/enrollment-link', { username, password })
 }
 
-/** POST /mcp/settings/sessions/revoke with { session_id } or { all: true } → 202 { command }. */
+/** POST /mcp/settings/sessions/revoke with { session_id }, { client_id } or { all: true } → 202 { command }. */
 export function revokeMcpSessions(body) {
   return request('POST', '/mcp/settings/sessions/revoke', body)
 }

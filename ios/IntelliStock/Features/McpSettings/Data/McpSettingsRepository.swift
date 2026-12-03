@@ -1,6 +1,6 @@
 import Foundation
 
-/// The `/mcp/settings` routes, as the MCP settings in Settings use them.
+/// The `/mcp/settings` routes, as Settings › MCP server uses them.
 nonisolated protocol McpSettingsSource: Sendable {
     func settings() async throws -> McpSettings
     func update(_ change: McpSettingsChange, password: String?) async throws -> McpSettings
@@ -8,9 +8,13 @@ nonisolated protocol McpSettingsSource: Sendable {
     func revokeSession(_ sessionId: String) async throws -> McpCommand?
     /// Every session, or every session of `username`.
     func revokeAllSessions(username: String?) async throws -> McpCommand?
+    /// Every session of one app.
+    func revokeClientSessions(_ clientId: String) async throws -> McpCommand?
     /// One user's lockout, or (`username` nil) every lockout, the global one too.
     func clearLockouts(username: String?, password: String) async throws -> McpCommand?
     func addClient(_ client: McpNewClient, password: String) async throws -> McpSettings
+    /// Adds a platform card's app; the server fills in its name, id and redirect URIs.
+    func addPreset(_ preset: McpPresetClient, password: String) async throws -> McpSettings
     func updateClient(_ clientId: String, _ change: McpClientChange, password: String?) async throws -> McpSettings
     func removeClient(_ clientId: String) async throws -> McpSettings
 }
@@ -57,6 +61,12 @@ nonisolated struct McpSettingsRepository: McpSettingsSource {
         return Self.command(from: try await client.post("/mcp/settings/sessions/revoke", body: .object(JSONObject(pairs))))
     }
 
+    /// `POST /mcp/settings/sessions/revoke` `{"client_id"}` (202): every session of one app.
+    func revokeClientSessions(_ clientId: String) async throws -> McpCommand? {
+        let body = JSONObject([("client_id", .string(clientId))])
+        return Self.command(from: try await client.post("/mcp/settings/sessions/revoke", body: .object(body)))
+    }
+
     /// `POST /mcp/settings/lockouts/clear` `{"username", "password"}` (202).
     func clearLockouts(username: String?, password: String) async throws -> McpCommand? {
         let body = JSONObject([("username", JSON(username)), ("password", .string(password))])
@@ -67,6 +77,12 @@ nonisolated struct McpSettingsRepository: McpSettingsSource {
     /// Answers with the settings as `GET` does.
     func addClient(_ newClient: McpNewClient, password: String) async throws -> McpSettings {
         try Self.settings(from: try await client.post("/mcp/settings/clients", body: newClient.body(password: password)))
+    }
+
+    /// `POST /mcp/settings/clients` `{"preset", "password"}` (201): a platform
+    /// card's app, approved and on at once. Answers with the settings as `GET` does.
+    func addPreset(_ preset: McpPresetClient, password: String) async throws -> McpSettings {
+        try Self.settings(from: try await client.post("/mcp/settings/clients", body: preset.body(password: password)))
     }
 
     /// `PUT /mcp/settings/clients/{client_id}` with only the changed fields,

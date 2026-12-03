@@ -6,7 +6,7 @@ import Testing
 /// payload, held until the app attaches, and routed through the deep-link gate.
 struct ApprovalPushTests {
     @Test func findsTheApprovalIdOnlyOnApprovalPushes() {
-        let aps: [String: Any] = ["alert": ["title": "Jarvis wants to act", "body": "BUY 10 TQQQ on alpaca-main — LIVE"]]
+        let aps: [String: Any] = ["alert": ["title": "An AI agent wants to act", "body": "BUY 10 TQQQ on alpaca-main — LIVE"]]
         #expect(ApprovalPush.approvalId(from: ["aps": aps, "category": "MCP_APPROVAL", "approval_id": "ap_7f3c"]) == "ap_7f3c")
         #expect(ApprovalPush.approvalId(from: ["aps": ["category": "MCP_APPROVAL"], "approval_id": "ap_7f3c"]) == "ap_7f3c")
         #expect(ApprovalPush.approvalId(from: ["category": "app_update", "approval_id": "ap_7f3c"]) == nil)

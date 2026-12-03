@@ -349,7 +349,7 @@ def test_malformed_id_is_404(monkeypatch):                         # GET /mcp/ap
 def test_push_payload(monkeypatch):
     sent = Mock(); monkeypatch.setattr(apns_sender, "send_to_user", sent)
     send_approval_push({"id": "a1", "user_id": "u-op", "summary": "s"})
-    sent.assert_called_once_with("u-op", title="Jarvis wants to act", body="s", category="MCP_APPROVAL", data={"approval_id": "a1"})
+    sent.assert_called_once_with("u-op", title="An AI agent wants to act", body="s", category="MCP_APPROVAL", data={"approval_id": "a1"})
 
 
 def test_push_failure_is_swallowed(monkeypatch):

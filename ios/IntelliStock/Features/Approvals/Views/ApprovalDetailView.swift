@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// One of Jarvis's requests: what it asks to do and what is at stake, the
+/// One of an AI agent's requests: what it asks to do and what is at stake, the
 /// exact parameters (checked against the server's fingerprint), the result
 /// once it ran, and Approve and Deny at the bottom.
 ///
@@ -204,7 +204,7 @@ struct ApprovalDetailView: View {
                 }
                 if gate.reason == kApprovalRegisterFirst {
                     NavigationLink(value: Route.approvalDevices) {
-                        Text("Open Jarvis approvals")
+                        Text("Open agent approvals")
                     }
                     .buttonStyle(.dsGhost)
                 }

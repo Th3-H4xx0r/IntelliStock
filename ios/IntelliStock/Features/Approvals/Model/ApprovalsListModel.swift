@@ -37,7 +37,7 @@ nonisolated func splitApprovals(_ rows: [McpApproval], now: Date) -> (waiting: [
     return (waiting.map(\.element), recent.map(\.element))
 }
 
-/// More › Approvals: Jarvis's recent requests, read as one page
+/// More › Approvals: AI agents' recent requests, read as one page
 /// (`GET /mcp/approvals?status=all&limit=50`) and polled every 15 s,
 /// pausing in the background.
 @Observable

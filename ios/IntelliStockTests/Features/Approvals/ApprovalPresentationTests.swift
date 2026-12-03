@@ -51,7 +51,7 @@ struct ApprovalPresentationTests {
         #expect(approvalParametersText(.object(JSONObject())) == "None")
     }
 
-    /// A value Jarvis chose can carry characters that draw nothing (zero-width,
+    /// A value the agent chose can carry characters that draw nothing (zero-width,
     /// Hangul filler), reorder the text around them (bidi overrides) or break
     /// the line (U+2028). The operator must see every one of them.
     @Test func hiddenAndReorderingCharactersAreSpelledOut() {

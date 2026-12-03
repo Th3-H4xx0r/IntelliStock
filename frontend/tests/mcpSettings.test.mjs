@@ -10,6 +10,8 @@ import {
   clientActions, clientChanges, clientDot, clientDraft, clientIssues, clientList, clientMeta, clientName, clientNeedsPassword,
   clientOffBody, clientOnBody, clientOnLabel, clientOriginLabel, clientStatusLabel, dcrBody, newClientBody, parseRedirectUris,
   redirectUriIssue, redirectUrisIssue, sessionClientName,
+  appsSignedIn, clientRevokeBody, presetAction, presetBadge, presetClientBody, presetForClient, presetList, setupSteps,
+  statusProblem, ttlBody, ttlFieldIssue, ttlLabel,
 } from '../src/utils/mcpSettings.js'
 
 const HASH_A = 'a'.repeat(12) + 'b'.repeat(52)
@@ -19,10 +21,13 @@ function payload(over = {}) {
   return {
     enabled: true,
     public_base: 'https://server7.tail1234.ts.net:8443',
+    public_reach: 'private',
     rp_id: 'server7.tail1234.ts.net',
+    // Deprecated: still sent for one release so older app builds keep working; ignored here.
     jarvis_client_id: 'jarvis',
     jarvis_callback_port: 8765,
     jarvis_redirect_uri: 'http://127.0.0.1:8765/callback',
+    registry_migrated: true,
     extra_allowed_hosts: ['server7:8443'],
     chatbot_approval_ttl_min: null,
     sources: {},
@@ -42,10 +47,14 @@ function withStatus(over) {
   return { ...p, status: { ...p.status, ...over } }
 }
 
-// ── Status line ──────────────────────────────────────────────────────────────
+// ── Header ───────────────────────────────────────────────────────────────────
 
-test('status line: on, one session, reachable', () => {
-  assert.equal(statusLine(payload()), 'On · 1 session · MCP server reachable')
+const SIGNED_IN = [{ id: 's1', client_id: 'jarvis' }, { id: 's2', client_id: 'claude-code' }, { id: 's3', client_id: 'claude-code' }]
+
+test('status line: on, reachable, and how many apps are signed in', () => {
+  assert.equal(statusLine(withStatus({ sessions: SIGNED_IN })), 'On · reachable · 2 apps signed in')
+  assert.equal(statusLine(withStatus({ sessions: SIGNED_IN.slice(0, 1) })), 'On · reachable · 1 app signed in')
+  assert.equal(statusLine(withStatus({ sessions: [] })), 'On · reachable · no apps signed in')
   assert.equal(statusDot(payload()), 'ui-dot-live')
 })
 
@@ -55,19 +64,30 @@ test('status line: off is just "Off", whatever the status says', () => {
   assert.equal(statusLine(null), '')
 })
 
-test('status line: sessions plural, restarting, unreachable, kill switch', () => {
-  assert.equal(statusLine(withStatus({ active_sessions: 2 })), 'On · 2 sessions · MCP server reachable')
-  assert.equal(statusLine(withStatus({ active_sessions: 0 })), 'On · 0 sessions · MCP server reachable')
-  assert.equal(statusLine(withStatus({ settings_applied: false })), 'On · 1 session · Restarting to apply')
+test('status line: restarting and unreachable; the dot follows', () => {
+  assert.equal(statusLine(withStatus({ settings_applied: false })), 'On · restarting to apply · no apps signed in')
   assert.equal(statusDot(withStatus({ settings_applied: false })), 'ui-dot-warn')
-  assert.equal(statusLine(withStatus({ mcp_reachable: false })), 'On · 1 session · MCP server not reachable')
+  assert.equal(statusLine(withStatus({ mcp_reachable: false })), 'On · not reachable · no apps signed in')
   assert.equal(statusDot(withStatus({ mcp_reachable: false })), 'ui-dot-error')
-  assert.equal(statusLine(withStatus({ kill_switch: true })), 'On · 1 session · Kill switch set · MCP server reachable')
   assert.equal(statusDot(withStatus({ kill_switch: true })), 'ui-dot-warn')
 })
 
-test('status line: an unknown session count is left out', () => {
-  assert.equal(statusLine(withStatus({ active_sessions: null })), 'On · MCP server reachable')
+test('apps signed in: distinct apps among the sessions, else the clients with sessions', () => {
+  assert.equal(appsSignedIn(withStatus({ sessions: SIGNED_IN })), 2)
+  const noList = { ...payload(), status: { ...payload().status, sessions: undefined }, clients: [{ client_id: 'a', active_sessions: 2 }, { client_id: 'b', active_sessions: 0 }] }
+  assert.equal(appsSignedIn(noList), 1)
+  assert.equal(appsSignedIn(null), 0)
+})
+
+test('the banner shows one problem, and nothing when all is well', () => {
+  assert.equal(statusProblem(payload()), null)
+  assert.equal(statusProblem(null), null)
+  // Off is not a problem; an unreachable server only is while it is on.
+  assert.equal(statusProblem(payload({ enabled: false, status: { ...payload().status, mcp_reachable: false } })), null)
+  assert.equal(statusProblem(withStatus({ mcp_reachable: false })).tone, 'error')
+  assert.equal(statusProblem(withStatus({ kill_switch: true })).tone, 'warn')
+  assert.deepEqual(statusProblem(withStatus({ configured: false, problems: ['No public address'] })), { tone: 'error', title: 'MCP server not configured', problems: ['No public address'] })
+  assert.deepEqual(statusProblem(payload({ secrets: { service_token: 'missing', totp_enc_key: 'env' } })).problems, ['service token'])
 })
 
 // ── Hashes and labels ────────────────────────────────────────────────────────
@@ -91,8 +111,9 @@ test('secrets show where they come from, never a value', () => {
   assert.equal(secretLabel('generated'), 'Generated by the server')
   assert.equal(secretLabel('missing'), 'Missing')
   assert.equal(secretLabel(undefined), 'Missing')
-  assert.equal(sourceLabel('env'), 'From the server environment')
-  assert.equal(sourceLabel('default'), 'Default')
+  // The environment hint is the only source shown, and only in Advanced.
+  assert.equal(sourceLabel('env'), 'Set in the server environment')
+  assert.equal(sourceLabel('default'), '')
   assert.equal(sourceLabel('app'), '')
 })
 
@@ -120,20 +141,14 @@ test('ago and waits', () => {
 
 // ── Draft, changes, password ────────────────────────────────────────────────
 
-test('draft from the payload: strings, hosts comma-joined, null expiry empty', () => {
+test('draft from the payload: the address and comma-joined hosts only (the deprecated jarvis_* keys are ignored)', () => {
   assert.deepEqual(settingsDraft(payload()), {
     public_base: 'https://server7.tail1234.ts.net:8443',
-    jarvis_callback_port: '8765',
-    jarvis_client_id: 'jarvis',
     extra_allowed_hosts: 'server7:8443',
-    chatbot_approval_ttl_min: '',
   })
-  const empty = settingsDraft(payload({ public_base: null, jarvis_callback_port: null, extra_allowed_hosts: [], chatbot_approval_ttl_min: 0 }))
-  assert.equal(empty.public_base, '')
-  assert.equal(empty.jarvis_callback_port, '')
-  assert.equal(empty.extra_allowed_hosts, '')
-  assert.equal(empty.chatbot_approval_ttl_min, '')
-  assert.equal(settingsDraft(payload({ chatbot_approval_ttl_min: 30 })).chatbot_approval_ttl_min, '30')
+  const empty = settingsDraft(payload({ public_base: null, extra_allowed_hosts: [] }))
+  assert.deepEqual(empty, { public_base: '', extra_allowed_hosts: '' })
+  assert.deepEqual(settingsDraft(null), { public_base: '', extra_allowed_hosts: '' })
 })
 
 test('hosts split on commas, spaces and newlines, without blanks or repeats', () => {
@@ -142,14 +157,9 @@ test('hosts split on commas, spaces and newlines, without blanks or repeats', ()
   assert.deepEqual(parseHosts(null), [])
 })
 
-test('draft values: empty address/port/client are null, empty hosts [], 0 expiry null', () => {
-  assert.deepEqual(draftValues({ public_base: ' ', jarvis_callback_port: '', jarvis_client_id: '', extra_allowed_hosts: '', chatbot_approval_ttl_min: '0' }), {
-    public_base: null, jarvis_callback_port: null, jarvis_client_id: null, extra_allowed_hosts: [], chatbot_approval_ttl_min: null,
-  })
-  const v = draftValues({ public_base: 'https://h', jarvis_callback_port: ' 8765 ', jarvis_client_id: ' j ', extra_allowed_hosts: 'x', chatbot_approval_ttl_min: '45' })
-  assert.equal(v.jarvis_callback_port, 8765)
-  assert.equal(v.jarvis_client_id, 'j')
-  assert.equal(v.chatbot_approval_ttl_min, 45)
+test('draft values: an empty address is null, empty hosts []', () => {
+  assert.deepEqual(draftValues({ public_base: ' ', extra_allowed_hosts: '' }), { public_base: null, extra_allowed_hosts: [] })
+  assert.deepEqual(draftValues({ public_base: ' https://h ', extra_allowed_hosts: 'x, y' }), { public_base: 'https://h', extra_allowed_hosts: ['x', 'y'] })
 })
 
 test('changes hold only what changed, as the PUT spells it', () => {
@@ -159,35 +169,34 @@ test('changes hold only what changed, as the PUT spells it', () => {
   assert.equal(settingsDirty({ ...saved }, null), false)
   // Re-spelling the same hosts is no change.
   assert.deepEqual(settingsChanges({ ...saved, extra_allowed_hosts: ' server7:8443 ,' }, saved), {})
-  assert.deepEqual(settingsChanges({ ...saved, jarvis_callback_port: '9000' }, saved), { jarvis_callback_port: 9000 })
   assert.deepEqual(settingsChanges({ ...saved, extra_allowed_hosts: '' }, saved), { extra_allowed_hosts: [] })
   assert.deepEqual(settingsChanges({ ...saved, extra_allowed_hosts: 'a, b' }, saved), { extra_allowed_hosts: ['a', 'b'] })
   assert.deepEqual(settingsChanges({ ...saved, public_base: '' }, saved, { public_base: 'app' }), { public_base: null })
-  assert.deepEqual(settingsChanges({ ...saved, chatbot_approval_ttl_min: '30' }, saved), { chatbot_approval_ttl_min: 30 })
-  // 0 and empty both mean "never": no change against a null expiry.
-  assert.deepEqual(settingsChanges({ ...saved, chatbot_approval_ttl_min: '0' }, saved), {})
+  // Keys the form no longer has are never sent.
+  assert.deepEqual(settingsChanges({ ...saved, jarvis_callback_port: '9000', chatbot_approval_ttl_min: '30' }, saved), {})
 })
 
-test('password: needed for turning on and for any restart field, not for the expiry alone or turning off', () => {
+test('password: needed for turning on and for any restart field, not for the expiry or turning off', () => {
   assert.equal(needsPassword({ chatbot_approval_ttl_min: 30 }), false)
   assert.equal(needsPassword({ chatbot_approval_ttl_min: null }), false)
   assert.equal(needsPassword({ enabled: false }), false)
   assert.equal(needsPassword({}), false)
   assert.equal(needsPassword(null), false)
   assert.equal(needsPassword({ enabled: true }), true)
-  for (const k of ['public_base', 'jarvis_callback_port', 'jarvis_client_id', 'extra_allowed_hosts']) {
+  for (const k of ['public_base', 'extra_allowed_hosts']) {
     assert.equal(needsPassword({ [k]: null }), true, k)
     assert.equal(needsPassword({ [k]: null, chatbot_approval_ttl_min: 5 }), true, k)
     assert.equal(restartsServer({ [k]: null }), true, k)
   }
   assert.equal(restartsServer({ chatbot_approval_ttl_min: 5 }), false)
   assert.equal(needsReenroll({ public_base: 'https://x' }), true)
-  assert.equal(needsReenroll({ jarvis_callback_port: 9000 }), false)
+  assert.equal(needsReenroll({ extra_allowed_hosts: [] }), false)
 })
 
 test('field checks mirror the contract', () => {
   const ok = settingsIssues(settingsDraft(payload()))
   assert.equal(hasIssues(ok), false)
+  assert.deepEqual(Object.keys(ok), ['public_base', 'extra_allowed_hosts'])
   const issue = (field, value) => settingsIssues({ ...settingsDraft(payload()), [field]: value })[field]
   assert.equal(issue('public_base', 'http://h'), 'Start with https://')
   assert.equal(issue('public_base', 'https://h/'), 'Host and port only, with no path, query or trailing slash')
@@ -197,45 +206,45 @@ test('field checks mirror the contract', () => {
   assert.equal(issue('public_base', 'https://h:443'), 'Leave out the default port :443')
   assert.equal(issue('public_base', 'https://'), 'Add the host name')
   assert.equal(issue('public_base', ''), '')
-  assert.equal(issue('jarvis_callback_port', '9'), 'A whole number from 10 to 65535')
-  assert.equal(issue('jarvis_callback_port', '65536'), 'A whole number from 10 to 65535')
-  assert.equal(issue('jarvis_callback_port', '80.5'), 'A whole number from 10 to 65535')
-  assert.equal(issue('jarvis_callback_port', '10'), '')
-  assert.equal(issue('jarvis_callback_port', ''), '')
-  assert.equal(issue('jarvis_client_id', 'jarvis local'), '1 to 64 letters, digits, dots, dashes or underscores')
-  assert.equal(issue('jarvis_client_id', 'x'.repeat(65)), '1 to 64 letters, digits, dots, dashes or underscores')
-  assert.equal(issue('jarvis_client_id', 'Jarvis_2.0-a'), '')
   assert.equal(issue('extra_allowed_hosts', 'https://a'), 'https://a: host or host:port only, with no https:// or path')
   assert.equal(issue('extra_allowed_hosts', 'ok:1, Bad'), 'Bad: use lowercase')
-  assert.equal(issue('chatbot_approval_ttl_min', '10081'), 'Whole minutes from 1 to 10080, or empty for never')
-  assert.equal(issue('chatbot_approval_ttl_min', '-1'), 'Whole minutes from 1 to 10080, or empty for never')
-  assert.equal(issue('chatbot_approval_ttl_min', '0'), '')
-  assert.equal(issue('chatbot_approval_ttl_min', '10080'), '')
+})
+
+test('approval expiry: words, field check and body (no password)', () => {
+  assert.equal(ttlLabel(null), 'Never')
+  assert.equal(ttlLabel(0), 'Never')
+  assert.equal(ttlLabel(45), '45 min')
+  assert.equal(ttlLabel(60), '1 h')
+  assert.equal(ttlLabel(90), '1 h 30 min')
+  assert.equal(ttlFieldIssue('10081'), 'Whole minutes from 1 to 10080, or empty for never')
+  assert.equal(ttlFieldIssue('-1'), 'Whole minutes from 1 to 10080, or empty for never')
+  assert.equal(ttlFieldIssue('1.5'), 'Whole minutes from 1 to 10080, or empty for never')
+  assert.equal(ttlFieldIssue('0'), '')
+  assert.equal(ttlFieldIssue(''), '')
+  assert.equal(ttlFieldIssue('10080'), '')
+  assert.deepEqual(ttlBody(' 30 '), { chatbot_approval_ttl_min: 30 })
+  assert.deepEqual(ttlBody('0'), { chatbot_approval_ttl_min: null })
+  assert.deepEqual(ttlBody(''), { chatbot_approval_ttl_min: null })
+  assert.equal(needsPassword(ttlBody('30')), false)
 })
 
 // ── Turning on and off ───────────────────────────────────────────────────────
 
-test('turning on asks for the address when either the address or the port is empty', () => {
+test('turning on asks for the address only when none is set; no callback port any more', () => {
   assert.equal(enableNeedsAddress(payload()), false)
   assert.equal(enableNeedsAddress(payload({ public_base: null })), true)
-  assert.equal(enableNeedsAddress(payload({ jarvis_callback_port: null })), true)
-  assert.deepEqual(enableIssues({ public_base: '', jarvis_callback_port: '' }), {
-    public_base: 'Enter the public address', jarvis_callback_port: 'Enter the callback port',
-  })
-  assert.deepEqual(enableIssues({ public_base: 'https://h', jarvis_callback_port: '8765' }), { public_base: '', jarvis_callback_port: '' })
+  assert.equal(enableNeedsAddress(payload({ jarvis_callback_port: null })), false)
+  assert.deepEqual(enableIssues({ public_base: '' }), { public_base: 'Enter the public address' })
+  assert.deepEqual(enableIssues({ public_base: 'http://h' }), { public_base: 'Start with https://' })
+  assert.deepEqual(enableIssues({ public_base: 'https://h' }), { public_base: '' })
 })
 
-test('the turn-on body carries the password, and the address and port only when they changed', () => {
+test('the turn-on body carries the password, and the address only when it changed', () => {
   assert.deepEqual(enableBody(payload(), null, 'pw'), { enabled: true, password: 'pw' })
-  const p = payload({ public_base: null })
-  assert.deepEqual(
-    enableBody(p, { public_base: 'https://h', jarvis_callback_port: '8765' }, 'pw'),
-    { enabled: true, public_base: 'https://h', password: 'pw' },
-  )
-  assert.deepEqual(
-    enableBody(payload({ public_base: null, jarvis_callback_port: null }), { public_base: 'https://h', jarvis_callback_port: '9000' }, 'pw'),
-    { enabled: true, public_base: 'https://h', jarvis_callback_port: 9000, password: 'pw' },
-  )
+  assert.deepEqual(enableBody(payload({ public_base: null }), { public_base: 'https://h' }, 'pw'), { enabled: true, public_base: 'https://h', password: 'pw' })
+  assert.deepEqual(enableBody(payload(), { public_base: 'https://server7.tail1234.ts.net:8443' }, 'pw'), { enabled: true, password: 'pw' })
+  // A stray port from an old form is never sent.
+  assert.equal('jarvis_callback_port' in enableBody(payload({ public_base: null }), { public_base: 'https://h', jarvis_callback_port: '9000' }, 'pw'), false)
   assert.deepEqual(disableBody(), { enabled: false })
   assert.equal(needsPassword(disableBody()), false)
 })
@@ -295,19 +304,17 @@ test('a command sent while MCP is off waits for the next turn-on, and says so', 
   assert.equal(commandStatusLabel('done', false), 'Done')
 })
 
-test('emptying a server-sourced address, port or client id is no change; an app value is cleared to null', () => {
+test('emptying a server-sourced address is no change; an app value is cleared to null', () => {
   const saved = settingsDraft(payload())
-  const env = { public_base: 'env', jarvis_callback_port: 'default', jarvis_client_id: 'default', extra_allowed_hosts: 'env' }
-  for (const k of ['public_base', 'jarvis_callback_port', 'jarvis_client_id']) {
-    const draft = { ...saved, [k]: '' }
-    assert.deepEqual(settingsChanges(draft, saved, env), {}, k)
-    assert.equal(needsPassword(settingsChanges(draft, saved, env)), false, k)
-    assert.equal(settingsDirty(draft, saved, env), false, k)
-    assert.equal(draftEdited(draft, saved), true, k)
-    assert.equal(keepsServerValue(k, draft, saved, env), true, k)
-    assert.deepEqual(settingsChanges(draft, saved, { [k]: 'app' }), { [k]: null }, k)
-    assert.equal(keepsServerValue(k, draft, saved, { [k]: 'app' }), false, k)
-  }
+  const env = { public_base: 'env', extra_allowed_hosts: 'env' }
+  const draft = { ...saved, public_base: '' }
+  assert.deepEqual(settingsChanges(draft, saved, env), {})
+  assert.equal(needsPassword(settingsChanges(draft, saved, env)), false)
+  assert.equal(settingsDirty(draft, saved, env), false)
+  assert.equal(draftEdited(draft, saved), true)
+  assert.equal(keepsServerValue('public_base', draft, saved, env), true)
+  assert.deepEqual(settingsChanges(draft, saved, { public_base: 'app' }), { public_base: null })
+  assert.equal(keepsServerValue('public_base', draft, saved, { public_base: 'app' }), false)
   // An emptied hosts field is [] (explicitly none) whatever its source.
   assert.deepEqual(settingsChanges({ ...saved, extra_allowed_hosts: '' }, saved, env), { extra_allowed_hosts: [] })
   assert.equal(keepsServerValue('extra_allowed_hosts', { ...saved, extra_allowed_hosts: '' }, saved, env), false)
@@ -324,15 +331,18 @@ test('emptying hosts that come from the server environment warns first', () => {
   assert.equal(hostsRemovalWarning(none, none, { extra_allowed_hosts: 'env' }), '')
 })
 
-test('"Use server value" is offered only for app-set sign-in fields, and sends null with the password', () => {
-  for (const k of ['public_base', 'jarvis_callback_port', 'jarvis_client_id', 'extra_allowed_hosts']) {
+test('"Use server value" is offered only for app-set address fields, and sends null with the password', () => {
+  for (const k of ['public_base', 'extra_allowed_hosts']) {
     assert.equal(canUseServerValue(k, { [k]: 'app' }), true, k)
     assert.equal(canUseServerValue(k, { [k]: 'env' }), false, k)
     assert.equal(canUseServerValue(k, { [k]: 'default' }), false, k)
     assert.deepEqual(useServerValueBody(k, 'pw'), { [k]: null, password: 'pw' })
     assert.equal(needsPassword({ [k]: null }), true, k)
   }
-  assert.equal(canUseServerValue('chatbot_approval_ttl_min', { chatbot_approval_ttl_min: 'app' }), false)
+  // The old per-Jarvis settings are no longer edited here.
+  for (const k of ['jarvis_callback_port', 'jarvis_client_id', 'chatbot_approval_ttl_min']) {
+    assert.equal(canUseServerValue(k, { [k]: 'app' }), false, k)
+  }
   assert.equal(canUseServerValue('public_base', undefined), false)
 })
 
@@ -431,6 +441,8 @@ test('not configured: a warning with at most 10 problems, only when configured i
 
 // ── Clients ──────────────────────────────────────────────────────────────────
 
+// A client set by the server environment (MCP_JARVIS_*), as an api that has
+// not moved it into the registry yet lists it.
 const JARVIS = {
   client_id: 'jarvis', name: 'Jarvis', redirect_uris: ['http://127.0.0.1:33418/callback'], enabled: true,
   status: 'approved', origin: 'builtin', builtin: true, loopback_any_port: false, created_by: null,
@@ -448,7 +460,7 @@ const PENDING = {
 }
 const PRESET = { key: 'claude-code', name: 'Claude Code', client_id: 'claude-code', redirect_uris: ['http://localhost/callback'] }
 
-test('client list keeps the server order, Jarvis first, and drops non-objects', () => {
+test('client list keeps the server order and drops non-objects', () => {
   assert.deepEqual(clientList({ clients: [JARVIS, null, CLAUDE, 'x'] }).map(c => c.client_id), ['jarvis', 'claude-code'])
   assert.deepEqual(clientList({}), [])
   assert.deepEqual(clientList(null), [])
@@ -471,15 +483,17 @@ test('client origin, name and the line under it', () => {
   assert.equal(clientOriginLabel(CLAUDE), 'Added by pranav')
   assert.equal(clientOriginLabel({ ...CLAUDE, created_by: null }), 'Added in the app')
   assert.equal(clientOriginLabel(PENDING), 'Registered itself')
-  assert.equal(clientMeta(JARVIS, now), 'Built in · 1 session · not used yet')
-  assert.equal(clientMeta({ ...CLAUDE, active_sessions: 2, last_used_at: '2026-12-02T16:57:00Z' }, now), 'Added by pranav · 2 sessions · used 3 min ago')
-  assert.equal(clientMeta({ ...PENDING, active_sessions: null }, now), 'Registered itself · not used yet')
+  // The row's line is last use, then sessions; where it came from lives in its sheet.
+  assert.equal(clientMeta(JARVIS, now), 'Not used yet · 1 session')
+  assert.equal(clientMeta({ ...CLAUDE, active_sessions: 2, last_used_at: '2026-12-02T16:57:00Z' }, now), 'Used 3 min ago · 2 sessions')
+  assert.equal(clientMeta({ ...CLAUDE, active_sessions: 0 }, now), 'Not used yet')
+  assert.equal(clientMeta({ ...PENDING, active_sessions: null }, now), 'Not used yet')
   assert.equal(clientName(CLAUDE), 'Claude Code')
   assert.equal(clientName({ client_id: 'x' }), 'x')
   assert.equal(clientName(null), 'Unnamed app')
 })
 
-test('Jarvis is read-only here; a waiting client is approved; others turn on or off', () => {
+test('a client set by the server environment is read-only here; a waiting client is approved; others turn on or off', () => {
   assert.deepEqual(clientActions(JARVIS), [])
   assert.deepEqual(clientActions(PENDING), ['approve', 'edit', 'remove'])
   assert.deepEqual(clientActions(CLAUDE), ['off', 'edit', 'remove'])
@@ -551,7 +565,8 @@ test('client form: name 1-80, a new unique client id that starts with a letter o
   assert.equal(clientIssues(form({ client_id: 'a'.repeat(65) }), clients).client_id, idRule)
   assert.equal(clientIssues(form({ client_id: 'a'.repeat(64) }), clients).client_id, '')
   assert.equal(clientIssues(form({ client_id: '9_App.v2-x' }), clients).client_id, '')
-  assert.equal(clientIssues(form({ client_id: 'jarvis' }), clients).client_id, 'Jarvis uses this client id')
+  assert.equal(clientIssues(form({ client_id: 'jarvis' }), clients).client_id, "The server's built-in client uses this client id")
+  assert.equal(clientIssues(form({ client_id: 'jarvis' }), [{ ...JARVIS, builtin: false, origin: 'migrated' }]).client_id, 'Another app uses this client id')
   assert.equal(clientIssues(form({ client_id: 'claude-code' }), clients).client_id, 'Another app uses this client id')
   // An edit can't change the client id, so it isn't checked.
   assert.equal(clientIssues(form({ client_id: 'claude-code' }), clients, { isNew: false }).client_id, '')
@@ -595,4 +610,52 @@ test('turning on "Let apps register themselves" needs the password; turning it o
   assert.equal(needsPassword({ dcr_enabled: true }), true)
   assert.equal(needsPassword({ dcr_enabled: false }), false)
   assert.equal(needsPassword(dcrBody(false)), false)
+})
+
+// ── Connect an app ───────────────────────────────────────────────────────────
+
+const PRESETS = [
+  { key: 'claude-code', name: 'Claude Code', client_id: 'claude-code', registration: 'client_id', registerable: true, available: true, connected: true, connected_client_id: 'claude-code', steps: [{ text: 'Add it:', code: 'claude mcp add …' }, { text: 'Sign in', code: null }] },
+  { key: 'codex', name: 'Codex CLI', client_id: 'codex', registration: 'client_id', registerable: true, available: true, connected: false, steps: [] },
+  { key: 'chatgpt', name: 'ChatGPT', client_id: 'chatgpt', registration: 'client_id', registerable: true, available: false, needs_public: true, unavailable_reason: 'Needs a public address.', connected: false },
+  { key: 'other', name: 'Other app', client_id: '', registration: 'manual', registerable: false, available: true, connected: false },
+  null, 'x', { name: 'no key' },
+]
+
+test('presets keep the server order and drop anything without a key', () => {
+  assert.deepEqual(presetList({ client_presets: PRESETS }).map(p => p.key), ['claude-code', 'codex', 'chatgpt', 'other'])
+  assert.deepEqual(presetList({}), [])
+})
+
+test('a preset card leads to its steps, a password step, or why it is not available', () => {
+  const [claude, codex, chatgpt, other] = presetList({ client_presets: PRESETS })
+  assert.equal(presetAction(claude), 'steps')
+  assert.equal(presetAction(codex), 'connect')
+  assert.equal(presetAction(chatgpt), 'unavailable')
+  assert.equal(presetAction(other), 'steps')
+  assert.equal(presetAction(null), 'unavailable')
+  assert.equal(presetBadge(claude), 'Connected')
+  assert.equal(presetBadge(codex), '')
+  assert.equal(presetBadge(chatgpt), 'Needs a public address')
+  assert.equal(presetBadge({ available: false }), 'Not available yet')
+})
+
+test('connecting a preset sends only its key and the password', () => {
+  assert.deepEqual(presetClientBody(PRESETS[1], 'pw'), { preset: 'codex', password: 'pw' })
+  assert.deepEqual(presetClientBody('jarvis', 'pw'), { preset: 'jarvis', password: 'pw' })
+  assert.equal(needsPassword(presetClientBody('codex', 'pw')), false) // the clients route asks for it itself
+})
+
+test('ending one app\'s sessions names the client only, with no password', () => {
+  assert.deepEqual(clientRevokeBody(CLAUDE), { client_id: 'claude-code' })
+})
+
+test('setup steps: text kept, empty code null, blank steps dropped; a client falls back to its preset', () => {
+  assert.deepEqual(setupSteps(PRESETS[0]), [{ text: 'Add it:', code: 'claude mcp add …' }, { text: 'Sign in', code: null }])
+  assert.deepEqual(setupSteps({ setup_steps: [{ text: ' Go ', code: '' }, { text: ' ' }, null] }), [{ text: 'Go', code: null }])
+  assert.deepEqual(setupSteps(null), [])
+  const presets = presetList({ client_presets: PRESETS })
+  assert.equal(presetForClient({ client_id: 'x', preset: 'codex' }, presets).key, 'codex')
+  assert.equal(presetForClient({ client_id: 'claude-code' }, presets).key, 'claude-code')
+  assert.equal(presetForClient({ client_id: 'nobody' }, presets), null)
 })

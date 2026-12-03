@@ -1,6 +1,6 @@
 <!-- frontend/src/components/mcp/McpPasswordDialog.vue
-     The password step for an MCP (Jarvis) settings action: turning MCP on,
-     saving the address, port, client id or hosts, creating an enrollment link,
+     The password step for an MCP server action: turning it on, connecting or
+     adding an app, saving the address or hosts, creating an enrollment link,
      clearing lockouts. Extra fields go in the default slot, above the password.
      The password lives only here: it is handed to the parent on submit and the
      field is cleared at once, so every request needs it typed again. A 403

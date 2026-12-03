@@ -81,7 +81,7 @@ const navGroups = [
     { label: 'Token usage',   icon: 'payments',      to: '/token-usage' },
     { label: 'Notifications', icon: 'notifications', to: '/notification-settings' },
     { label: 'Users',         icon: 'group',         to: '/users'       },
-    { label: 'MCP (Jarvis)',  icon: 'cable',         to: '/mcp'         },
+    { label: 'MCP server',    icon: 'cable',         to: '/mcp'         },
   ] },
 ]
 

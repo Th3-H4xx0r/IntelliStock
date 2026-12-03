@@ -38,6 +38,8 @@ TOTP_KEY = "A" * 43 + "="
 PUBLIC_BASE = "https://s7.tail.ts.net:8443"
 SETTINGS = "/mcp/settings"
 SYNC = "/internal/mcp/sync"
+PRESETS = "/mcp/settings/client-presets"
+LEGACY_REDIRECT = "http://127.0.0.1:33418/callback"
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +48,9 @@ def notify_mock(monkeypatch, store, tmp_path):
     seed_operator(store)
     store.insert("Users", {"id": "u-pw", "username": "pwuser", "password_hash": auth_utils.hash_password(PASSWORD),
                            "token_version": 0})
-    mcp_env(monkeypatch, MCP_ENABLED=None, MCP_SECRETS_DIR=str(tmp_path / "secrets"))
+    # As in production: the legacy built-in client is configured, so the registry seeds it on first read.
+    mcp_env(monkeypatch, MCP_ENABLED=None, MCP_SECRETS_DIR=str(tmp_path / "secrets"),
+            MCP_JARVIS_REDIRECT_URI=LEGACY_REDIRECT)
     auth_utils.reset_login_rate_limit()
     mcp_settings_routes.reset_limits()
     monkeypatch.setattr(apns_sender, "send_to_user", Mock())   # never reach APNs
@@ -74,8 +78,7 @@ def _audit(store, outcome=None):
 
 
 def _turn_on(api, human, **extra):
-    body = {"enabled": True, "public_base": PUBLIC_BASE, "jarvis_callback_port": 33418, "password": PASSWORD,
-            **extra}
+    body = {"enabled": True, "public_base": PUBLIC_BASE, "password": PASSWORD, **extra}
     return api.put(SETTINGS, json=body, headers=human)
 
 
@@ -165,7 +168,7 @@ def test_a_saved_switch_overrides_mcp_enabled_at_once(monkeypatch, store, api, h
     ({"chatbot_approval_ttl_min": 10081}, "expiry"),
     ({"enabled": "yes"}, "enabled"),
     ({"service_token": "x" * 40}, "Unknown settings"),
-    ({"enabled": True}, "public address and the Jarvis callback port"),
+    ({"enabled": True}, "Set the public address before turning MCP on"),
 ])
 def test_validation(body, needle):
     with pytest.raises(mcp_settings.SettingsInvalid) as exc:
@@ -204,8 +207,7 @@ def test_routes_need_a_signed_in_operator(api):
 
 
 def test_turning_on_needs_the_password(api, human, store, notify_mock):
-    res = api.put(SETTINGS, json={"enabled": True, "public_base": PUBLIC_BASE, "jarvis_callback_port": 33418},
-                  headers=human)
+    res = api.put(SETTINGS, json={"enabled": True, "public_base": PUBLIC_BASE}, headers=human)
     assert res.status_code == 403 and res.json()["code"] == "password_required"
     res = _turn_on(api, human, password="wrong")
     assert res.status_code == 403 and res.json() == {"detail": "Password is incorrect.", "code": "password_incorrect"}
@@ -218,7 +220,7 @@ def test_turning_on_needs_the_password(api, human, store, notify_mock):
     assert res.status_code == 200, res.text
     body = res.json()
     assert body["enabled"] is True and body["public_base"] == PUBLIC_BASE and body["rp_id"] == "s7.tail.ts.net"
-    assert body["jarvis_redirect_uri"] == "http://127.0.0.1:33418/callback"
+    assert body["jarvis_redirect_uri"] == LEGACY_REDIRECT          # deprecated, still answered
     assert body["sources"]["enabled"] == "app"
     changed = _audit(store, "settings_changed")
     assert len(changed) == 1 and "password" not in changed[0]["args_summary"]
@@ -339,6 +341,21 @@ def test_revoking_sessions_queues_a_command_without_a_password(api, human, store
                 {"all": True, "session_id": "a1b2c3d4"}):
         assert api.post(SETTINGS + "/sessions/revoke", json=bad, headers=human).status_code == 400, bad
     assert len(store.run("McpAdminCommands")) == 2
+
+
+def test_ending_one_clients_sessions_queues_a_revoke_client_command(api, human, store):
+    _turn_on(api, human)
+    _add(api, human)
+    res = api.post(SETTINGS + "/sessions/revoke", json={"client_id": "claude-code"}, headers=human)
+    assert res.status_code == 202, res.text
+    assert res.json()["command"]["summary"] == "Revoke every session of client claude-code"
+    (command,) = _commands(store, "revoke_client")
+    assert command["args"] == {"client_id": "claude-code"} and command["status"] == "pending"
+    assert api.post(SETTINGS + "/sessions/revoke", json={"client_id": "nobody"}, headers=human).status_code == 404
+    for bad in ({"client_id": 5}, {"client_id": "claude-code", "all": True},
+                {"client_id": "claude-code", "session_id": "a1b2c3d4"}):
+        assert api.post(SETTINGS + "/sessions/revoke", json=bad, headers=human).status_code == 400, bad
+    assert len(_commands(store, "revoke_client")) == 1
 
 
 def test_clearing_a_lockout_needs_the_password(api, human, store):
@@ -547,7 +564,7 @@ def test_denied_path_matching():
 
 def test_every_settings_route_is_class_never_and_out_of_the_mcp_schema():
     routes = [r for r in main.app.routes if getattr(r, "path", "").startswith(("/mcp/settings", SYNC))]
-    assert len(routes) == 9      # 6, and the client registry's POST, PUT and DELETE
+    assert len(routes) == 10     # 6, the client registry's POST, PUT and DELETE, and the presets
     assert all(r.openapi_extra["x-mcp"]["class"] == "never" for r in routes)
     paths = build_internal_openapi(main.app)["paths"]
     assert not [path for path in paths if "settings" in path and path.startswith("/mcp")]
@@ -638,17 +655,28 @@ def _commands(store, kind):
     return [row for row in store.run("McpAdminCommands") if row["kind"] == kind]
 
 
-def test_the_view_lists_jarvis_first_then_the_registry_and_the_presets(api, human):
+def test_the_view_lists_jarvis_as_an_ordinary_registry_client_and_the_presets(api, human):
     _turn_on(api, human)
     view = api.get(SETTINGS, headers=human).json()
     assert view["dcr_enabled"] is False and view["sources"]["dcr_enabled"] == "default"
-    assert view["mcp_url"] == PUBLIC_BASE + "/mcp"
+    assert view["mcp_url"] == PUBLIC_BASE + "/mcp" and view["public_reach"] == "private"
+    assert view["registry_migrated"] is True
     (jarvis,) = view["clients"]
-    assert (jarvis["client_id"], jarvis["name"], jarvis["builtin"], jarvis["origin"]) == ("jarvis", "Jarvis", True,
-                                                                                       "builtin")
-    assert jarvis["redirect_uris"] == ["http://127.0.0.1:33418/callback"] and jarvis["add_command"] is None
-    assert view["client_presets"] == [{"key": "claude-code", "name": "Claude Code", "client_id": "claude-code",
-                                       "redirect_uris": ["http://localhost/callback"]}]
+    assert (jarvis["client_id"], jarvis["name"], jarvis["builtin"], jarvis["origin"], jarvis["preset"]) == (
+        "jarvis", "Jarvis", False, "migrated", "jarvis")
+    assert (jarvis["redirect_uris"], jarvis["enabled"], jarvis["status"]) == ([LEGACY_REDIRECT], True, "approved")
+    assert jarvis["loopback_any_port"] is True and jarvis["add_command"] is None
+    assert jarvis["setup_steps"][0]["code"] == PUBLIC_BASE + "/mcp"
+    assert "33418" in jarvis["setup_steps"][-1]["text"]
+    keys = [preset["key"] for preset in view["client_presets"]]
+    assert keys == ["claude-code", "codex", "claude-ai", "chatgpt", "cursor", "vscode", "gemini-cli", "jarvis", "other"]
+    claude = view["client_presets"][0]
+    # The fields app builds before the platform list read are still there.
+    assert (claude["key"], claude["name"], claude["client_id"], claude["redirect_uris"]) == (
+        "claude-code", "Claude Code", "claude-code", ["http://localhost/callback", "http://127.0.0.1/callback"])
+    assert claude["registerable"] is True and claude["connected"] is False and claude["available"] is True
+    jarvis_preset = view["client_presets"][7]
+    assert jarvis_preset["connected"] is True and jarvis_preset["connected_client_id"] == "jarvis"
 
 
 def test_adding_a_client_needs_the_password_and_is_audited(api, human, store, notify_mock):
@@ -657,7 +685,7 @@ def test_adding_a_client_needs_the_password_and_is_audited(api, human, store, no
     assert refused.status_code == 403 and refused.json()["code"] == "password_required"
     wrong = _add(api, human, password="nope")
     assert wrong.status_code == 403 and wrong.json()["code"] == "password_incorrect"
-    assert mcp_settings.read_clients()[0] == []
+    assert [item["client_id"] for item in mcp_settings.read_clients()[0]] == ["jarvis"]
     res = _add(api, human)
     assert res.status_code == 201, res.text
     jarvis, claude = res.json()["clients"]
@@ -695,7 +723,8 @@ def test_a_client_breaking_a_rule_is_refused(api, human, store, body, needle):
     res = _add(api, human, body)
     assert res.status_code == 400
     assert any(needle in error for error in res.json()["errors"]), res.json()
-    assert mcp_settings.read_clients()[0] == [] and _audit(store, "settings_refused")
+    assert [item["client_id"] for item in mcp_settings.read_clients()[0]] == ["jarvis"]
+    assert _audit(store, "settings_refused")
 
 
 def test_a_client_id_is_used_once(api, human):
@@ -703,9 +732,9 @@ def test_a_client_id_is_used_once(api, human):
     assert _add(api, human).status_code == 201
     again = _add(api, human, {**CLAUDE, "name": "Other"})
     assert again.status_code == 400 and "already has that client id" in again.json()["detail"]
-    # Nor may Jarvis's own id move onto it.
+    # The legacy client's id is no longer a setting: it is the registry entry's.
     res = api.put(SETTINGS, json={"jarvis_client_id": "claude-code", "password": PASSWORD}, headers=human)
-    assert res.status_code == 400 and "already has that client id" in res.json()["detail"]
+    assert res.status_code == 400 and res.json()["detail"] == mcp_settings.LEGACY_MOVED
 
 
 def test_turning_a_client_off_needs_no_password_and_revokes_its_sessions(api, human, store):
@@ -723,7 +752,7 @@ def test_turning_a_client_off_needs_no_password_and_revokes_its_sessions(api, hu
         assert refused.status_code == 403 and refused.json()["code"] == "password_required", body
         assert api.put(CLIENTS + "/claude-code", json={**body, "password": PASSWORD},
                        headers=human).status_code == 200
-    (claude,) = mcp_settings.read_clients()[0]
+    _jarvis, claude = mcp_settings.read_clients()[0]
     assert (claude["enabled"], claude["name"], claude["redirect_uris"]) == (True, "Renamed",
                                                                          ["http://127.0.0.1/callback"])
     assert len(_commands(store, "revoke_client")) == 1
@@ -733,14 +762,21 @@ def test_removing_a_client_revokes_its_sessions(api, human, store):
     _turn_on(api, human)
     _add(api, human)
     assert api.delete(CLIENTS + "/nobody", headers=human).status_code == 404
-    jarvis = api.delete(CLIENTS + "/jarvis", headers=human)
-    assert jarvis.status_code == 400 and "Jarvis" in jarvis.json()["detail"]
-    assert api.put(CLIENTS + "/jarvis", json={"enabled": False}, headers=human).status_code == 400
     res = api.delete(CLIENTS + "/claude-code", headers=human)
     assert res.status_code == 200 and [item["client_id"] for item in res.json()["clients"]] == ["jarvis"]
     (command,) = _commands(store, "revoke_client")
     assert command["args"] == {"client_id": "claude-code"}
     assert _audit(store, "client_removed")
+    # Jarvis is an ordinary client now: turned off and removed like any other, its sessions revoked.
+    assert api.put(CLIENTS + "/jarvis", json={"enabled": False}, headers=human).status_code == 200
+    res = api.delete(CLIENTS + "/jarvis", headers=human)
+    assert res.status_code == 200 and res.json()["clients"] == []
+    assert [row["args"]["client_id"] for row in _commands(store, "revoke_client")].count("jarvis") == 2
+    # Seeded once: the environment does not bring it back, and its id is free for the Jarvis card again.
+    assert api.get(SETTINGS, headers=human).json()["clients"] == []
+    readded = api.post(CLIENTS, json={"preset": "jarvis", "password": PASSWORD}, headers=human)
+    assert readded.status_code == 201, readded.text
+    assert [(item["client_id"], item["preset"]) for item in readded.json()["clients"]] == [("jarvis", "jarvis")]
 
 
 def test_registration_is_off_by_default_and_turning_it_on_needs_the_password(api, human, store):
@@ -767,8 +803,8 @@ def test_the_sync_takes_self_registered_clients_as_pending_only_while_registrati
     # Off: acknowledged and dropped.
     body = svc.post(SYNC, json={"status": {"registrations": [reg]}, "acks": []}).json()
     assert body["registrations_received"] == [reg["client_id"]] and body["dcr_enabled"] is False
-    assert [item["client_id"] for item in body["clients"]] == ["claude-code"]
-    assert mcp_settings.read_clients()[0][0]["client_id"] == "claude-code" and len(mcp_settings.read_clients()[0]) == 1
+    assert [item["client_id"] for item in body["clients"]] == ["jarvis", "claude-code"]
+    assert [item["client_id"] for item in mcp_settings.read_clients()[0]] == ["jarvis", "claude-code"]
     api.put(SETTINGS, json={"dcr_enabled": True, "password": PASSWORD}, headers=human)
     bad = _registration("1b6f1f9e-3c1a-4a55-9d1e-6d4f1f3f2a10", redirect_uris=["http://evil.example.com/cb"])
     taken = _registration("claude-code")
@@ -776,7 +812,7 @@ def test_the_sync_takes_self_registered_clients_as_pending_only_while_registrati
     assert body["dcr_enabled"] is True
     assert body["registrations_received"] == [reg["client_id"], bad["client_id"], "claude-code"]
     clients = {item["client_id"]: item for item in body["clients"]}
-    assert set(clients) == {"claude-code", reg["client_id"]}
+    assert set(clients) == {"jarvis", "claude-code", reg["client_id"]}
     assert clients[reg["client_id"]] == {"client_id": reg["client_id"], "name": "Cursor",
                                          "redirect_uris": ["http://127.0.0.1:6274/callback"], "enabled": False,
                                          "status": "pending"}
@@ -785,14 +821,14 @@ def test_the_sync_takes_self_registered_clients_as_pending_only_while_registrati
     assert any("client_registered" in str(call) for call in notify_mock.call_args_list)
     # Reported again (a lost answer): taken once.
     svc.post(SYNC, json={"status": {"registrations": [reg]}, "acks": []})
-    assert len(mcp_settings.read_clients()[0]) == 2
+    assert len(mcp_settings.read_clients()[0]) == 3
     # A self-registered client cannot pass for one the operator knows by name.
     for n, name in enumerate(("Jarvis", "claude code")):
         svc.post(SYNC, json={"status": {"registrations": [_registration(f"{n}c6f1f9e-3c1a-4a55-9d1e-6d4f1f3f2a1",
                                                                         name=name)]}, "acks": []})
-    names = [item["name"] for item in mcp_settings.read_clients()[0]][2:]
+    names = [item["name"] for item in mcp_settings.read_clients()[0]][3:]
     assert names == ["Jarvis (self-registered)", "claude code (self-registered)"]
-    for item in mcp_settings.read_clients()[0][2:]:
+    for item in mcp_settings.read_clients()[0][3:]:
         api.delete(CLIENTS + "/" + item["client_id"], headers=human)
     # The operator approves it, with the password: approved, enabled, and so delivered.
     view = api.get(SETTINGS, headers=human).json()
@@ -815,7 +851,7 @@ def test_pending_registrations_are_capped(api, human):
     regs = [_registration(f"{n:08x}-3c1a-4a55-9d1e-6d4f1f3f2a10") for n in range(mcp_settings.MAX_PENDING_CLIENTS + 3)]
     svc.post(SYNC, json={"status": {"registrations": regs[:10]}, "acks": []})
     svc.post(SYNC, json={"status": {"registrations": regs[10:]}, "acks": []})
-    clients = mcp_settings.read_clients()[0]
+    clients = [item for item in mcp_settings.read_clients()[0] if item["client_id"] != "jarvis"]
     assert len(clients) == mcp_settings.MAX_PENDING_CLIENTS and {c["status"] for c in clients} == {"pending"}
 
 
@@ -832,3 +868,120 @@ def test_sessions_and_clients_show_the_client_and_its_last_use(api, human):
     jarvis, claude = view["clients"]
     assert claude["active_sessions"] == 1 and claude["last_used_at"].startswith("2030-03-17")
     assert jarvis["last_used_at"] is None and jarvis["active_sessions"] == 0
+
+
+# -- the legacy built-in client moving into the registry, and the platform presets ----------------------------
+
+
+def test_the_legacy_client_moves_into_the_registry_with_its_id_and_redirect(api, human, monkeypatch, store):
+    mcp_env(monkeypatch, MCP_ENABLED=None, MCP_JARVIS_CLIENT_ID="jv", MCP_JARVIS_REDIRECT_URI=LEGACY_REDIRECT)
+    _turn_on(api, human)
+    svc = mcp_client(main.app, acting_user=None)
+    body = svc.post(SYNC, json={"status": {}, "acks": []}).json()
+    # The container gets the same client, approved and on, and stops using its built-in one.
+    assert body["registry_only"] is True
+    assert body["clients"] == [{"client_id": "jv", "name": "Jarvis", "redirect_uris": [LEGACY_REDIRECT],
+                                "enabled": True, "status": "approved"}]
+    # Its sign-in settings are unchanged, so the container's fingerprint is too: no restart, no new sign-in.
+    assert (body["settings"]["jarvis_client_id"], body["settings"]["jarvis_redirect_uri"]) == ("jv", LEGACY_REDIRECT)
+    row = store.get("McpSettings", "clients")
+    assert row[mcp_settings.MIGRATED_FIELD] is True and row["clients"][0]["origin"] == "migrated"
+    # Seeded once: more reads add nothing.
+    for _ in range(3):
+        api.get(SETTINGS, headers=human)
+        svc.post(SYNC, json={"status": {}, "acks": []})
+    assert [item["client_id"] for item in mcp_settings.read_clients()[0]] == ["jv"]
+
+
+def test_a_callback_saved_in_the_app_moves_too(api, human, monkeypatch, store):
+    mcp_env(monkeypatch, MCP_ENABLED=None, MCP_JARVIS_REDIRECT_URI=None)
+    store.insert("McpSettings", {"id": "settings", "jarvis_callback_port": 8765, "public_base": PUBLIC_BASE})
+    view = api.get(SETTINGS, headers=human).json()
+    (jarvis,) = view["clients"]
+    assert (jarvis["client_id"], jarvis["redirect_uris"]) == ("jarvis", ["http://127.0.0.1:8765/callback"])
+    # The deprecated keys are still answered, for app builds that read them.
+    assert (view["jarvis_client_id"], view["jarvis_callback_port"], view["jarvis_redirect_uri"]) == (
+        "jarvis", 8765, "http://127.0.0.1:8765/callback")
+
+
+def test_without_a_legacy_client_mcp_turns_on_with_only_an_address(api, human, monkeypatch):
+    mcp_env(monkeypatch, MCP_ENABLED=None, MCP_JARVIS_REDIRECT_URI=None)
+    res = _turn_on(api, human)
+    assert res.status_code == 200, res.text
+    assert res.json()["clients"] == [] and res.json()["registry_migrated"] is True
+    body = mcp_client(main.app, acting_user=None).post(SYNC, json={"status": {}, "acks": []}).json()
+    assert body["registry_only"] is True and body["clients"] == []
+
+
+def test_the_legacy_settings_can_no_longer_be_changed(api, human):
+    _turn_on(api, human)
+    for change in ({"jarvis_callback_port": 40000}, {"jarvis_client_id": "jv"}, {"jarvis_callback_port": None}):
+        res = api.put(SETTINGS, json={**change, "password": PASSWORD}, headers=human)
+        assert res.status_code == 400 and res.json()["errors"] == [mcp_settings.LEGACY_MOVED], change
+
+
+def test_a_legacy_client_the_registry_cannot_take_stays_built_in(api, human, monkeypatch):
+    # "_jv" is a valid legacy id but not a registry one (a registry id starts with a letter or digit).
+    mcp_env(monkeypatch, MCP_ENABLED=None, MCP_JARVIS_CLIENT_ID="_jv", MCP_JARVIS_REDIRECT_URI=LEGACY_REDIRECT)
+    _turn_on(api, human)
+    view = api.get(SETTINGS, headers=human).json()
+    assert view["registry_migrated"] is False
+    assert [(item["client_id"], item["builtin"]) for item in view["clients"]] == [("_jv", True)]
+    body = mcp_client(main.app, acting_user=None).post(SYNC, json={"status": {}, "acks": []}).json()
+    assert body["registry_only"] is False
+    assert api.delete(CLIENTS + "/_jv", headers=human).status_code == 400
+
+
+def test_the_presets_say_which_apps_can_connect_and_how(api, human):
+    res = api.get(PRESETS, headers=human)
+    assert res.status_code == 200
+    assert {item["key"]: item["unavailable_reason"] for item in res.json()["presets"]}["codex"] == (
+        "Set this server's public address first (Advanced).")
+    _turn_on(api, human)
+    body = api.get(PRESETS, headers=human).json()
+    assert body["public_reach"] == "private" and body["mcp_url"] == PUBLIC_BASE + "/mcp"
+    presets = {item["key"]: item for item in body["presets"]}
+    # Apps that connect from the cloud cannot reach a private (Tailscale) address: said, not faked.
+    for key in ("claude-ai", "chatgpt"):
+        assert presets[key]["available"] is False and "public address" in presets[key]["unavailable_reason"]
+    for key in ("claude-code", "codex", "cursor", "vscode", "gemini-cli", "jarvis", "other"):
+        assert presets[key]["available"] is True, key
+    assert presets["jarvis"]["connected"] is True                 # the migrated legacy client
+    codex = presets["codex"]["steps"][0]["code"]
+    assert codex == f"codex mcp add intellistock --url {PUBLIC_BASE}/mcp --oauth-client-id codex"
+    assert '"allowPrivateNetwork": true' in presets["gemini-cli"]["steps"][0]["code"]
+    assert presets["other"]["registerable"] is False and presets["other"]["client_id"] == ""
+    assert all(item["needs_dcr"] is False for item in presets.values())
+    # On a public address the cloud apps can connect, and Gemini needs no private-network switch.
+    api.put(SETTINGS, json={"public_base": "https://mcp.example.com", "password": PASSWORD}, headers=human)
+    presets = {item["key"]: item for item in api.get(PRESETS, headers=human).json()["presets"]}
+    assert presets["claude-ai"]["available"] is True and presets["chatgpt"]["available"] is True
+    assert presets["claude-ai"]["steps"][0]["code"] == "https://mcp.example.com/mcp"
+    assert "allowPrivateNetwork" not in presets["gemini-cli"]["steps"][0]["code"]
+    assert mcp_client(main.app).get(PRESETS).status_code in (401, 403, 404)
+
+
+def test_a_preset_card_adds_its_app_once_with_the_password(api, human, store, notify_mock):
+    _turn_on(api, human)
+    refused = api.post(CLIENTS, json={"preset": "codex"}, headers=human)
+    assert refused.status_code == 403 and refused.json()["code"] == "password_required"
+    res = api.post(CLIENTS, json={"preset": "codex", "password": PASSWORD}, headers=human)
+    assert res.status_code == 201, res.text
+    codex = next(item for item in res.json()["clients"] if item["client_id"] == "codex")
+    assert (codex["name"], codex["preset"], codex["redirect_uris"], codex["status"], codex["enabled"]) == (
+        "Codex CLI", "codex", ["http://127.0.0.1/callback"], "approved", True)
+    assert codex["setup_steps"][-1]["code"] == "codex mcp login intellistock"
+    preset = next(item for item in res.json()["client_presets"] if item["key"] == "codex")
+    assert preset["connected"] is True and preset["connected_client_id"] == "codex"
+    (row,) = _audit(store, "client_created")
+    assert '"preset": "codex"' in json.dumps(row["args_summary"]) or "codex" in json.dumps(row["args_summary"])
+    for body, needle in (({"preset": "codex"}, "already connected"), ({"preset": "other"}, "added by hand"),
+                         ({"preset": "nope"}, "Unknown app preset"), ({"preset": 3}, "Unknown app preset")):
+        bad = api.post(CLIENTS, json={**body, "password": PASSWORD}, headers=human)
+        assert bad.status_code == 400 and any(needle in error for error in bad.json()["errors"]), body
+    # A client added by hand with a platform's id counts as that platform (production's Claude Code).
+    _add(api, human)
+    presets = {item["key"]: item for item in api.get(SETTINGS, headers=human).json()["client_presets"]}
+    assert presets["claude-code"]["connected"] is True
+    again = api.post(CLIENTS, json={"preset": "claude-code", "password": PASSWORD}, headers=human)
+    assert again.status_code == 400
