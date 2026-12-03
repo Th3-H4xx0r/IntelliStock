@@ -38,6 +38,8 @@ struct PendingSignalsSection: View {
     let showToast: (Toast) -> Void
     /// After a confirmed decision lands (the scan rows re-read their links).
     var onDecided: () -> Void = {}
+    /// Regrade all is working through the cards.
+    @State private var regradingAll = false
 
     static let title = "Pending AI signals"
     static let footer = "Approval rebuilds the order at the live price: shares, stop and target for swing, strike and expiry for the wheel."
@@ -75,6 +77,7 @@ struct PendingSignalsSection: View {
     private func loaded(_ state: PendingSignalsState, subtitle: String) -> some View {
         let now = state.asOf ?? Date()
         let dismissable = state.dismissable(now: now).count
+        let regradable = model.regradable().count
         return DSSection(Self.title, subtitle: subtitle, rowMinHeight: 40) {
             if let error = state.refreshError {
                 SwingNoteRow(text: "Last refresh failed: \(error)")
@@ -130,9 +133,20 @@ struct PendingSignalsSection: View {
                     )
                 }
             }
+            // Regrade all again under the last card, so a long list needs no
+            // scroll back up.
+            if regradable >= 1 || regradingAll {
+                HStack {
+                    Spacer()
+                    regradeAllButton(regradable)
+                }
+            }
         } footer: {
             Text(Self.footer)
         } accessory: {
+            if regradable >= 1 || regradingAll {
+                regradeAllButton(regradable)
+            }
             if dismissable >= 2 {
                 Button("Dismiss all (\(dismissable))") { dismissAll() }
                     .buttonStyle(.dsGhost)
@@ -141,6 +155,13 @@ struct PendingSignalsSection: View {
             }
             demoButton
         }
+    }
+
+    private func regradeAllButton(_ count: Int) -> some View {
+        Button(regradingAll ? "Regrading…" : "Regrade all (\(count))") { regradeAll() }
+            .buttonStyle(.dsGhost)
+            .disabled(regradingAll || count == 0)
+            .accessibilityHint("Re-scores every wheel card at today's prices")
     }
 
     /// Rehearses the order review on a sample order (nothing is sent).
@@ -212,6 +233,20 @@ struct PendingSignalsSection: View {
             if let message = await model.regrade(signal) {
                 showToast(Toast(message, style: .error))
             }
+        }
+    }
+
+    /// Regrade on every card that can take one. No confirmation, as for one
+    /// card; only a refusal toasts.
+    private func regradeAll() {
+        guard !regradingAll else { return }
+        regradingAll = true
+        let model = model
+        let showToast = showToast
+        Task {
+            let message = await model.regradeAll()
+            regradingAll = false
+            if let message { showToast(Toast(message, style: .error)) }
         }
     }
 

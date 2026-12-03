@@ -1125,6 +1125,28 @@ final class PendingSignalsModel {
 
     // MARK: Regrade
 
+    /// The wheel cards a regrade can start on now: pending, with no regrade
+    /// live or in flight.
+    func regradable() -> [SwingSignal] {
+        guard let current = state.value else { return [] }
+        let now = clock()
+        return current.signals.filter {
+            $0.canRegrade && !current.regrading.contains($0.id) && swingRegradePhase($0, now: now) != .live
+        }
+    }
+
+    /// Regrade all: each card's Regrade, one card after another. Each card
+    /// shows its own progress and result. Returns what to tell the operator
+    /// when any was refused, else nil.
+    func regradeAll() async -> String? {
+        var refused: [String] = []
+        for row in regradable() {
+            if let message = await regrade(row) { refused.append(message) }
+        }
+        guard let first = refused.first else { return nil }
+        return refused.count == 1 ? first : "\(refused.count) cards could not be regraded: \(first)"
+    }
+
     /// How often the list is re-read while a regrade is live.
     static let regradePollEvery: Duration = .seconds(4)
 
