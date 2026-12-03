@@ -133,6 +133,22 @@ function finiteOrNull(value) {
   return Number.isFinite(n) ? n : null
 }
 
+/**
+ * Where the stock stood against a wheel card's strike when the card was last
+ * scored: { above, text: "1.63% above strike", price: "$321.96" }, or null
+ * (not a wheel card, or no strike or price). The price is the card's own
+ * (context.stock_price, which a regrade refreshes), not a live quote.
+ */
+export function strikeCushion(signal) {
+  if (signal?.lane !== 'wheel') return null
+  const strike = finiteOrNull(signal?.proposal?.strike)
+  const price = finiteOrNull(signal?.context?.stock_price)
+  if (strike == null || price == null || strike <= 0 || price <= 0) return null
+  const pct = (price - strike) / strike * 100
+  const above = pct >= 0
+  return { above, text: `${Math.abs(pct).toFixed(2)}% ${above ? 'above' : 'below'} strike`, price: fmtUsd(price) }
+}
+
 /** The proposal grid on a card: [{label, value, mono?}]. */
 export function proposalRows(signal) {
   const p = signal?.proposal && typeof signal.proposal === 'object' ? signal.proposal : {}
