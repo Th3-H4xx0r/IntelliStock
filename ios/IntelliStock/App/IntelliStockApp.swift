@@ -17,6 +17,10 @@ struct IntelliStockApp: App {
                     appDelegate.attach(push: services.push)
                     appDelegate.attach(updates: services.appUpdates)
                     appDelegate.attach(openApproval: { [services] id in services.openApproval(id) })
+                    appDelegate.attach(
+                        openMcpSignIns: { [services] in services.openMcpSignIns() },
+                        endMcpSession: { [services] id in await services.endMcpSession(id) }
+                    )
                 }
         }
     }

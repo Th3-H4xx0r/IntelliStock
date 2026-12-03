@@ -4,7 +4,8 @@
      the MCP server, which the password step says), then Diagnostics: the
      listener, the MCP server's last report, schema hashes, where the secrets
      come from, and recent commands. Where a value comes from the server
-     environment is said here and nowhere else on the page. -->
+     environment is said here and nowhere else on the page. The page opens it
+     (show) when a readiness "Fix" points at Diagnostics. -->
 <template>
   <section aria-labelledby="mcp-adv-title">
     <button
@@ -98,7 +99,7 @@
             <span class="material-symbols-outlined text-[18px]" aria-hidden="true">refresh</span>
           </button>
         </div>
-        <div class="ui-card">
+        <div :id="MCP_ROW_IDS.diagnostics" class="ui-card">
           <dl class="px-5 py-4 grid grid-cols-1 min-[480px]:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-4">
             <div v-for="item in diagnostics" :key="item.label" class="min-w-0">
               <dt class="ui-label">{{ item.label }}</dt>
@@ -147,7 +148,7 @@
 import { computed, ref, useId, watch } from 'vue'
 import { putMcpSettings } from '../../composables/useMcpSettingsApi.js'
 import {
-  ago, apiFailure, canUseServerValue, commandDot, commandStatusLabel, draftEdited, failureText, fmtWhen, hashesMatch,
+  MCP_ROW_IDS, ago, apiFailure, canUseServerValue, commandDot, commandStatusLabel, draftEdited, failureText, fmtWhen, hashesMatch,
   hasIssues, hostsRemovalWarning, isConflict, needsReenroll, secretLabel, settingsChanges, settingsDirty, settingsDraft,
   settingsIssues, shortHash, sourceLabel, useServerValueBody,
 } from '../../utils/mcpSettings.js'
@@ -162,6 +163,9 @@ const emit = defineEmits(['changed', 'reload', 'refresh'])
 
 const uid = 'mcp-adv-' + useId()
 const open = ref(false)
+
+// The page opens the section when a readiness "Fix" points into it.
+defineExpose({ show: () => { open.value = true } })
 
 const enabled = computed(() => !!props.settings.enabled)
 const st = computed(() => props.settings.status || {})

@@ -41,6 +41,7 @@ from fastapi.responses import JSONResponse
 
 import auth_utils
 import mcp_approvals
+import mcp_proxy_guides
 import mcp_settings
 from api.mcp_gate import NOT_AVAILABLE_DETAIL, require_mcp_service
 from api.mcp_routes import _relay_auth_event, schema_hash
@@ -70,6 +71,8 @@ OWN_LINK_ONLY_DETAIL = ("On a public address you can create an enrolment link on
 CONFLICT_DETAIL = "The MCP settings were changed elsewhere meanwhile; reload them and try again."
 NO_CLIENT_DETAIL = "No MCP client has that id."
 BUILTIN_CLIENT_DETAIL = "This client is set by the server's environment (MCP_JARVIS_CLIENT_ID)."
+PROXY_GUIDE_ADDRESS_DETAIL = ("Public address must be https://host[:port] in lowercase, with no path, trailing slash, "
+                              "query, credentials or default port")
 
 _ACTIONS: dict = {}
 _ACTIONS_LOCK = threading.Lock()
@@ -245,9 +248,27 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         except mcp_settings.SettingsUnavailable:
             raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
         mcp_url = f"{eff.public_base}/mcp" if eff.public_base else None
+        reach = mcp_settings.public_reach(eff)
         return {"presets": mcp_settings.presets.views(clients, public_base=eff.public_base, mcp_url=mcp_url,
-                                                      dcr_enabled=eff.dcr_enabled),
-                "public_reach": mcp_settings.presets.address_reach(eff.public_base), "mcp_url": mcp_url}
+                                                      dcr_enabled=eff.dcr_enabled, reach=reach),
+                "public_reach": reach, "mcp_url": mcp_url}
+
+    @router.get("/mcp/settings/proxy-guides", operation_id="get_mcp_proxy_guides", openapi_extra=mcp_policy("never"))
+    def api_get_mcp_proxy_guides(request: Request, public_base: str | None = None, current_user: dict = authed):
+        """How to put each supported reverse proxy in front of the MCP server on a public address: its steps with
+        the host filled in, and the trusted proxies and client address header to save for it; never a secret.
+
+        public_base: the address being set up (an https address); the saved one when left out.
+        """
+        _refuse_mcp_principal(current_user)
+        if public_base is None:
+            try:
+                public_base = mcp_settings.effective(mcp_settings.read_stored()).public_base
+            except mcp_settings.SettingsUnavailable:
+                raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
+        elif mcp_proxy_guides.host_of(public_base) is None:
+            return _error(400, PROXY_GUIDE_ADDRESS_DETAIL, errors=[PROXY_GUIDE_ADDRESS_DETAIL])
+        return mcp_proxy_guides.view(public_base)
 
     @router.put("/mcp/settings", operation_id="update_mcp_settings", openapi_extra=mcp_policy("never"))
     def api_update_mcp_settings(request: Request, payload: dict = Body(...), current_user: dict = authed):

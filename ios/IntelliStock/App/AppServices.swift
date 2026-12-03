@@ -318,6 +318,32 @@ final class AppServices {
         }
     }
 
+    /// A row of Settings › MCP server to show when that screen next has its
+    /// settings (a tapped new-sign-in push); the screen clears it.
+    var mcpFocus: McpAnchor?
+
+    /// A tapped MCP_SESSION push: Settings › MCP server with Recent sign-ins,
+    /// through the deep-link gate. The screen already on top only takes the focus.
+    func openMcpSignIns() {
+        mcpFocus = .recentSignIns
+        if session.isAuthenticated, router.stack(for: router.tab).last == .mcpServer { return }
+        guard let url = URL(string: "intellistock:/" + Route.mcpServer.path) else { return }
+        openDeepLink(url)
+    }
+
+    /// The push's End session: `POST /mcp/settings/sessions/revoke` with the
+    /// signed-in operator's session. False when signed out or the request failed.
+    func endMcpSession(_ sessionId: String) async -> Bool {
+        guard session.isAuthenticated, McpSessionPush.isValid(sessionId) else { return false }
+        do {
+            _ = try await mcpSettingsRepository.revokeSession(sessionId)
+            return true
+        } catch {
+            NSLog("Ending the MCP session from its push failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     /// A tapped MCP_APPROVAL push: `intellistock://approvals/<id>` through the
     /// deep-link gate — opened at once when signed in (behind the lock while
     /// locked, so it shows on unlock), kept as the post-login redirect when

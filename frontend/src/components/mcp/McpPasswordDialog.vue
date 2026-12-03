@@ -87,7 +87,7 @@ function cancel() {
 }
 
 onMounted(() => {
-  formEl.value?.querySelector('input:not([disabled])')?.focus()
+  formEl.value?.querySelector('input:not([disabled]):not([readonly])')?.focus()
 })
 
 // After a failed request the cleared password field takes the focus again.

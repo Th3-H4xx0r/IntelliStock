@@ -5,15 +5,17 @@ import SwiftUI
 // verbatim: never as Markdown, never as links. `EntityRow`, `StatusDot`
 // and `DSKeyValueRow` take a `String`, which `Text` draws as is.
 
-/// One request in the approvals list: the summary over "METHOD /path",
-/// then a countdown while it waits for the operator, or its status.
+/// One request in the approvals list: the summary over "METHOD /path" (an
+/// enrolment approval: "Allow a new MCP sign-in?" over the account), then a
+/// countdown while it waits for the operator, or its status.
 struct ApprovalRow: View {
     let approval: McpApproval
     let now: Date
 
     var body: some View {
         let display = approvalDisplayStatus(approval, now: now)
-        EntityRow(approval.summary, subtitle: approvalVisibleText("\(approval.method) \(approval.path)")) {
+        let copy = approvalCopy(approval)
+        EntityRow(copy.title, subtitle: copy.line) {
             if display == "pending", let expiresAt = approval.expiresAt {
                 Text(verbatim: expiryLabel(remaining: expiresAt.timeIntervalSince(now)))
                     .font(DS.Font.caption)

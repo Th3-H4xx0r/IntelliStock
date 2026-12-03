@@ -36,6 +36,9 @@ nonisolated struct McpApproval: Hashable, Sendable, Identifiable {
     let resultStatus: Int?
     /// The device that decided it; nil when absent or empty.
     let deviceId: String?
+    /// The gated operation's id, when the server sends it (older servers and
+    /// the current public view leave it out).
+    let operationId: String?
 
     init(json j: JSON) {
         id = j["id"].string ?? ""
@@ -55,6 +58,22 @@ nonisolated struct McpApproval: Hashable, Sendable, Identifiable {
         resultStatus = j["result_status"].int
         let device = j["device_id"].string ?? ""
         deviceId = device.isEmpty ? nil : device
+        let operation = j["operation_id"].string ?? ""
+        operationId = operation.isEmpty ? nil : operation
+    }
+
+    /// The operator's own request to let an enrolment link enrol a new MCP
+    /// passkey (public exposure). The client "@operator" is not a name any
+    /// MCP app can send, so an agent can't make its request look like this.
+    var isEnrollment: Bool {
+        client == McpEnrollmentApproval.client && method == "POST" && path == McpEnrollmentApproval.path
+            && (operationId == nil || operationId == McpEnrollmentApproval.operationId)
+    }
+
+    /// The account an enrolment approval is for; nil when absent or empty.
+    var enrollmentUsername: String? {
+        guard isEnrollment, let name = body["username"].string, !name.isEmpty else { return nil }
+        return name
     }
 
     var isPending: Bool { status == "pending" }
@@ -73,6 +92,14 @@ nonisolated struct McpApproval: Hashable, Sendable, Identifiable {
     }
 
     private static let terminalStatuses: Set<String> = ["denied", "expired", "executed", "failed"]
+}
+
+/// The backend's re-enrolment approval (`mcp_approvals.ENROLLMENT_*`): body
+/// `{"token_hash", "username"}`, money state "irreversible".
+nonisolated enum McpEnrollmentApproval {
+    static let operationId = "approve_mcp_enrollment"
+    static let path = "/mcp/settings/enrollment-approval"
+    static let client = "@operator"
 }
 
 /// A registered signing device: `{"device_id", "name", "created_at", "active_at"}`.

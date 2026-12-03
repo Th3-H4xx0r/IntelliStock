@@ -13,6 +13,18 @@ import {
   appsSignedIn, clientRevokeBody, presetAction, presetBadge, presetClientBody, presetForClient, presetList, setupSteps,
   statusProblem, ttlBody, ttlFieldIssue, ttlLabel,
 } from '../src/utils/mcpSettings.js'
+import {
+  AUTH_EVENT_LABELS, MCP_ROW_IDS, PUBLIC_STEPS, READINESS_FIXES, SESSION_IDLE_DAYS, SESSION_MAX_DAYS, TIER_DESCRIPTIONS,
+  addressHost, addressHostname, addressIsNew, authEventHelper, authEventLabel, authEventTone, checkState, clientTier,
+  confirmRefusal, confirmSummary, enrollOwnOnly, exposureOf, failingBlockers, failingWarnings, funnelWarning, guideList,
+  initialGuideKey, initialPublicAddress, isJarvisClient, isProxyAddress, isPublicDnsName, lifetimeChoices, lockoutClearsAll,
+  passkeyRowLine, proxyLine, proxyRowLine, proxySaveChanges, proxySaveDialog, publicAddressIssue, publicContinueStep,
+  publicMode, publicModeAction, publicModeDot, publicModeHelper, publicModeLabel, readinessFix, readinessGroups,
+  readinessRowLine, readinessSummary, recentAuth, recentSignInsLine, sessionForEvent, sessionLifetime,
+  sessionLifetimeChanges, sessionLifetimeIssue, sessionLifetimeLine, stepIndex, stepSubtitle, suggestedPublicBase,
+  tierChange, tierDialog, tierLabel, tierRank, totpFallbackDialog, totpFallbackLine, trustedProxiesIssue, warningsToRead,
+  withdrawnBanner, withdrawnFieldsText,
+} from '../src/utils/mcpSettings.js'
 
 const HASH_A = 'a'.repeat(12) + 'b'.repeat(52)
 const HASH_B = 'c'.repeat(64)
@@ -658,4 +670,399 @@ test('setup steps: text kept, empty code null, blank steps dropped; a client fal
   assert.equal(presetForClient({ client_id: 'x', preset: 'codex' }, presets).key, 'codex')
   assert.equal(presetForClient({ client_id: 'claude-code' }, presets).key, 'claude-code')
   assert.equal(presetForClient({ client_id: 'nobody' }, presets), null)
+})
+
+
+// ── Public access ────────────────────────────────────────────────────────────
+
+const NOW = Date.parse('2026-12-02T17:00:00Z')
+
+function check(id, level, ok) {
+  return { id, level, ok, text: id + ' text' }
+}
+
+const READY_CHECKS = [
+  check('address', 'blocker', true), check('container', 'blocker', true), check('client_ip', 'blocker', true),
+  check('container_client_ip', 'blocker', true), check('passkey', 'warning', false), check('totp_fallback', 'warning', true),
+  check('dcr', 'warning', false), check('client_tiers', 'warning', true), check('approval_device', 'warning', true),
+  check('egress', 'manual', null), check('edge', 'manual', null),
+]
+
+function publicPayload({ exposure = {}, readiness, status = {}, ...over } = {}) {
+  const p = payload({ public_base: 'https://intellistock-mcp.example.net', public_reach: 'public', rp_id: 'intellistock-mcp.example.net', ...over })
+  return {
+    ...p,
+    exposure: {
+      in_force: 'public', declared: 'auto', trusted_proxies: ['172.31.250.1/32'], client_ip_header: 'x-forwarded-for',
+      totp_fallback: false, session_idle_days: null, session_max_days: null, jarvis_tier: 'full',
+      public_confirmed: false, public_confirmed_at: null, public_confirmed_by: null, container: null, withdrawn: null,
+      ...exposure,
+    },
+    public_readiness: readiness || { exposure: 'public', confirmed: false, ready: true, checks: READY_CHECKS },
+    status: { ...p.status, ...status },
+  }
+}
+
+test('public mode: private, pending until confirmed, then live', () => {
+  assert.equal(publicMode(payload()), 'private')
+  assert.equal(publicMode(publicPayload({ exposure: { in_force: 'private' } })), 'private')
+  assert.equal(publicMode(publicPayload()), 'pending')
+  assert.equal(publicMode(publicPayload({ exposure: { public_confirmed: true } })), 'live')
+  assert.equal(publicMode(null), 'private')
+  assert.deepEqual(exposureOf(null), {})
+  assert.deepEqual(['private', 'pending', 'live'].map(publicModeLabel), ['Private network', 'Public, not confirmed', 'Public, live'])
+  assert.deepEqual(['private', 'pending', 'live'].map(publicModeDot), ['ui-dot-off', 'ui-dot-warn', 'ui-dot-live'])
+  assert.deepEqual(publicModeAction('private'), { label: 'Make public', destructive: false })
+  assert.deepEqual(publicModeAction('pending'), { label: 'Continue', destructive: false })
+  assert.deepEqual(publicModeAction('live'), { label: 'Stop', destructive: true })
+})
+
+test('address host keeps the port; the passkey host drops it', () => {
+  assert.equal(addressHost('https://mcp.example.com'), 'mcp.example.com')
+  assert.equal(addressHost('https://server7.tail1234.ts.net:8443'), 'server7.tail1234.ts.net:8443')
+  assert.equal(addressHostname('https://server7.tail1234.ts.net:8443'), 'server7.tail1234.ts.net')
+  assert.equal(addressHostname('https://[::1]:8443'), '[::1]')
+  assert.equal(addressHost(null), '')
+  assert.equal(addressHost('not a url'), '')
+})
+
+test('mode row helper names the host and the confirmation time', () => {
+  assert.equal(publicModeHelper(payload()), 'Only your private network reaches server7.tail1234.ts.net:8443')
+  assert.equal(publicModeHelper(payload({ public_base: null })), 'Set a public address first')
+  assert.equal(publicModeHelper(publicPayload()), 'Sign-in on intellistock-mcp.example.net stays closed until you confirm')
+  const live = publicPayload({ exposure: { public_confirmed: true, public_confirmed_at: '2026-12-02T15:00:00Z' } })
+  assert.match(publicModeHelper(live), /^Open on intellistock-mcp\.example\.net since Dec 2, /)
+})
+
+test('withdrawn banner: only while pending after a settings change', () => {
+  const at = '2026-12-02T16:57:00Z'
+  const s = publicPayload({ exposure: { withdrawn: { at, reason: 'settings_changed', fields: ['trusted_proxies', 'client_ip_header'] } } })
+  assert.deepEqual(withdrawnBanner(s, NOW), {
+    title: 'Public sign-in paused',
+    line: 'You changed the trusted proxies and the client address header 3 min ago. Check readiness and confirm again',
+  })
+  assert.equal(withdrawnBanner(publicPayload({ exposure: { withdrawn: { at, reason: 'stopped', fields: [] } } }), NOW), null)
+  assert.equal(withdrawnBanner(publicPayload(), NOW), null)
+  const live = publicPayload({ exposure: { public_confirmed: true, withdrawn: { at, reason: 'settings_changed', fields: [] } } })
+  assert.equal(withdrawnBanner(live, NOW), null)
+  const old = publicPayload({ exposure: { withdrawn: { at: '2026-11-29T10:00:00Z', reason: 'settings_changed', fields: ['public_base'] } } })
+  assert.match(withdrawnBanner(old, NOW).line, /^You changed the public address on Nov 29, /)
+})
+
+test('withdrawn fields in words, joined with commas and "and"', () => {
+  assert.equal(withdrawnFieldsText(['public_base']), 'the public address')
+  assert.equal(withdrawnFieldsText(['public_base', 'exposure', 'totp_fallback']), 'the public address, the exposure and the authenticator code fallback')
+  assert.equal(withdrawnFieldsText(['unknown']), 'the public access settings')
+  assert.equal(withdrawnFieldsText(null), 'the public access settings')
+})
+
+test('continue opens the first incomplete step', () => {
+  assert.equal(publicContinueStep(publicPayload({ public_base: null })), 'address')
+  const noProxy = publicPayload({ readiness: { exposure: 'public', ready: false, checks: [check('address', 'blocker', true), check('client_ip', 'blocker', false)] } })
+  assert.equal(publicContinueStep(noProxy), 'proxy')
+  assert.equal(publicContinueStep(publicPayload()), 'readiness')
+})
+
+test('readiness lines count failing blockers', () => {
+  const failing = { checks: [check('container', 'blocker', false), check('client_ip', 'blocker', false), check('passkey', 'warning', false)] }
+  assert.deepEqual(readinessRowLine(failing), { text: '2 blockers to fix before you confirm', tone: 'warn' })
+  assert.deepEqual(readinessRowLine({ checks: [check('container', 'blocker', false)] }), { text: '1 blocker to fix before you confirm', tone: 'warn' })
+  assert.deepEqual(readinessRowLine({ checks: READY_CHECKS }), { text: 'Ready to confirm', tone: '' })
+  assert.deepEqual(readinessSummary(failing), { text: '2 blockers left', tone: 'warn' })
+  assert.deepEqual(readinessSummary({ checks: READY_CHECKS }), { text: 'Every blocker is fixed', tone: '' })
+  assert.equal(failingBlockers(failing).length, 2)
+  assert.equal(failingWarnings({ checks: READY_CHECKS }).length, 2)
+  assert.equal(warningsToRead({ checks: READY_CHECKS }), '2 warnings to read')
+  assert.equal(warningsToRead({ checks: [] }), '')
+  assert.deepEqual(readinessRowLine(null), { text: 'Ready to confirm', tone: '' })
+})
+
+test('readiness groups: blockers, warnings, check yourself; empty groups left out', () => {
+  const groups = readinessGroups({ checks: READY_CHECKS })
+  assert.deepEqual(groups.map(g => [g.level, g.title, g.checks.length]), [['blocker', 'Blockers', 4], ['warning', 'Warnings', 5], ['manual', 'Check yourself', 2]])
+  assert.deepEqual(readinessGroups({ checks: [check('edge', 'manual', null)] }).map(g => g.title), ['Check yourself'])
+  assert.deepEqual(readinessGroups({ checks: [] }), [])
+  assert.equal(checkState(check('a', 'blocker', true)), 'ok')
+  assert.equal(checkState(check('a', 'blocker', false)), 'blocker')
+  assert.equal(checkState(check('a', 'warning', false)), 'warning')
+  assert.equal(checkState(check('a', 'manual', null)), 'manual')
+})
+
+test('every check id has its fix line and target; passing and unknown checks have none', () => {
+  const ids = ['address', 'container', 'client_ip', 'container_client_ip', 'passkey', 'totp_fallback', 'dcr', 'client_tiers', 'approval_device', 'egress', 'edge']
+  assert.deepEqual(Object.keys(READINESS_FIXES).sort(), [...ids].sort())
+  assert.deepEqual(readinessFix(check('address', 'blocker', false)).target, { step: 'address' })
+  assert.deepEqual(readinessFix(check('client_ip', 'blocker', false)).target, { step: 'proxy' })
+  assert.deepEqual(readinessFix(check('container', 'blocker', false)).target, { row: MCP_ROW_IDS.diagnostics, advanced: true })
+  assert.deepEqual(readinessFix(check('container_client_ip', 'blocker', false)).target, { row: 'mcp-diagnostics', advanced: true })
+  assert.deepEqual(readinessFix(check('passkey', 'warning', false)).target, { row: 'mcp-row-enroll' })
+  assert.deepEqual(readinessFix(check('totp_fallback', 'warning', false)).target, { row: 'mcp-row-totp' })
+  assert.deepEqual(readinessFix(check('dcr', 'warning', false)).target, { row: 'mcp-row-dcr' })
+  assert.deepEqual(readinessFix(check('client_tiers', 'warning', false)).target, { row: 'mcp-apps' })
+  assert.deepEqual(readinessFix(check('approval_device', 'warning', false)).target, { row: 'mcp-row-devices' })
+  assert.equal(readinessFix(check('approval_device', 'warning', false)).line, 'Register your iPhone as an approval device in the iOS app')
+  assert.equal(readinessFix(check('egress', 'manual', null)).line, 'On the host run scripts/mcp_egress_firewall.sh --apply, then --check')
+  assert.equal(readinessFix(check('egress', 'manual', null)).target, null)
+  assert.equal(readinessFix(check('edge', 'manual', null)).target, null)
+  assert.equal(readinessFix(check('address', 'blocker', true)), null)
+  assert.equal(readinessFix(check('something_new', 'blocker', false)), null)
+  assert.equal(readinessFix(null), null)
+})
+
+test('stepper steps and subtitle', () => {
+  assert.deepEqual(PUBLIC_STEPS.map(s => s.name), ['Address', 'Proxy', 'Readiness', 'Confirm'])
+  assert.equal(stepSubtitle('address'), 'Step 1 of 4 · Address')
+  assert.equal(stepSubtitle('readiness'), 'Step 3 of 4 · Readiness')
+  assert.equal(stepIndex('confirm'), 3)
+  assert.equal(stepIndex('nope'), 0)
+})
+
+test('address step: prefilled only with a public (or declared public) address', () => {
+  assert.equal(initialPublicAddress(publicPayload()), 'https://intellistock-mcp.example.net')
+  assert.equal(initialPublicAddress(payload()), '')
+  assert.equal(initialPublicAddress({ ...payload(), exposure: { declared: 'public' } }), 'https://server7.tail1234.ts.net:8443')
+  assert.equal(initialPublicAddress(payload({ public_base: null })), '')
+  assert.equal(publicAddressIssue(''), 'Enter the public address')
+  assert.equal(publicAddressIssue('http://x.example.com'), 'Start with https://')
+  assert.equal(publicAddressIssue('https://x.example.com/'), 'Host and port only, with no path, query or trailing slash')
+  assert.equal(publicAddressIssue('https://X.example.com'), 'Use lowercase')
+  assert.equal(publicAddressIssue('https://x.example.com:443'), 'Leave out the default port :443')
+  assert.equal(publicAddressIssue('https://x.example.com'), '')
+  assert.equal(addressIsNew('https://new.example.com', publicPayload()), true)
+  assert.equal(addressIsNew('https://intellistock-mcp.example.net', publicPayload()), false)
+  assert.equal(addressIsNew('https://new.example.com', payload({ public_base: null })), false)
+})
+
+test('suggested address only for a public DNS name', () => {
+  assert.equal(suggestedPublicBase('app.example.com'), 'https://intellistock-mcp.example.com')
+  assert.equal(suggestedPublicBase('intellistock.dash.pranav.dev'), 'https://intellistock-mcp.pranav.dev')
+  assert.equal(suggestedPublicBase('example.com'), 'https://intellistock-mcp.example.com')
+  for (const h of ['localhost', 'server7', '192.168.1.20', '[::1]', '::1', 'server7.tail1234.ts.net', 'nas.local', 'pi.lan', 'db.internal', 'x.home.arpa', '']) {
+    assert.equal(isPublicDnsName(h), false, h)
+    assert.equal(suggestedPublicBase(h), '', h)
+  }
+})
+
+const GUIDES = {
+  public_base: 'https://intellistock-mcp.example.net',
+  guides: [
+    { key: 'cloudflare', recommended: true, exposure: 'auto', client_ip_header: 'x-forwarded-for', trusted_proxies: ['172.31.250.1/32'] },
+    { key: 'caddy', recommended: false, exposure: 'auto', client_ip_header: 'x-forwarded-for', trusted_proxies: ['172.31.250.1/32'] },
+    { key: 'nginx', recommended: false, exposure: 'auto', client_ip_header: 'x-real-ip', trusted_proxies: ['172.31.250.1/32'] },
+    { key: 'traefik', recommended: false, exposure: 'auto', client_ip_header: 'x-forwarded-for', trusted_proxies: [] },
+    { key: 'tailscale_funnel', recommended: false, exposure: 'public', client_ip_header: 'x-forwarded-for', trusted_proxies: ['172.31.250.1/32'] },
+    null,
+  ],
+}
+
+test('proxy guides: the initial choice', () => {
+  const guides = guideList(GUIDES)
+  assert.equal(guides.length, 5)
+  assert.deepEqual(guideList(null), [])
+  assert.equal(initialGuideKey(publicPayload({ exposure: { client_ip_header: 'x-real-ip' } }), guides, ''), 'nginx')
+  const funnel = publicPayload({ public_base: 'https://server7.tail1234.ts.net', exposure: { declared: 'public' } })
+  assert.equal(initialGuideKey(funnel, guides, 'https://server7.tail1234.ts.net'), 'tailscale_funnel')
+  assert.equal(initialGuideKey(publicPayload({ exposure: { declared: 'public' } }), guides, 'https://intellistock-mcp.example.net'), 'cloudflare')
+  assert.equal(initialGuideKey(publicPayload(), guides, ''), 'cloudflare')
+  assert.equal(initialGuideKey(publicPayload(), guides.filter(g => !g.recommended), ''), 'caddy')
+  assert.equal(initialGuideKey(publicPayload(), [], ''), '')
+})
+
+test('trusted proxies: addresses or CIDR ranges, at most 20', () => {
+  for (const ok of ['172.31.250.1', '172.31.250.1/32', '10.0.0.0/8', '0.0.0.0/0', '::1', 'fd00::/8', '2001:db8::1/128', '::ffff:10.0.0.1', 'fe80:0:0:0:0:0:0:1']) {
+    assert.equal(isProxyAddress(ok), true, ok)
+  }
+  for (const bad of ['172.31.250.256', '172.31.250.1/33', 'fd00::/129', 'proxy.local', '10.0.0.0/8/1', '1.2.3', ':::', '1::2::3', '']) {
+    assert.equal(isProxyAddress(bad), false, bad)
+  }
+  assert.equal(trustedProxiesIssue('172.31.250.1/32, 10.0.0.0/8'), '')
+  assert.equal(trustedProxiesIssue('  '), 'Enter the address your proxy connects from')
+  assert.equal(trustedProxiesIssue('172.31.250.1/32 nope'), 'nope: an IP address or range, like 172.31.250.1/32')
+  assert.equal(trustedProxiesIssue(Array.from({ length: 21 }, (_, i) => '10.0.0.' + i).join(',')), 'At most 20 addresses')
+})
+
+test('proxy save body: only the changed fields; exposure only when it differs from the declared one', () => {
+  const s = publicPayload()
+  const same = { public_base: 'https://intellistock-mcp.example.net', trusted_proxies: '172.31.250.1', client_ip_header: 'x-forwarded-for', exposure: 'auto' }
+  assert.deepEqual(proxySaveChanges(s, same), {})
+  assert.deepEqual(proxySaveChanges(s, { ...same, client_ip_header: 'x-real-ip' }), { client_ip_header: 'x-real-ip' })
+  assert.deepEqual(proxySaveChanges(s, { ...same, trusted_proxies: '10.0.0.0/8\n172.31.250.1/32' }), { trusted_proxies: ['10.0.0.0/8', '172.31.250.1/32'] })
+  assert.deepEqual(proxySaveChanges(s, { ...same, exposure: 'public' }), { exposure: 'public' })
+  assert.deepEqual(proxySaveChanges(s, { ...same, public_base: 'https://new.example.com' }), { public_base: 'https://new.example.com' })
+  assert.deepEqual(proxySaveChanges(s, { ...same, public_base: '' }), {}, 'never clears the address')
+  const unset = publicPayload({ exposure: { trusted_proxies: [], client_ip_header: null, declared: 'public' } })
+  assert.deepEqual(proxySaveChanges(unset, same), { trusted_proxies: ['172.31.250.1'], client_ip_header: 'x-forwarded-for', exposure: 'auto' })
+  assert.deepEqual(proxySaveDialog({ public_base: 'https://x.example.com' }), { title: 'Save public access settings', description: 'The MCP server restarts with the new address (about 10 s)' })
+  assert.equal(proxySaveDialog({ trusted_proxies: [] }).description, 'The MCP server takes the new settings within a few seconds')
+})
+
+test('Tailscale Funnel needs the .ts.net address', () => {
+  assert.equal(funnelWarning('tailscale_funnel', 'https://mcp.example.com'), "Tailscale Funnel serves only this machine's .ts.net name. Go back and use it as the address")
+  assert.equal(funnelWarning('tailscale_funnel', 'https://server7.tail1234.ts.net'), '')
+  assert.equal(funnelWarning('cloudflare', 'https://mcp.example.com'), '')
+})
+
+test('proxy, passkey and confirm summary lines', () => {
+  assert.equal(proxyLine({ client_ip_header: 'x-forwarded-for', trusted_proxies: ['172.31.250.1/32', '10.0.0.0/8'] }), 'x-forwarded-for from 172.31.250.1/32, 10.0.0.0/8')
+  assert.equal(proxyLine({ client_ip_header: 'none', trusted_proxies: ['172.31.250.1/32'] }), '')
+  assert.deepEqual(proxyRowLine(publicPayload()), { text: 'x-forwarded-for from 172.31.250.1/32', tone: '' })
+  assert.deepEqual(proxyRowLine(publicPayload({ exposure: { trusted_proxies: [] } })), { text: 'Not set', tone: 'warn' })
+  assert.deepEqual(passkeyRowLine(publicPayload({ status: { passkeys_by_rp_id: { 'intellistock-mcp.example.net': 2 } } })), { text: '2 passkeys for intellistock-mcp.example.net', tone: '' })
+  assert.deepEqual(passkeyRowLine(publicPayload({ status: { passkeys_by_rp_id: { 'intellistock-mcp.example.net': 1 } } })), { text: '1 passkey for intellistock-mcp.example.net', tone: '' })
+  assert.deepEqual(passkeyRowLine(publicPayload({ status: { passkeys_by_rp_id: { 'server7.tail1234.ts.net': 1 } } })), { text: 'None for intellistock-mcp.example.net yet. Enrol yourself on the new address', tone: 'warn' })
+  assert.deepEqual(confirmSummary(publicPayload()), [
+    { label: 'Address', value: 'https://intellistock-mcp.example.net', mono: true },
+    { label: 'Passkey host', value: 'intellistock-mcp.example.net', mono: true },
+    { label: 'Proxy', value: 'x-forwarded-for from 172.31.250.1/32', mono: false },
+  ])
+})
+
+test('a confirm refused for readiness goes back to the checklist', () => {
+  const r = { exposure: 'public', ready: false, checks: [] }
+  assert.deepEqual(confirmRefusal({ status: 409, body: { detail: 'A blocker fails', public_readiness: r } }), { detail: 'A blocker fails', readiness: r })
+  assert.equal(confirmRefusal({ status: 409, body: { detail: 'Changed elsewhere', code: 'conflict' } }), null)
+  assert.equal(confirmRefusal({ status: 403, body: { code: 'password_incorrect' } }), null)
+})
+
+// ── Access tiers ─────────────────────────────────────────────────────────────
+
+test('tier labels, ranks and descriptions', () => {
+  assert.deepEqual(['read', 'paper', 'full'].map(tierLabel), ['Read only', 'Paper trading', 'Full access'])
+  assert.deepEqual(['read', 'paper', 'full', 'x'].map(tierRank), [0, 1, 2, -1])
+  assert.equal(tierLabel('x'), '')
+  assert.equal(TIER_DESCRIPTIONS.full, 'Everything, including real money')
+})
+
+test('Jarvis is the built-in client or the registry entry with its client id', () => {
+  const s = publicPayload({ exposure: { jarvis_tier: 'paper' } })
+  assert.equal(isJarvisClient({ client_id: 'jarvis', builtin: true }, s), true)
+  assert.equal(isJarvisClient({ client_id: 'jarvis' }, s), true)
+  assert.equal(isJarvisClient({ client_id: 'claude-code' }, s), false)
+  assert.equal(clientTier({ client_id: 'jarvis', tier: 'full' }, s), 'paper')
+  assert.equal(clientTier({ client_id: 'claude-code', tier: 'read' }, s), 'read')
+  assert.equal(clientTier({ client_id: 'old-app' }, s), '')
+})
+
+test('tier change: raising needs the password, lowering does not, Jarvis always does', () => {
+  const s = publicPayload()
+  const app = { client_id: 'claude-ai', name: 'Claude', tier: 'paper' }
+  assert.equal(tierChange(app, s, 'paper'), null)
+  assert.equal(tierChange(app, s, 'bogus'), null)
+  assert.deepEqual(tierChange(app, s, 'full'), { jarvis: false, raise: true, needsPassword: true, body: { tier: 'full' } })
+  assert.deepEqual(tierChange(app, s, 'read'), { jarvis: false, raise: false, needsPassword: false, body: { tier: 'read' } })
+  const jarvis = { client_id: 'jarvis', name: 'Jarvis', tier: 'full' }
+  assert.deepEqual(tierChange(jarvis, s, 'read'), { jarvis: true, raise: false, needsPassword: true, body: { jarvis_tier: 'read' } })
+  assert.deepEqual(tierDialog(app, 'full'), { title: 'Give Claude Full access?', description: 'Everything, including real money' })
+})
+
+// ── Recent sign-ins ──────────────────────────────────────────────────────────
+
+const EVENTS = [
+  { at: '2026-12-02T16:40:00Z', event: 'login_ok', username: 'pranav', client_id: 'claude-ai', ip: '203.0.113.9', session_id: 'abcdef012345', known_device: true },
+  { at: '2026-12-02T16:58:00Z', event: 'login_failed', username: 'pranav', ip: '198.51.100.7', via: 'login' },
+  { at: '2026-12-02T16:59:00Z', event: 'lockout', scope: 'ip' },
+  { at: 'not a time', event: 'enrolled', username: 'pranav' },
+]
+
+test('recent sign-ins: labels, tones, newest first', () => {
+  assert.deepEqual(Object.keys(AUTH_EVENT_LABELS).map(k => authEventLabel({ event: k })), [
+    'Signed in', 'Wrong password', 'Passkey failed', 'Wrong code', 'Locked out', 'New session', 'Enrolled',
+    'Session ended: token reused', 'Session ended',
+  ])
+  assert.equal(authEventLabel({ event: 'brand_new_thing' }), 'Brand new thing')
+  assert.deepEqual(['login_failed', 'passkey_failed', 'totp_failed', 'refresh_reuse_revoked'].map(e => authEventTone({ event: e })), ['error', 'error', 'error', 'error'])
+  assert.equal(authEventTone({ event: 'lockout' }), 'warn')
+  assert.equal(authEventTone({ event: 'login_ok' }), '')
+  const s = publicPayload({ status: { recent_auth: EVENTS } })
+  assert.deepEqual(recentAuth(s).map(e => e.event), ['lockout', 'login_failed', 'login_ok', 'enrolled'])
+  assert.deepEqual(recentAuth(payload()), [])
+})
+
+test('recent sign-in helper line', () => {
+  assert.equal(authEventHelper(EVENTS[0], NOW), 'claude-ai · 203.0.113.9 · 20 min ago · known device')
+  assert.equal(authEventHelper(EVENTS[1], NOW), 'login · 198.51.100.7 · 2 min ago')
+  assert.equal(authEventHelper(EVENTS[2], NOW), '1 min ago')
+  assert.equal(authEventHelper({}, NOW), '')
+})
+
+test('recent sign-ins row: failures in the last hour, else the newest event', () => {
+  assert.deepEqual(recentSignInsLine(publicPayload({ status: { failures_last_hour: 3, recent_auth: EVENTS } }), NOW), { text: '3 failed sign-ins in the last hour', tone: 'warn' })
+  assert.deepEqual(recentSignInsLine(publicPayload({ status: { failures_last_hour: 1 } }), NOW), { text: '1 failed sign-in in the last hour', tone: 'warn' })
+  assert.deepEqual(recentSignInsLine(publicPayload({ status: { failures_last_hour: 0, recent_auth: EVENTS } }), NOW), { text: 'Last: Locked out 1 min ago', tone: '' })
+  assert.deepEqual(recentSignInsLine(publicPayload({ status: { failures_last_hour: null, recent_auth: [] } }), NOW), { text: 'None yet', tone: '' })
+})
+
+test('an event names an active session by id prefix', () => {
+  const sessions = [{ id: 'abcdef0123456789abcdef', client_id: 'claude-ai' }, { id: '0000aaaa11112222' }]
+  assert.equal(sessionForEvent(EVENTS[0], sessions), sessions[0])
+  assert.equal(sessionForEvent({ session_id: 'ABCDEF012345' }, sessions), sessions[0])
+  assert.equal(sessionForEvent({ session_id: 'abc' }, sessions), null)
+  assert.equal(sessionForEvent({ session_id: 'ffffffffffff' }, sessions), null)
+  assert.equal(sessionForEvent({}, sessions), null)
+  assert.equal(sessionForEvent(EVENTS[0], null), null)
+})
+
+// ── Session lifetime, code fallback, lockouts, enrolment ─────────────────────
+
+test('session lifetime: defaults, line, choices, check and body', () => {
+  assert.deepEqual(sessionLifetime({}), { idle: 14, max: 30 })
+  assert.deepEqual(sessionLifetime({ session_idle_days: 7, session_max_days: 90 }), { idle: 7, max: 90 })
+  assert.equal(sessionLifetimeLine({}), 'Ends after 14 days unused, or 30 days after sign-in')
+  assert.equal(sessionLifetimeLine({ session_idle_days: 1, session_max_days: 1 }), 'Ends after 1 day unused, or 1 day after sign-in')
+  assert.deepEqual(SESSION_IDLE_DAYS, [1, 3, 7, 14, 30, 60, 90])
+  assert.deepEqual(SESSION_MAX_DAYS, [1, 7, 14, 30, 60, 90])
+  assert.deepEqual(lifetimeChoices(SESSION_MAX_DAYS, 21), [1, 7, 14, 21, 30, 60, 90])
+  assert.deepEqual(lifetimeChoices(SESSION_MAX_DAYS, 30), SESSION_MAX_DAYS)
+  assert.equal(sessionLifetimeIssue(30, 14), "The unused limit can't be longer than the lifetime")
+  assert.equal(sessionLifetimeIssue(14, 14), '')
+  assert.deepEqual(sessionLifetimeChanges({}, 14, 30), {})
+  assert.deepEqual(sessionLifetimeChanges({}, 7, 30), { session_idle_days: 7 })
+  assert.deepEqual(sessionLifetimeChanges({ session_idle_days: 7 }, 7, 60), { session_max_days: 60 })
+})
+
+test('authenticator code fallback: line and dialog', () => {
+  assert.deepEqual(totpFallbackLine(false), { text: 'Off: only a passkey signs in on the public address', tone: '' })
+  assert.deepEqual(totpFallbackLine(true), { text: 'On: a 6-digit code also signs in from the internet', tone: 'warn' })
+  assert.deepEqual(totpFallbackDialog(true, 'pending'), { title: 'Turn on authenticator code fallback', description: 'A 6-digit code can then stand in for a passkey on the public address' })
+  assert.deepEqual(totpFallbackDialog(false, 'live'), { title: 'Turn off authenticator code fallback', description: 'Only a passkey signs in. Public sign-in pauses until you confirm again' })
+})
+
+test('address and network lockouts; clearing one clears all', () => {
+  assert.equal(lockoutLabel({ scope: 'ip', username: null, address: '203.0.113.9' }), 'Address 203.0.113.9')
+  assert.equal(lockoutLabel({ scope: 'net', username: null, address: '203.0.113.0/24' }), 'Network 203.0.113.0/24')
+  assert.deepEqual(clearLockoutBody({ scope: 'ip', username: null, address: '203.0.113.9' }, 'pw'), { username: null, password: 'pw' })
+  assert.deepEqual(clearLockoutBody({ scope: 'net', username: 'pranav', address: '203.0.113.0/24' }, 'pw'), { username: null, password: 'pw' })
+  assert.equal(lockoutClearsAll({ scope: 'user', username: 'pranav' }), false)
+  assert.equal(lockoutClearsAll({ scope: 'ip', address: '203.0.113.9' }), true)
+  assert.equal(lockoutClearsAll(null), true)
+})
+
+test('on a public address an enrolment link is only for yourself', () => {
+  assert.equal(enrollOwnOnly(publicPayload()), true)
+  assert.equal(enrollOwnOnly(publicPayload({ exposure: { in_force: 'private' } })), false)
+  assert.equal(enrollOwnOnly(payload()), false)
+})
+
+test('a cloud app card says public sign-in is not confirmed while it waits', () => {
+  const chatgpt = { key: 'chatgpt', needs_public: true, available: true, connected: false }
+  assert.equal(presetBadge(chatgpt, publicPayload()), 'Public sign-in not confirmed')
+  assert.equal(presetBadge(chatgpt, publicPayload({ exposure: { public_confirmed: true } })), '')
+  assert.equal(presetBadge(chatgpt, publicPayload({ exposure: { in_force: 'private' } })), '')
+  assert.equal(presetBadge(chatgpt), '')
+  assert.equal(presetBadge({ ...chatgpt, connected: true }, publicPayload()), 'Connected')
+  assert.equal(presetBadge({ ...chatgpt, available: false }, publicPayload()), 'Needs a public address')
+  assert.equal(presetBadge({ key: 'claude-code', needs_public: false, available: true }, publicPayload()), '')
+})
+
+test('after saving public access, re-reading stops once it runs and is ready, or after the window', () => {
+  const at = (over, ready) => publicPayload({
+    updated_at: '2026-12-02T17:00:00Z',
+    status: { last_report_at: '2026-12-02T17:00:03Z', ...over },
+    readiness: { exposure: 'public', ready, checks: [] },
+  })
+  assert.equal(pollFinished(at({ settings_applied: true }, true), { readiness: true }, 2000), true)
+  assert.equal(pollFinished(at({ settings_applied: true }, false), { readiness: true }, 2000), false)
+  assert.equal(pollFinished(at({ settings_applied: false }, true), { readiness: true }, 2000), false)
+  assert.equal(pollFinished(at({ settings_applied: true }, false), { readiness: true }, POLL_WINDOW_MS), true)
+  assert.equal(pollFinished({ ...at({ settings_applied: true }, false), exposure: { in_force: 'private' } }, { readiness: true }, 2000), true)
 })

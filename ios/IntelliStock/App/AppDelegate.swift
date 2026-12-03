@@ -4,8 +4,9 @@ import UserNotifications
 /// The push half of `mobile/ios/Runner/AppDelegate.swift`: makes the app the
 /// notification-center delegate at launch, hands the APNs device token to
 /// `PushService`, and shows banners while the app is in the foreground. The
-/// "update available" push goes to `AppUpdateCenter` instead, and a tapped
-/// MCP_APPROVAL push opens its approval.
+/// "update available" push goes to `AppUpdateCenter` instead, a tapped
+/// MCP_APPROVAL push opens its approval, and a new-sign-in push (MCP_SESSION)
+/// opens Recent sign-ins or, from its End session action, ends that session.
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     private var push: PushService?
     /// A token that arrived before `attach(push:)`, forwarded on attach.
@@ -17,12 +18,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     private var openApproval: ((String) -> Void)?
     /// An approval push tapped before `attach(openApproval:)` (a cold launch from it).
     private var pendingApprovalId: String?
+    /// Opens Settings › MCP server at Recent sign-ins (`AppServices.openMcpSignIns`).
+    private var openMcpSignIns: (() -> Void)?
+    /// Ends an MCP session by id (`AppServices.endMcpSession`).
+    private var endMcpSession: ((String) async -> Bool)?
+    /// A new-sign-in push tapped before `attach(mcpSessions:)`.
+    private var pendingSignInsTap = false
 
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        UNUserNotificationCenter.current().setNotificationCategories([McpSessionPush.notificationCategory()])
         // The web palette on the system bars, before any bar exists.
         DSSystemBars.configure()
         return true
@@ -53,6 +61,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         if let id = pendingApprovalId {
             pendingApprovalId = nil
             openApproval(id)
+        }
+    }
+
+    /// Connects the delegate to the MCP server screen and the session revoke,
+    /// opening a new-sign-in push tapped before it.
+    func attach(openMcpSignIns: @escaping () -> Void, endMcpSession: @escaping (String) async -> Bool) {
+        self.openMcpSignIns = openMcpSignIns
+        self.endMcpSession = endMcpSession
+        if pendingSignInsTap {
+            pendingSignInsTap = false
+            openMcpSignIns()
         }
     }
 
@@ -89,9 +108,35 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didReceive response: UNNotificationResponse
     ) async {
         let info = response.notification.request.content.userInfo
+        if let sessionId = McpSessionPush.sessionId(from: info) {
+            let ends = response.actionIdentifier == McpSessionPush.endActionId
+            await routeSessionPush(sessionId: sessionId, endSession: ends)
+            return
+        }
         let isUpdate = AppUpdateRules.isUpdatePush(info)
         let id = ApprovalPush.approvalId(from: info)
         await routeTap(isUpdate: isUpdate, approvalId: id)
+    }
+
+    /// A new-sign-in push: End session ends it (waiting briefly for the app
+    /// to attach after a cold launch); any other response opens Recent
+    /// sign-ins, held until `attach(openMcpSignIns:endMcpSession:)`.
+    /// Returns whether End session reached the server.
+    @discardableResult
+    func routeSessionPush(sessionId: String, endSession: Bool) async -> Bool {
+        guard endSession else {
+            if let openMcpSignIns {
+                openMcpSignIns()
+            } else {
+                pendingSignInsTap = true
+            }
+            return false
+        }
+        for _ in 0..<20 where self.endMcpSession == nil {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        guard let endMcpSession else { return false }
+        return await endMcpSession(sessionId)
     }
 
     /// Where a tapped push goes: the update sheet, or the approval it names —

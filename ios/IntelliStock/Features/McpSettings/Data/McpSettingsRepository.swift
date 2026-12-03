@@ -17,6 +17,12 @@ nonisolated protocol McpSettingsSource: Sendable {
     func addPreset(_ preset: McpPresetClient, password: String) async throws -> McpSettings
     func updateClient(_ clientId: String, _ change: McpClientChange, password: String?) async throws -> McpSettings
     func removeClient(_ clientId: String) async throws -> McpSettings
+    /// Allows public sign-in on the address in force. 409 while it is private or a blocker fails.
+    func confirmPublic(password: String) async throws -> McpSettings
+    /// Stops public sign-in; no password.
+    func withdrawPublic() async throws -> McpSettings
+    /// How to put each supported reverse proxy in front of `publicBase` (the saved address when nil).
+    func proxyGuides(publicBase: String?) async throws -> McpProxyGuides
 }
 
 /// A 2xx whose body isn't the shape the contract promises.
@@ -95,6 +101,28 @@ nonisolated struct McpSettingsRepository: McpSettingsSource {
     /// `DELETE /mcp/settings/clients/{client_id}`: no password. Its sessions are revoked.
     func removeClient(_ clientId: String) async throws -> McpSettings {
         try Self.settings(from: try await client.delete(Self.clientPath(clientId)))
+    }
+
+    /// `POST /mcp/settings/public-exposure/confirm` `{"password"}`. Answers
+    /// with the settings as `GET` does; 409 `{detail, public_readiness}`
+    /// while the address is private or a blocker fails.
+    func confirmPublic(password: String) async throws -> McpSettings {
+        let body = JSONObject([("password", .string(password))])
+        return try Self.settings(from: try await client.post("/mcp/settings/public-exposure/confirm", body: .object(body)))
+    }
+
+    /// `POST /mcp/settings/public-exposure/withdraw` `{}`: no password.
+    func withdrawPublic() async throws -> McpSettings {
+        try Self.settings(from: try await client.post("/mcp/settings/public-exposure/withdraw", body: .object(JSONObject())))
+    }
+
+    /// `GET /mcp/settings/proxy-guides?public_base=…`; without an address the server uses the saved one.
+    func proxyGuides(publicBase: String?) async throws -> McpProxyGuides {
+        var query: [String: JSON] = [:]
+        if let publicBase, !publicBase.isEmpty { query["public_base"] = .string(publicBase) }
+        let data = try await client.get("/mcp/settings/proxy-guides", query: query)
+        guard data.isObject else { throw kMcpUnexpectedResponse }
+        return McpProxyGuides(json: data)
     }
 
     /// The client's path, its id one percent-encoded segment.

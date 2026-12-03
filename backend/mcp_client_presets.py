@@ -193,13 +193,16 @@ def registerable(preset: Mapping) -> bool:
     return preset.get("registration") == "client_id" and bool(preset.get("client_id"))
 
 
-def address_reach(public_base: str | None) -> str | None:
+def address_reach(public_base: str | None, declared: str | None = None) -> str | None:
     """"private" when the public address is a tailnet, LAN or loopback host, "public" for any other; None without one.
 
-    A cloud-hosted app (claude.ai, ChatGPT) can reach only a public one.
+    A cloud-hosted app (claude.ai, ChatGPT) can reach only a public one. An address the operator declared public
+    (declared "public": Tailscale Funnel on a .ts.net name) is public.
     """
     if not public_base:
         return None
+    if declared == "public":
+        return "public"
     match = re.fullmatch(r"https?://(\[[0-9a-fA-F:.]+\]|[^/:]+)(?::\d+)?", public_base.strip())
     if match is None:
         return None
@@ -283,9 +286,12 @@ def availability(preset: Mapping, *, public_base: str | None, reach: str | None,
 
 
 def views(clients: Sequence[Mapping], *, public_base: str | None, mcp_url: str | None,
-          dcr_enabled: bool) -> list[dict]:
-    """Every preset as the apps show it: registered or not, available or why not, and its filled-in steps."""
-    reach = address_reach(public_base)
+          dcr_enabled: bool, reach: str | None = None) -> list[dict]:
+    """Every preset as the apps show it: registered or not, available or why not, and its filled-in steps.
+
+    reach: who can reach the address (mcp_settings.public_reach); address_reach(public_base) when not given.
+    """
+    reach = reach or address_reach(public_base)
     out = []
     for preset in PRESETS:
         client = client_for(preset, clients)

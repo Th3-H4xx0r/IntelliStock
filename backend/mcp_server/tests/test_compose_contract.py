@@ -114,9 +114,20 @@ def test_pinned_address_is_never_handed_out_dynamically():
     assert gateway in subnet and gateway not in dynamic and gateway != pinned  # outside MCP_ALLOWED_CIDR
 
 
-def test_env_template_names_the_pinned_address_for_the_api():
+MCP_ENV_HEADING = '# MCP server (backend/mcp_server, service "mcp")'
+
+
+def _mcp_env_block() -> str:
+    """The .env.example section for the MCP server: from its heading to the next section's rule."""
     text = (REPO / ".env.example").read_text(encoding="utf-8")
-    block = text[text.index("# MCP server for Jarvis"):]
+    start = text.index(MCP_ENV_HEADING)
+    rule_end = text.index("\n", text.index("\n", start) + 1)     # past the heading's closing rule
+    end = text.find("\n# ---", rule_end)
+    return text[start:] if end == -1 else text[start:end]
+
+
+def test_env_template_names_the_pinned_address_for_the_api():
+    block = _mcp_env_block()
     for needle in ("MCP_ENABLED", "MCP_ALLOWED_CIDR", PINNED_ADDRESS + "/32"):
         assert needle in block
     # The bridge is not internal: the template says what the container can still reach.

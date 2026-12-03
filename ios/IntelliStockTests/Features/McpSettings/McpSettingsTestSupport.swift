@@ -459,6 +459,14 @@ nonisolated final class FakeMcpSource: McpSettingsSource, @unchecked Sendable {
     private var _commandError: (any Error)?
     private var _clientResult: McpSettings?
     private var _clientError: (any Error)?
+    private var _confirmResult: McpSettings?
+    private var _confirmError: (any Error)?
+    private var _withdrawResult: McpSettings?
+    private var _guides: McpProxyGuides?
+    private var _guidesError: (any Error)?
+    private var _confirms: [String] = []
+    private var _withdrawals = 0
+    private var _guideRequests: [String?] = []
 
     private var _readCount = 0
     private var _updates: [(change: McpSettingsChange, password: String?)] = []
@@ -488,6 +496,14 @@ nonisolated final class FakeMcpSource: McpSettingsSource, @unchecked Sendable {
     /// What the client routes answer with; nil repeats the current read.
     var clientResult: McpSettings? { get { locked { _clientResult } } set { locked { _clientResult = newValue } } }
     var clientError: (any Error)? { get { locked { _clientError } } set { locked { _clientError = newValue } } }
+    var confirmResult: McpSettings? { get { locked { _confirmResult } } set { locked { _confirmResult = newValue } } }
+    var confirmError: (any Error)? { get { locked { _confirmError } } set { locked { _confirmError = newValue } } }
+    var withdrawResult: McpSettings? { get { locked { _withdrawResult } } set { locked { _withdrawResult = newValue } } }
+    var guides: McpProxyGuides? { get { locked { _guides } } set { locked { _guides = newValue } } }
+    var guidesError: (any Error)? { get { locked { _guidesError } } set { locked { _guidesError = newValue } } }
+    var confirms: [String] { locked { _confirms } }
+    var withdrawals: Int { locked { _withdrawals } }
+    var guideRequests: [String?] { locked { _guideRequests } }
 
     var readCount: Int { locked { _readCount } }
     var updates: [(change: McpSettingsChange, password: String?)] { locked { _updates } }
@@ -584,6 +600,31 @@ nonisolated final class FakeMcpSource: McpSettingsSource, @unchecked Sendable {
         try locked {
             _clientRemoves.append(clientId)
             return try clientAnswer()
+        }
+    }
+
+    func confirmPublic(password: String) async throws -> McpSettings {
+        try locked {
+            _confirms.append(password)
+            if let _confirmError { throw _confirmError }
+            return _confirmResult ?? _reads.first ?? McpFixtures.settings()
+        }
+    }
+
+    func withdrawPublic() async throws -> McpSettings {
+        try locked {
+            _withdrawals += 1
+            if let _commandError { throw _commandError }
+            return _withdrawResult ?? _reads.first ?? McpFixtures.settings()
+        }
+    }
+
+    func proxyGuides(publicBase: String?) async throws -> McpProxyGuides {
+        try locked {
+            _guideRequests.append(publicBase)
+            if let _guidesError { throw _guidesError }
+            guard let _guides else { throw ApiError(message: "Not Found", statusCode: 404) }
+            return _guides
         }
     }
 

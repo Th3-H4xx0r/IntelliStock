@@ -114,6 +114,9 @@ nonisolated struct McpClient: Hashable, Sendable, Identifiable {
     let monogram: String
     /// How to set the app up against this server. May be empty.
     let setupSteps: [McpSetupStep]
+    /// What it may do; nil from a server without tiers. Jarvis's comes from
+    /// `exposure.jarvis_tier` (`McpSettings.tier(of:)`).
+    let tier: McpTier?
 
     init(json j: JSON) {
         clientId = mcpText(j["client_id"]) ?? ""
@@ -135,6 +138,7 @@ nonisolated struct McpClient: Hashable, Sendable, Identifiable {
         logo = mcpText(j["logo"])
         monogram = mcpText(j["monogram"]) ?? mcpMonogram(name)
         setupSteps = McpSetupStep.list(j["setup_steps"])
+        tier = j["tier"].string.flatMap(McpTier.init(rawValue:))
     }
 
     var id: String { clientId }
@@ -209,25 +213,37 @@ nonisolated struct McpClientPreset: Hashable, Sendable, Identifiable {
     var canConnect: Bool { !connected && registerable && available && !isOther }
 }
 
-/// A sign-in lockout: one user's, or the global one.
+/// A sign-in lockout: one user's, one address's or network's, or the global one.
 nonisolated struct McpLockout: Hashable, Sendable, Identifiable {
-    /// `user` or `global`.
+    /// `user`, `global`, `ip` or `net`.
     let scope: String
     let username: String?
+    /// The locked address (`ip`) or network (`net`).
+    let address: String?
     let until: Date?
 
     init(json j: JSON) {
         scope = mcpText(j["scope"]) ?? "user"
         username = mcpText(j["username"])
+        address = mcpText(j["address"])
         until = DartDateTime.tryParse(j["until"].string)
     }
 
     var isGlobal: Bool { scope == "global" }
+    /// An address's or a network's lockout.
+    var isAddress: Bool { scope == "ip" || scope == "net" }
 
-    var id: String { isGlobal ? "global" : "user:\(username ?? "")" }
+    var id: String {
+        switch scope {
+        case "global": "global"
+        case "ip", "net": "\(scope):\(address ?? "")"
+        default: "user:\(username ?? "")"
+        }
+    }
 
-    /// The user to clear; nil clears every lockout, the global one too.
-    var clearUsername: String? { isGlobal ? nil : username }
+    /// The user to clear; nil clears every lockout, the global one too. An
+    /// address's or network's can only be cleared with all of them.
+    var clearUsername: String? { scope == "user" ? username : nil }
 }
 
 /// An action sent to the MCP container (revoke, clear lockout, enroll).
@@ -275,6 +291,12 @@ nonisolated struct McpServerStatus: Hashable, Sendable {
     let configured: Bool?
     /// Why, when `configured` is false. Never holds a secret.
     let problems: [String]
+    /// Recent sign-ins, failures and lockouts, newest first.
+    let recentAuth: [McpAuthEvent]
+    /// Failed sign-ins in the last hour; nil when the server doesn't say.
+    let failuresLastHour: Int?
+    /// Enrolled passkeys per passkey host.
+    let passkeysByRpId: [String: Int]
 
     init(json j: JSON) {
         listenerRunning = j["listener_running"].bool
@@ -290,6 +312,14 @@ nonisolated struct McpServerStatus: Hashable, Sendable {
         mcpSchemaHash = mcpText(j["mcp_schema_hash"])
         configured = j["configured"].boolValue
         problems = j["problems"].arrayValue.compactMap(mcpText)
+        recentAuth = j["recent_auth"].objectElements.map(McpAuthEvent.init(json:)).filter { !$0.event.isEmpty }
+            .sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
+        failuresLastHour = j["failures_last_hour"].int
+        var passkeys: [String: Int] = [:]
+        for (rpId, count) in j["passkeys_by_rp_id"].objectValue {
+            if let n = count.int { passkeys[rpId] = n }
+        }
+        passkeysByRpId = passkeys
     }
 
     /// Both hashes are known and differ.
@@ -337,6 +367,12 @@ nonisolated struct McpSettings: Hashable, Sendable {
     let clientPresets: [McpClientPreset]
     /// The old sign-in settings were moved into the client registry.
     let registryMigrated: Bool
+    /// Jarvis's client id (deprecated for anything else): picks Jarvis out of `clients`.
+    let jarvisClientId: String?
+    /// The exposure in force and public sign-in's state; nil from an older server.
+    let exposure: McpExposure?
+    /// What public sign-in still needs; nil from an older server.
+    let publicReadiness: McpReadiness?
 
     init(json j: JSON) {
         enabled = j["enabled"].bool
@@ -362,6 +398,9 @@ nonisolated struct McpSettings: Hashable, Sendable {
         clients = j["clients"].objectElements.map(McpClient.init(json:)).filter { !$0.clientId.isEmpty }
         clientPresets = j["client_presets"].objectElements.map(McpClientPreset.init(json:)).filter { !$0.key.isEmpty }
         registryMigrated = j["registry_migrated"].bool
+        jarvisClientId = mcpText(j["jarvis_client_id"])
+        exposure = j["exposure"].isObject ? McpExposure(json: j["exposure"]) : nil
+        publicReadiness = j["public_readiness"].isObject ? McpReadiness(json: j["public_readiness"]) : nil
     }
 
     func source(_ key: String) -> McpValueSource? { sources[key] }
@@ -386,6 +425,20 @@ nonisolated struct McpSettings: Hashable, Sendable {
 
     /// The sessions of one app.
     func sessions(of clientId: String) -> [McpSession] { status.sessions.filter { $0.clientId == clientId } }
+
+    /// Jarvis: the built-in client, or the registry entry with Jarvis's id.
+    func isJarvis(_ client: McpClient) -> Bool {
+        client.builtin || (jarvisClientId != nil && client.clientId == jarvisClientId)
+    }
+
+    /// What an app may do: Jarvis's is `exposure.jarvis_tier`, every other app's its own.
+    func tier(of client: McpClient) -> McpTier? {
+        if isJarvis(client), let exposure { return exposure.jarvisTier }
+        return client.tier
+    }
+
+    /// The address in force is public.
+    var isPublic: Bool { exposure?.isPublic == true }
 
     /// The app set this field (`sources[field] == "app"`), so the server's
     /// own value can be put back with `McpSignInField.useServerValue`.
@@ -417,6 +470,9 @@ nonisolated enum McpFollowUp: Hashable, Sendable {
     case command(String)
     /// Every command leaving "pending".
     case commands
+    /// The Proxy step's save: every readiness blocker passing (or the address
+    /// reading as private, which has nothing to confirm).
+    case readiness
 
     /// `s` shows what this follow-up waits for. Commands sent while MCP is
     /// off wait for it to be turned on, so there is nothing to wait for.
@@ -432,6 +488,9 @@ nonisolated enum McpFollowUp: Hashable, Sendable {
         case .commands:
             guard s.enabled else { return true }
             return !s.commands.contains(where: \.isPending)
+        case .readiness:
+            guard let readiness = s.publicReadiness else { return true }
+            return !readiness.isPublic || readiness.ready
         }
     }
 }
@@ -462,23 +521,59 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
     var chatbotApprovalTtlMin: Int??
     /// Letting apps register themselves.
     var dcrEnabled: Bool?
+    /// auto | public | private.
+    var exposure: String?
+    var trustedProxies: [String]?
+    var clientIpHeader: String?
+    /// A 6-digit code may stand in for a passkey on the public address.
+    var totpFallback: Bool?
+    var sessionIdleDays: Int?
+    var sessionMaxDays: Int?
+    var jarvisTier: McpTier?
 
     init(
         enabled: Bool? = nil,
         publicBase: String?? = nil,
         extraAllowedHosts: [String]?? = nil,
         chatbotApprovalTtlMin: Int?? = nil,
-        dcrEnabled: Bool? = nil
+        dcrEnabled: Bool? = nil,
+        exposure: String? = nil,
+        trustedProxies: [String]? = nil,
+        clientIpHeader: String? = nil,
+        totpFallback: Bool? = nil,
+        sessionIdleDays: Int? = nil,
+        sessionMaxDays: Int? = nil,
+        jarvisTier: McpTier? = nil
     ) {
         self.enabled = enabled
         self.publicBase = publicBase
         self.extraAllowedHosts = extraAllowedHosts
         self.chatbotApprovalTtlMin = chatbotApprovalTtlMin
         self.dcrEnabled = dcrEnabled
+        self.exposure = exposure
+        self.trustedProxies = trustedProxies
+        self.clientIpHeader = clientIpHeader
+        self.totpFallback = totpFallback
+        self.sessionIdleDays = sessionIdleDays
+        self.sessionMaxDays = sessionMaxDays
+        self.jarvisTier = jarvisTier
     }
 
     var isEmpty: Bool {
         enabled == nil && publicBase == nil && extraAllowedHosts == nil && chatbotApprovalTtlMin == nil && dcrEnabled == nil
+            && !touchesPolicy
+    }
+
+    /// Changes a public-exposure or session setting: every such change needs the password.
+    var touchesPolicy: Bool {
+        exposure != nil || trustedProxies != nil || clientIpHeader != nil || totpFallback != nil
+            || sessionIdleDays != nil || sessionMaxDays != nil || jarvisTier != nil
+    }
+
+    /// Changes something a public sign-in confirmation depends on: saving it
+    /// pauses public sign-in until the operator confirms again.
+    var withdrawsConfirmation: Bool {
+        publicBase != nil || exposure != nil || trustedProxies != nil || clientIpHeader != nil || totpFallback != nil
     }
 
     /// Touches the address or hosts: the MCP server restarts to apply it, and apps sign in again.
@@ -492,7 +587,7 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
     func requiresPassword(current: McpSettings?) -> Bool {
         if enabled == true, current?.enabled != true { return true }
         if dcrEnabled == true, current?.dcrEnabled != true { return true }
-        return restartsServer
+        return restartsServer || touchesPolicy
     }
 
     /// The request body: the changed fields in the contract's order, then the
@@ -506,6 +601,13 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
         }
         if let chatbotApprovalTtlMin { pairs.append(("chatbot_approval_ttl_min", JSON(chatbotApprovalTtlMin))) }
         if let dcrEnabled { pairs.append(("dcr_enabled", .bool(dcrEnabled))) }
+        if let exposure { pairs.append(("exposure", .string(exposure))) }
+        if let trustedProxies { pairs.append(("trusted_proxies", .array(trustedProxies.map(JSON.string)))) }
+        if let clientIpHeader { pairs.append(("client_ip_header", .string(clientIpHeader))) }
+        if let totpFallback { pairs.append(("totp_fallback", .bool(totpFallback))) }
+        if let sessionIdleDays { pairs.append(("session_idle_days", .int(sessionIdleDays))) }
+        if let sessionMaxDays { pairs.append(("session_max_days", .int(sessionMaxDays))) }
+        if let jarvisTier { pairs.append(("jarvis_tier", .string(jarvisTier.rawValue))) }
         if let password, !password.isEmpty { pairs.append(("password", .string(password))) }
         return .object(JSONObject(pairs))
     }
@@ -602,18 +704,22 @@ nonisolated struct McpClientChange: Hashable, Sendable {
     var name: String?
     var redirectUris: [String]?
     var enabled: Bool?
+    /// Raising it needs the password; lowering it needs none (the caller
+    /// passes nil).
+    var tier: McpTier?
 
-    init(name: String? = nil, redirectUris: [String]? = nil, enabled: Bool? = nil) {
+    init(name: String? = nil, redirectUris: [String]? = nil, enabled: Bool? = nil, tier: McpTier? = nil) {
         self.name = name
         self.redirectUris = redirectUris
         self.enabled = enabled
+        self.tier = tier
     }
 
-    var isEmpty: Bool { name == nil && redirectUris == nil && enabled == nil }
+    var isEmpty: Bool { name == nil && redirectUris == nil && enabled == nil && tier == nil }
 
-    /// Every change needs the password except turning a client off on its own.
+    /// Every change may need the password except turning a client off on its own.
     var requiresPassword: Bool {
-        !(enabled == false && name == nil && redirectUris == nil)
+        !(enabled == false && name == nil && redirectUris == nil && tier == nil)
     }
 
     /// The request body: the changed fields in the contract's order, then the
@@ -623,6 +729,7 @@ nonisolated struct McpClientChange: Hashable, Sendable {
         if let name { pairs.append(("name", .string(name))) }
         if let redirectUris { pairs.append(("redirect_uris", .array(redirectUris.map(JSON.string)))) }
         if let enabled { pairs.append(("enabled", .bool(enabled))) }
+        if let tier { pairs.append(("tier", .string(tier.rawValue))) }
         if let password, !password.isEmpty { pairs.append(("password", .string(password))) }
         return .object(JSONObject(pairs))
     }

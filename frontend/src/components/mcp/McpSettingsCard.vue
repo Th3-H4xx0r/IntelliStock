@@ -2,8 +2,12 @@
      The MCP server page, top to bottom: the header (on/off switch and one
      status line, plus a banner only when something is wrong), Connect an app
      (McpConnectApps), Connected apps (McpClientsSection), Sign-in & security
-     (enrollment link, sessions, lockouts, approval devices, approval expiry,
-     self-registration) and Advanced (McpAdvancedSection). GET /mcp/settings
+     (enrollment link, sessions, recent sign-ins, session lifetime, lockouts,
+     the authenticator code fallback on a public address, approval devices,
+     approval expiry, self-registration), Public access
+     (McpPublicAccessSection, with its stepper McpPublicStepper) and Advanced
+     (McpAdvancedSection). A readiness "Fix" closes the stepper and scrolls to
+     its row (opening Advanced when the row is in it) with a brief highlight. GET /mcp/settings
      fills it and is re-read every 30 s while visible, and every 2 s for a
      moment after an action. Turning on, adding or approving an app, creating
      an enrollment link and clearing lockouts ask for the password
@@ -84,7 +88,7 @@
         </div>
         <div class="ui-card">
           <ul class="ui-rows">
-            <li class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
+            <li :id="MCP_ROW_IDS.enroll" class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
               <div class="min-w-0">
                 <p class="text-sm text-slate-100">Enrollment link</p>
                 <p class="text-xs text-slate-500 mt-0.5">{{ canEnroll ? 'Sets up sign-in for one user. Single use, valid for 10 minutes' : 'Turn the MCP server on first' }}</p>
@@ -100,12 +104,41 @@
             </li>
             <li class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
               <div class="min-w-0">
+                <p class="text-sm text-slate-100">Recent sign-ins</p>
+                <p class="text-xs mt-0.5" :class="recentLine.tone === 'warn' ? 'text-amber-400' : 'text-slate-500'">{{ recentLine.text }}</p>
+              </div>
+              <button v-if="authEvents.length" type="button" class="ui-btn shrink-0" @click="sheet = 'auth'">View</button>
+            </li>
+            <li class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
+              <div class="min-w-0">
+                <p class="text-sm text-slate-100">Session lifetime</p>
+                <p class="text-xs text-slate-500 mt-0.5">{{ sessionLifetimeLine(exposure) }}</p>
+              </div>
+              <button type="button" class="ui-btn shrink-0" :disabled="dialogBusy" @click="openLifetime">Change</button>
+            </li>
+            <li class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
+              <div class="min-w-0">
                 <p class="text-sm text-slate-100">Lockouts</p>
                 <p class="text-xs mt-0.5" :class="lockouts.length ? 'text-amber-400' : 'text-slate-500'">{{ lockouts.length ? countText(lockouts.length, 'sign-in paused', 'sign-ins paused') + ' after failed attempts' : 'None' }}</p>
               </div>
               <button v-if="lockouts.length" type="button" class="ui-btn shrink-0" @click="sheet = 'lockouts'">Review</button>
             </li>
-            <li class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
+            <li v-if="exposure.in_force === 'public'" :id="MCP_ROW_IDS.totp" class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
+              <div class="min-w-0">
+                <p :id="uid + '-totp'" class="text-sm text-slate-100">Authenticator code fallback</p>
+                <p class="text-xs mt-0.5" :class="totpLine.tone === 'warn' ? 'text-amber-400' : 'text-slate-500'">{{ totpLine.text }}</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                class="ui-switch shrink-0 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
+                :aria-checked="totpOn ? 'true' : 'false'"
+                :aria-labelledby="uid + '-totp'"
+                :disabled="dialogBusy"
+                @click="openTotp"
+              ><span class="ui-switch-knob"></span></button>
+            </li>
+            <li :id="MCP_ROW_IDS.devices" class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
               <div class="min-w-0">
                 <p class="text-sm text-slate-100">Approval devices</p>
                 <p class="text-xs mt-0.5" :class="devicesFailure ? 'text-loss' : 'text-slate-500'">{{ devicesLine }}</p>
@@ -119,7 +152,7 @@
               </div>
               <button type="button" class="ui-btn shrink-0" @click="openTtl">Change</button>
             </li>
-            <li class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
+            <li :id="MCP_ROW_IDS.dcr" class="ui-row min-h-16 py-3 flex items-center justify-between gap-4">
               <div class="min-w-0">
                 <p :id="uid + '-dcr'" class="text-sm text-slate-100">Let apps register themselves</p>
                 <p class="text-xs mt-0.5" :class="dcrFailure ? 'text-loss' : 'text-slate-500'">{{ dcrFailure ? failureText(dcrFailure) : 'New apps wait for your approval before they can sign in' }}</p>
@@ -138,7 +171,19 @@
         </div>
       </section>
 
+      <McpPublicAccessSection
+        class="mt-12"
+        :settings="settings"
+        :now="now"
+        :can-enroll="canEnroll"
+        :busy="busyToggle"
+        @open="openStepper"
+        @stop="askStopPublic"
+        @enroll="openEnroll"
+      />
+
       <McpAdvancedSection
+        ref="advancedSection"
         class="mt-12 pt-8 border-t border-white/[0.06]"
         :settings="settings"
         :now="now"
@@ -165,6 +210,38 @@
         <button type="button" class="ui-btn-primary" @click="sheet = ''">Done</button>
       </template>
     </McpSheet>
+
+    <!-- Recent sign-ins -->
+    <McpSheet v-if="sheet === 'auth'" title="Recent sign-ins" subtitle="Sign-ins, failures and lockouts on the MCP server" wide @close="sheet = ''">
+      <p v-if="!authEvents.length" class="text-sm text-slate-500">None yet</p>
+      <ul v-else class="-mx-6 ui-rows border-y border-white/[0.05]">
+        <li v-for="(e, i) in authEvents" :key="(e.at || '') + ':' + i" class="px-6 py-3 flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <p class="text-sm truncate" :class="EVENT_TONES[authEventTone(e)]">{{ authEventLabel(e) }}<span v-if="e.username" class="text-slate-500"> · {{ e.username }}</span></p>
+            <p class="text-xs text-slate-500 mt-0.5 truncate">{{ authEventHelper(e, now) || '—' }}</p>
+          </div>
+          <button v-if="sessionForEvent(e, sessions)" type="button" class="ui-btn text-loss shrink-0" @click="askRevoke(sessionForEvent(e, sessions))">End session</button>
+        </li>
+      </ul>
+      <template #footer>
+        <button type="button" class="ui-btn-primary" @click="sheet = ''">Done</button>
+      </template>
+    </McpSheet>
+
+    <!-- Make this server public -->
+    <McpPublicStepper
+      v-if="stepper"
+      :settings="settings"
+      :initial-step="stepper"
+      :polling="polling"
+      :reload="reloadNow"
+      :can-enroll="canEnroll"
+      @close="stepper = ''"
+      @saved="onPublicSaved"
+      @confirmed="onPublicConfirmed"
+      @fix="goToRow"
+      @enroll="enrollFromStepper"
+    />
 
     <!-- Lockouts -->
     <McpSheet v-if="sheet === 'lockouts'" title="Lockouts" subtitle="Sign-in pauses after too many failed attempts" @close="sheet = ''">
@@ -201,42 +278,70 @@
       </template>
     </McpSheet>
 
-    <!-- Password step -->
-    <McpPasswordDialog
-      v-if="dialog"
-      :title="dialog.title"
-      :description="dialog.description"
-      :submit-label="dialog.submitLabel"
-      :busy-label="dialog.busyLabel"
-      :busy="dialogBusy"
-      :can-submit="dialogReady"
-      :failure="dialogFailure"
-      @submit="submitDialog"
-      @cancel="closeDialog"
-    >
-      <div v-if="dialog.kind === 'enable' && dialog.needAddress">
-        <label :for="uid + '-en-base'" class="ui-field-label">Public address</label>
-        <input
-          :id="uid + '-en-base'"
-          v-model="enableForm.public_base"
-          type="text"
-          inputmode="url"
-          autocomplete="off"
-          spellcheck="false"
-          placeholder="https://host:8443"
-          class="ui-input"
-          :class="showEnableIssue('public_base') ? 'border-loss/50' : ''"
-          :disabled="dialogBusy"
-          @blur="enableForm.touched = true"
-        />
-        <p v-if="showEnableIssue('public_base')" class="ui-help text-loss">{{ enableFormIssues.public_base }}</p>
-        <p v-else class="ui-help">The https address apps reach this server on</p>
-      </div>
-      <div v-else-if="dialog.kind === 'enroll'">
-        <label :for="uid + '-en-user'" class="ui-field-label">Username</label>
-        <input :id="uid + '-en-user'" v-model="enrollUsername" type="text" autocomplete="off" spellcheck="false" class="ui-input" :disabled="dialogBusy" />
-      </div>
-    </McpPasswordDialog>
+    <!-- Password step (on <body>, above any open sheet) -->
+    <Teleport v-if="dialog" to="body">
+      <McpPasswordDialog
+        :title="dialog.title"
+        :description="dialog.description"
+        :submit-label="dialog.submitLabel"
+        :busy-label="dialog.busyLabel"
+        :busy="dialogBusy"
+        :can-submit="dialogReady"
+        :failure="dialogFailure"
+        @submit="submitDialog"
+        @cancel="closeDialog"
+      >
+        <div v-if="dialog.kind === 'enable' && dialog.needAddress">
+          <label :for="uid + '-en-base'" class="ui-field-label">Public address</label>
+          <input
+            :id="uid + '-en-base'"
+            v-model="enableForm.public_base"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="https://host:8443"
+            class="ui-input"
+            :class="showEnableIssue('public_base') ? 'border-loss/50' : ''"
+            :disabled="dialogBusy"
+            @blur="enableForm.touched = true"
+          />
+          <p v-if="showEnableIssue('public_base')" class="ui-help text-loss">{{ enableFormIssues.public_base }}</p>
+          <p v-else class="ui-help">The https address apps reach this server on</p>
+        </div>
+        <div v-else-if="dialog.kind === 'enroll'">
+          <label :for="uid + '-en-user'" class="ui-field-label">Username</label>
+          <input
+            :id="uid + '-en-user'"
+            v-model="enrollUsername"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            class="ui-input"
+            :class="dialog.ownOnly ? 'text-slate-400 cursor-default' : ''"
+            :readonly="dialog.ownOnly"
+            :aria-describedby="dialog.ownOnly ? uid + '-en-user-help' : undefined"
+            :disabled="dialogBusy"
+          />
+          <p v-if="dialog.ownOnly" :id="uid + '-en-user-help'" class="ui-help">On a public address you can enrol only yourself. Enrol others with the admin CLI</p>
+        </div>
+        <template v-else-if="dialog.kind === 'lifetime'">
+          <div>
+            <label :for="uid + '-idle'" class="ui-field-label">Ends when unused for</label>
+            <select :id="uid + '-idle'" v-model.number="lifetimeForm.idle" class="ui-input" :disabled="dialogBusy">
+              <option v-for="n in idleChoices" :key="n" :value="n">{{ dayText(n) }}</option>
+            </select>
+          </div>
+          <div>
+            <label :for="uid + '-max'" class="ui-field-label">Ends after sign-in at most</label>
+            <select :id="uid + '-max'" v-model.number="lifetimeForm.max" class="ui-input" :class="lifetimeIssue ? 'border-loss/50' : ''" :aria-invalid="!!lifetimeIssue" :disabled="dialogBusy">
+              <option v-for="n in maxChoices" :key="n" :value="n">{{ dayText(n) }}</option>
+            </select>
+            <p v-if="lifetimeIssue" class="ui-help text-loss" role="alert">{{ lifetimeIssue }}</p>
+          </div>
+        </template>
+      </McpPasswordDialog>
+    </Teleport>
 
     <!-- Approval expiry -->
     <div v-if="ttlOpen" class="ui-overlay" role="dialog" aria-modal="true" :aria-labelledby="uid + '-ttl-title'" @keydown.esc="closeTtl">
@@ -298,24 +403,26 @@
       </div>
     </div>
 
-    <!-- Confirm (no password) -->
-    <div v-if="confirmBox" class="ui-overlay" role="dialog" aria-modal="true" :aria-labelledby="uid + '-confirm-title'" @keydown.esc="closeConfirm">
-      <div class="ui-modal max-w-sm">
-        <div class="ui-modal-head">
-          <div class="min-w-0">
-            <h2 :id="uid + '-confirm-title'" class="text-base font-medium text-slate-100">{{ confirmBox.title }}</h2>
-            <p class="text-sm text-slate-500 mt-1">{{ confirmBox.body }}</p>
+    <!-- Confirm (no password), on <body> above any open sheet -->
+    <Teleport v-if="confirmBox" to="body">
+      <div class="ui-overlay" role="dialog" aria-modal="true" :aria-labelledby="uid + '-confirm-title'" @keydown.esc="closeConfirm">
+        <div class="ui-modal max-w-sm">
+          <div class="ui-modal-head">
+            <div class="min-w-0">
+              <h2 :id="uid + '-confirm-title'" class="text-base font-medium text-slate-100">{{ confirmBox.title }}</h2>
+              <p class="text-sm text-slate-500 mt-1">{{ confirmBox.body }}</p>
+            </div>
+          </div>
+          <div v-if="confirmError" class="ui-modal-body">
+            <p class="text-sm text-loss" role="alert">{{ confirmError }}</p>
+          </div>
+          <div class="ui-modal-foot">
+            <button type="button" class="ui-btn-ghost" :disabled="confirmBusy" @click="closeConfirm">Cancel</button>
+            <button ref="confirmBtn" type="button" :class="confirmBox.destructive ? 'ui-btn text-loss' : 'ui-btn'" :disabled="confirmBusy" @click="runConfirm">{{ confirmBusy ? 'Working…' : confirmBox.actionLabel }}</button>
           </div>
         </div>
-        <div v-if="confirmError" class="ui-modal-body">
-          <p class="text-sm text-loss" role="alert">{{ confirmError }}</p>
-        </div>
-        <div class="ui-modal-foot">
-          <button type="button" class="ui-btn-ghost" :disabled="confirmBusy" @click="closeConfirm">Cancel</button>
-          <button ref="confirmBtn" type="button" :class="confirmBox.destructive ? 'ui-btn text-loss' : 'ui-btn'" :disabled="confirmBusy" @click="runConfirm">{{ confirmBusy ? 'Working…' : confirmBox.actionLabel }}</button>
-        </div>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>
 
@@ -324,17 +431,22 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } fro
 import { getUser } from '../../utils/auth.js'
 import {
   clearMcpLockouts, createEnrollmentLink, getMcpSettings, listApprovalDevices, putMcpSettings, removeApprovalDevice,
-  revokeMcpSessions,
+  revokeMcpSessions, withdrawPublicExposure,
 } from '../../composables/useMcpSettingsApi.js'
 import {
-  POLL_INTERVAL_MS, TTL_MAX_MIN, ago, apiFailure, clearLockoutBody, dcrBody, deviceState, disableBody, enableBody,
-  enableIssues, enableNeedsAddress, failureText, fmtWhen, hasIssues, isConflict, lockoutLabel, pollFinished,
-  sessionClientName, statusDot, statusLine, statusProblem, ttlBody, ttlFieldIssue, ttlLabel, withCommand,
+  MCP_ROW_IDS, POLL_INTERVAL_MS, SESSION_IDLE_DAYS, SESSION_MAX_DAYS, TTL_MAX_MIN, addressHost, ago, apiFailure,
+  authEventHelper, authEventLabel, authEventTone, clearLockoutBody, dcrBody, deviceState, disableBody, enableBody,
+  enableIssues, enableNeedsAddress, enrollOwnOnly, exposureOf, failureText, fmtWhen, hasIssues, isConflict,
+  lifetimeChoices, lockoutClearsAll, lockoutLabel, pollFinished, publicMode, recentAuth, recentSignInsLine,
+  sessionClientName, sessionForEvent, sessionLifetime, sessionLifetimeChanges, sessionLifetimeIssue, sessionLifetimeLine,
+  statusDot, statusLine, statusProblem, totpFallbackDialog, totpFallbackLine, ttlBody, ttlFieldIssue, ttlLabel, withCommand,
 } from '../../utils/mcpSettings.js'
 import McpAdvancedSection from './McpAdvancedSection.vue'
 import McpClientsSection from './McpClientsSection.vue'
 import McpConnectApps from './McpConnectApps.vue'
 import McpPasswordDialog from './McpPasswordDialog.vue'
+import McpPublicAccessSection from './McpPublicAccessSection.vue'
+import McpPublicStepper from './McpPublicStepper.vue'
 import McpSheet from './McpSheet.vue'
 
 const uid = 'mcp-' + useId()
@@ -345,7 +457,9 @@ const loading = ref(true)
 const loadFailure = ref(null)
 const now = ref(Date.now())
 const clientsSection = ref(null)
-const sheet = ref('')               // 'sessions' | 'lockouts' | 'devices' | ''
+const advancedSection = ref(null)
+const sheet = ref('')               // 'sessions' | 'auth' | 'lockouts' | 'devices' | ''
+const stepper = ref('')             // the public access stepper's first step, '' when closed
 
 const enabled = computed(() => !!settings.value?.enabled)
 const st = computed(() => settings.value?.status || {})
@@ -354,6 +468,12 @@ const lockouts = computed(() => (Array.isArray(st.value.lockouts) ? st.value.loc
 const dot = computed(() => statusDot(settings.value))
 const problem = computed(() => statusProblem(settings.value))
 const canEnroll = computed(() => enabled.value && !!settings.value?.public_base)
+const exposure = computed(() => exposureOf(settings.value))
+const authEvents = computed(() => recentAuth(settings.value))
+const recentLine = computed(() => recentSignInsLine(settings.value, now.value))
+const totpOn = computed(() => exposure.value.totp_fallback === true)
+const totpLine = computed(() => totpFallbackLine(totpOn.value))
+const EVENT_TONES = { error: 'text-loss', warn: 'text-amber-400', '': 'text-slate-100' }
 const ttlText = computed(() => (settings.value?.chatbot_approval_ttl_min ? ttlLabel(settings.value.chatbot_approval_ttl_min) : 'no limit'))
 
 const headerLine = computed(() => {
@@ -468,12 +588,21 @@ async function loadDevices() {
 }
 
 // ── Password dialog ──────────────────────────────────────────────────────────
-// { kind: 'enable' | 'enroll' | 'clear' | 'dcr', title, description, submitLabel, busyLabel, ... }
+// { kind: 'enable' | 'enroll' | 'clear' | 'dcr' | 'lifetime' | 'totp', title, description, submitLabel, busyLabel, ... }
 const dialog = ref(null)
 const dialogBusy = ref(false)
 const dialogFailure = ref(null)
 const enableForm = ref({ public_base: '', touched: false })
 const enrollUsername = ref('')
+const lifetimeForm = ref({ idle: 14, max: 30 })
+const idleChoices = computed(() => lifetimeChoices(SESSION_IDLE_DAYS, sessionLifetime(exposure.value).idle))
+const maxChoices = computed(() => lifetimeChoices(SESSION_MAX_DAYS, sessionLifetime(exposure.value).max))
+const lifetimeIssue = computed(() => sessionLifetimeIssue(lifetimeForm.value.idle, lifetimeForm.value.max))
+const lifetimeChanges = computed(() => sessionLifetimeChanges(exposure.value, lifetimeForm.value.idle, lifetimeForm.value.max))
+
+function dayText(n) {
+  return n + (n === 1 ? ' day' : ' days')
+}
 
 const enableFormIssues = computed(() => enableIssues(enableForm.value))
 // A format problem shows as soon as there is text; "required" only after the field is left.
@@ -485,6 +614,7 @@ const dialogReady = computed(() => {
   if (!dialog.value) return false
   if (dialog.value.kind === 'enable' && dialog.value.needAddress) return !hasIssues(enableFormIssues.value)
   if (dialog.value.kind === 'enroll') return !!enrollUsername.value.trim()
+  if (dialog.value.kind === 'lifetime') return !lifetimeIssue.value && Object.keys(lifetimeChanges.value).length > 0
   return true
 })
 
@@ -522,6 +652,12 @@ async function submitDialog(password) {
   } else if (d.kind === 'clear') {
     res = await clearMcpLockouts(clearLockoutBody(d.lockout, password))
     if (res.ok) afterCommand(res.body?.command)
+  } else if (d.kind === 'lifetime') {
+    res = await putMcpSettings({ ...lifetimeChanges.value, password })
+    if (res.ok && res.body) onChanged(res.body)
+  } else if (d.kind === 'totp') {
+    res = await putMcpSettings({ totp_fallback: d.on, password })
+    if (res.ok && res.body) onChanged(res.body)
   }
   dialogBusy.value = false
   if (res?.ok) {
@@ -552,6 +688,8 @@ function openEnroll() {
   enrollUsername.value = getUser()?.username || ''
   openDialog({
     kind: 'enroll',
+    // On a public address the server takes only the signed-in user's own username.
+    ownOnly: enrollOwnOnly(settings.value) && !!enrollUsername.value,
     title: 'Create enrollment link',
     description: 'A single-use link that sets up sign-in for this user. Valid for 10 minutes',
     submitLabel: 'Create link',
@@ -560,15 +698,115 @@ function openEnroll() {
 }
 
 function openClear(lockout) {
-  const all = !lockout || lockout.scope === 'global' || lockout.username == null
+  const all = lockoutClearsAll(lockout)
   openDialog({
     kind: 'clear',
     lockout,
     title: all ? 'Clear every lockout' : 'Clear lockout for ' + lockout.username,
-    description: all ? 'Every user, and the global lockout, can sign in again' : lockout.username + ' can sign in again',
+    description: all ? 'Every user, address and network can sign in again' : lockout.username + ' can sign in again',
     submitLabel: 'Clear',
     busyLabel: 'Clearing…',
   })
+}
+
+function openLifetime() {
+  const { idle, max } = sessionLifetime(exposure.value)
+  lifetimeForm.value = { idle, max }
+  openDialog({
+    kind: 'lifetime',
+    title: 'Session lifetime',
+    description: 'A signed-in app has to sign in again after either limit',
+    submitLabel: 'Save',
+    busyLabel: 'Saving…',
+  })
+}
+
+// Either direction needs the password; a live public sign-in pauses until confirmed again.
+function openTotp() {
+  if (!settings.value) return
+  const on = !totpOn.value
+  openDialog({
+    kind: 'totp',
+    on,
+    ...totpFallbackDialog(on, publicMode(settings.value)),
+    submitLabel: on ? 'Turn on' : 'Turn off',
+    busyLabel: on ? 'Turning on…' : 'Turning off…',
+  })
+}
+
+// ── Public access ────────────────────────────────────────────────────────────
+function openStepper(step) {
+  sheet.value = ''
+  stepper.value = step || 'address'
+}
+
+function reloadNow() {
+  return load({ quiet: true })
+}
+
+// Saved from the stepper: re-read until the MCP server runs it and every blocker passes.
+function onPublicSaved(body) {
+  apply(body)
+  startPolling({ readiness: true })
+}
+
+function onPublicConfirmed(body) {
+  apply(body)
+  startPolling({ applied: true })
+}
+
+function enrollFromStepper() {
+  stepper.value = ''
+  openEnroll()
+}
+
+function askStopPublic() {
+  const host = addressHost(settings.value?.public_base) || 'the public address'
+  askConfirm({
+    title: 'Stop public access?',
+    body: 'Sign-in on ' + host + ' stops within a few seconds. Apps already signed in keep working until you end their sessions',
+    actionLabel: 'Stop',
+    destructive: true,
+    run: async () => {
+      const res = await withdrawPublicExposure()
+      if (!res.ok || !res.body) {
+        if (isConflict(res)) load({ quiet: true })
+        return failureText(apiFailure(res, "Couldn't stop public access"))
+      }
+      onChanged(res.body)
+      return ''
+    },
+  })
+}
+
+// A readiness "Fix": close the stepper, open Advanced when the row is in it,
+// then scroll the row into view and highlight it briefly.
+const FLASH_MS = 1600
+let flashTimer = null
+
+async function goToRow(target) {
+  stepper.value = ''
+  if (!target?.row) return
+  if (target.advanced) advancedSection.value?.show()
+  await nextTick()
+  const el = document.getElementById(target.row)
+  if (!el) return
+  const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+  el.scrollIntoView({ behavior: reduce ? 'instant' : 'smooth', block: 'center' })
+  document.querySelectorAll('.mcp-flash').forEach(n => n.classList.remove('mcp-flash'))
+  void el.offsetWidth
+  el.classList.add('mcp-flash')
+  clearTimeout(flashTimer)
+  flashTimer = setTimeout(() => el.classList.remove('mcp-flash'), FLASH_MS)
+  // The sheet hands focus back to its opener as it closes; the row's control (else the row) takes it after.
+  await nextTick()
+  const control = el.querySelector('button:not([disabled]), input:not([disabled]), a[href]')
+  if (control) {
+    control.focus({ preventScroll: true })
+  } else {
+    if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1')
+    el.focus({ preventScroll: true })
+  }
 }
 
 // ── Let apps register themselves ─────────────────────────────────────────────
@@ -790,8 +1028,29 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopPolling()
   if (clock) clearInterval(clock)
+  clearTimeout(flashTimer)
   // Never outlive the view: the link is single use and shown once.
   enrolled.value = null
   dialog.value = null
 })
 </script>
+
+<style>
+/* A row a readiness "Fix" took the operator to: a ring that fades. With
+   reduced motion it shows still, then goes. Only box-shadow changes, so a
+   card's own surface stays. */
+.mcp-flash {
+  border-radius: 0.75rem;
+  animation: mcp-flash 1.6s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes mcp-flash {
+  0%, 45% { box-shadow: 0 0 0 1px rgba(237, 237, 237, 0.32), 0 0 0 5px rgba(237, 237, 237, 0.07); }
+  100% { box-shadow: 0 0 0 1px rgba(237, 237, 237, 0), 0 0 0 5px rgba(237, 237, 237, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mcp-flash {
+    animation: none;
+    box-shadow: 0 0 0 1px rgba(237, 237, 237, 0.32), 0 0 0 5px rgba(237, 237, 237, 0.07);
+  }
+}
+</style>
