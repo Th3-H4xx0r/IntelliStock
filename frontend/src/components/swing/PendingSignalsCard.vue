@@ -179,6 +179,11 @@
             </div>
           </div>
 
+          <p v-if="regradeById[s.id].cushion" class="text-sm mt-3 tabular-nums">
+            <span :class="regradeById[s.id].cushion.above ? 'text-gain' : 'text-loss'">{{ regradeById[s.id].cushion.text }}</span>
+            <span class="text-xs text-slate-500"> · stock at {{ regradeById[s.id].cushion.price }} when scored</span>
+          </p>
+
           <p v-if="regradeById[s.id].changes" class="text-xs text-slate-400 mt-3 tabular-nums max-w-3xl">
             <span class="text-slate-500">Regraded:</span>
             <template v-for="(c, i) in regradeById[s.id].changes" :key="c.label">
@@ -473,6 +478,7 @@ import {
   resendPrompt,
   resendSuccess,
   scoredAtLabel,
+  strikeCushion,
   scoreTone,
   stuckLabel,
   uncertainBadge,
@@ -579,6 +585,7 @@ let disposed = false
 const regradeById = computed(() => Object.fromEntries(signals.value.map(s => [s.id, {
   control: regradeControl(s, nowMs.value),
   scored: scoredAtLabel(s),
+  cushion: strikeCushion(s),
   changes: regradeChanges(s),
   warnings: regradeWarnings(s, nowMs.value),
 }])))

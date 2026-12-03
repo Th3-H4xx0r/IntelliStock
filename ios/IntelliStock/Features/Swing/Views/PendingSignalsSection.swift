@@ -417,6 +417,13 @@ private struct SwingSignalRows: View {
 
             if s.isWheel, !decided {
                 SwingRegradeRows(signal: s, requesting: regrading, deciding: sending, onRegrade: onRegrade)
+                if let cushion = swingStrikeCushion(s) {
+                    Text(cushion.text)
+                        .font(DS.Font.body)
+                        .foregroundStyle(cushion.above ? DS.Palette.gain : DS.Palette.loss)
+                        .monospacedDigit()
+                        .accessibilityLabel("\(cushion.text), at the price it was scored at")
+                }
             }
 
             StatGrid(columns: 2, horizontalSpacing: 16, verticalSpacing: 12) {

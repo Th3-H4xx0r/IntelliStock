@@ -474,6 +474,16 @@ nonisolated private func swingNYStamp(_ at: Date, _ calendar: Calendar) -> Strin
     return "\(weekday) \(swingDayMonth(at, calendar)), \(two(c.hour ?? 0)):\(two(c.minute ?? 0)) ET"
 }
 
+/// "1.63% above strike" for a wheel card, from the stock price the card was
+/// last scored at (a regrade refreshes it; not a live quote), and whether
+/// the stock was above the strike. nil without a strike or a price.
+nonisolated func swingStrikeCushion(_ s: SwingSignal) -> (text: String, above: Bool)? {
+    guard s.isWheel, let strike = s.proposal["strike"]?.double, strike > 0,
+          let price = s.stockPrice, price > 0 else { return nil }
+    let pct = (price - strike) / strike * 100
+    return ("\(dartToStringAsFixed(abs(pct), 2))% \(pct >= 0 ? "above" : "below") strike", pct >= 0)
+}
+
 /// "Scored Mon 16 Nov, 10:42 ET · stock at $140.00": when the card's
 /// current score was made (`regrade.scored_at`, which a rescored regrade
 /// sets and every later block carries; else `created_at`), in New York, and
