@@ -74,6 +74,7 @@ struct PendingSignalsSection: View {
 
     private func loaded(_ state: PendingSignalsState, subtitle: String) -> some View {
         let now = state.asOf ?? Date()
+        let dismissable = state.dismissable(now: now).count
         return DSSection(Self.title, subtitle: subtitle, rowMinHeight: 40) {
             if let error = state.refreshError {
                 SwingNoteRow(text: "Last refresh failed: \(error)")
@@ -97,7 +98,10 @@ struct PendingSignalsSection: View {
                     regrading: state.isRegrading(s.id),
                     onDecide: { decide(s, $0) },
                     onRegrade: { regrade(s) },
-                    onRefresh: { model.refreshOrder(s.id) }
+                    onRefresh: { model.refreshOrder(s.id) },
+                    canDismiss: state.canDismiss(s, now: now),
+                    dismissing: state.dismissing.contains(s.id) || state.dismissingAll,
+                    onDismiss: { dismiss(s) }
                 )
             }
             // 202'd approvals and re-sends: the card and its badge stay until a
@@ -129,6 +133,12 @@ struct PendingSignalsSection: View {
         } footer: {
             Text(Self.footer)
         } accessory: {
+            if dismissable >= 2 {
+                Button("Dismiss all (\(dismissable))") { dismissAll() }
+                    .buttonStyle(.dsGhost)
+                    .disabled(state.dismissingAll)
+                    .accessibilityHint("Takes every card whose order was not placed off the list")
+            }
             demoButton
         }
     }
@@ -222,6 +232,28 @@ struct PendingSignalsSection: View {
             },
             onError: { showToast(Toast(swingErrorText($0), style: .error)) }
         )
+    }
+
+    /// Dismiss on an approved card whose order was not placed. No confirm:
+    /// it never touches the broker. Only a refusal or a failure toasts.
+    private func dismiss(_ signal: SwingSignal) {
+        let model = model
+        let showToast = showToast
+        Task {
+            if let notice = await model.dismiss(signal.id) {
+                showToast(Toast(notice.message, style: notice.isError ? .error : .success))
+            }
+        }
+    }
+
+    private func dismissAll() {
+        let model = model
+        let showToast = showToast
+        Task {
+            if let notice = await model.dismissAll() {
+                showToast(Toast(notice.message, style: notice.isError ? .error : .success))
+            }
+        }
     }
 
     private static func report(_ result: DecisionResult, _ showToast: (Toast) -> Void) {
@@ -327,6 +359,10 @@ private struct SwingSignalRows: View {
     var onRegrade: () -> Void = {}
     /// Refresh, once the card's poll gave up waiting for the broker.
     var onRefresh: () -> Void = {}
+    /// An approved card whose order was not placed offers Dismiss.
+    var canDismiss = false
+    var dismissing = false
+    var onDismiss: () -> Void = {}
 
     @State private var expanded = false
 
@@ -383,7 +419,7 @@ private struct SwingSignalRows: View {
             }
 
             if let line {
-                SwingOrderLineView(line: line, onRefresh: onRefresh)
+                SwingOrderLineView(line: line, onRefresh: onRefresh, onDismiss: canDismiss ? onDismiss : nil, dismissing: dismissing)
             }
 
             if showsButtons {
@@ -619,6 +655,9 @@ private struct SwingSubheaderRow: View {
 private struct SwingOrderLineView: View {
     let line: SwingOrderLine
     let onRefresh: () -> Void
+    /// Dismiss, on an approved card whose order was not placed.
+    var onDismiss: (() -> Void)?
+    var dismissing = false
 
     /// The dot's (or spinner's) column, so the reason lines up under the words.
     @ScaledMetric(relativeTo: .body) private var lead: CGFloat = 16
@@ -675,6 +714,12 @@ private struct SwingOrderLineView: View {
                 Button("Refresh", action: onRefresh)
                     .buttonStyle(.dsSecondary)
                     .accessibilityHint("Checks with the broker again")
+            }
+            if let onDismiss {
+                Button("Dismiss", action: onDismiss)
+                    .buttonStyle(.dsGhost)
+                    .disabled(dismissing)
+                    .accessibilityHint("Takes this card off the list")
             }
         }
     }

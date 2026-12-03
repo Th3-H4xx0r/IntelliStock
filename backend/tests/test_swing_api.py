@@ -284,6 +284,7 @@ _REAL_SUBMIT = interactive_utils.action_submit_live_command
 SWING_ROUTES = [("GET", f"/instances/{IID}/swing/signals"),
                 ("GET", f"/instances/{IID}/swing/signals/sid"),
                 ("POST", f"/instances/{IID}/swing/signals/sid/decision"),
+                ("POST", f"/instances/{IID}/swing/signals/sid/dismiss"),
                 ("GET", f"/instances/{IID}/wheel"),
                 ("GET", f"/instances/{IID}/swing/calibration")]
 
@@ -307,6 +308,7 @@ def test_every_swing_route_refuses_a_caller_without_a_session(method, path):
     ("GET", "/instances/{instance_id}/swing/signals"),
     ("GET", "/instances/{instance_id}/swing/signals/{signal_id}"),
     ("POST", "/instances/{instance_id}/swing/signals/{signal_id}/decision"),
+    ("POST", "/instances/{instance_id}/swing/signals/{signal_id}/dismiss"),
     ("GET", "/instances/{instance_id}/wheel"),
     ("GET", "/instances/{instance_id}/swing/calibration")])
 def test_every_swing_route_is_wired_to_the_session_dependency(method, path):

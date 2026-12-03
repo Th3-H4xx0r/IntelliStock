@@ -1146,3 +1146,40 @@ export function mergeCards(pending, decided, exclude = new Set()) {
   }
   return out.sort((a, b) => String(b.signal.created_at ?? '').localeCompare(String(a.signal.created_at ?? '')))
 }
+
+// -- Dismissing an approved card whose order was not placed -------------------
+// POST .../signals/{id}/dismiss hides the card for good (server-side, so a
+// reload or the other device agrees). The server refuses (409) an order that
+// is working or has shares; this rule only decides where the button shows.
+
+const DISMISSABLE_STATES = ['rejected', 'failed', 'stalled']
+
+/**
+ * True when the card's order never reached a fill: refused, failed, never
+ * picked up, canceled or expired unfilled, or a broker that has not answered
+ * past the page's wait (timed out, or decided over ORDER_POLL_BUDGET_MS ago).
+ */
+export function orderDismissable(order, { timedOut = false, decidedAt = null, nowMs = Date.now() } = {}) {
+  if (!order || typeof order !== 'object') return false
+  const filled = Number(order.filled_qty)
+  if (Number.isFinite(filled) && filled > 0) return false
+  const state = String(order.state || '')
+  if (DISMISSABLE_STATES.includes(state)) return true
+  if (state === 'canceled' || state === 'expired') return true
+  if (ORDER_WAITING_STATES.includes(state)) {
+    if (timedOut) return true
+    const at = Date.parse(decidedAt || '')
+    return Number.isFinite(at) && nowMs - at > ORDER_POLL_BUDGET_MS
+  }
+  return false
+}
+
+/** The notice after Dismiss all: how many went, and the first refusal. */
+export function dismissAllNotice(done, failures = []) {
+  const n = failures.length
+  if (!n) return { tone: 'ok', text: `Dismissed ${done} card${done === 1 ? '' : 's'}` }
+  return {
+    tone: 'error',
+    text: `Dismissed ${done}; ${n} could not be dismissed: ${failures[0] || 'try again'}`,
+  }
+}

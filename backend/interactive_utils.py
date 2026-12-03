@@ -6740,6 +6740,11 @@ class SwingResendConflictError(RuntimeError):
     command for it is still pending or running."""
 
 
+class SwingDismissConflictError(RuntimeError):
+    """A dismiss refused (409): the card is not an approved one, or its order
+    is working or filled at the broker (a live order is never hidden)."""
+
+
 def _swing_log(msg, color="white"):
     try:
         from intellistock_logger import intellistock_logger as _ilog
@@ -6812,7 +6817,57 @@ def action_swing_list_signals(conn, instance_id, status=None, limit=100):
     rows = _swing_read(
         lambda: signals_store.list_signals(real_id, status=(status or None), limit=limit),
         [])
-    return {"signals": _swing_with_orders(real_id, rows)}
+    return {"signals": [r for r in _swing_with_orders(real_id, rows) if not _swing_hidden(r)]}
+
+
+#: The broker holds or filled the order: its card is never dismissed, and a
+#: dismissed card whose order turns live is listed again.
+SWING_ORDER_LIVE = frozenset({"working", "partially_filled", "filled"})
+
+
+def _swing_order_has_shares(order):
+    order = order if isinstance(order, dict) else {}
+    return (str(order.get("state") or "") in SWING_ORDER_LIVE
+            or (_swing_number(order.get("filled_qty")) or 0) > 0)
+
+
+def _swing_hidden(row):
+    """A dismissed card stays out of the lists, unless its order went live
+    (a live or filled order is never hidden)."""
+    return bool(row.get("dismissed_at")) and not _swing_order_has_shares(row.get("order"))
+
+
+def action_swing_dismiss_signal(conn, instance_id, signal_id, dismissed_by=None):
+    """Hide an approved card whose order was not placed (rejected, failed,
+    never picked up, canceled or expired unfilled). It stamps dismissed_at /
+    dismissed_by on the row, which stays for history, and the lists leave it
+    out. It never touches the broker or the order.
+
+    Unknown, or another instance's: LookupError (404). Not an approved card,
+    or an order working, partly or fully filled: SwingDismissConflictError
+    (409). Already dismissed: the row, unchanged."""
+    from swing_trader import signals_store
+    _inst, real_id = _swing_instance(conn, instance_id)
+    signal = _swing_read(lambda: signals_store.get_signal(signal_id), None)
+    if not signal or str(signal.get("instance_id") or "") != real_id:
+        raise LookupError("Signal not found: %s" % signal_id)
+    row = _swing_with_orders(real_id, [signal])[0]
+    status = str(row.get("status") or "")
+    if status not in ("approved", "approved_half", "submitted", "failed"):
+        raise SwingDismissConflictError(
+            "This signal is %s, not an approved card; only an approval whose order "
+            "was not placed can be dismissed." % (status or "unset"))
+    order = row.get("order") if isinstance(row.get("order"), dict) else {}
+    if _swing_order_has_shares(order):
+        raise SwingDismissConflictError(
+            "This order is %s at the broker, so its card cannot be dismissed."
+            % str(order.get("state") or "placed").replace("_", " "))
+    if row.get("dismissed_at"):
+        return {"signal": row}
+    patch = {"dismissed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+             "dismissed_by": str(dismissed_by or "operator")}
+    signals_store.update_signal(signal_id, patch)
+    return {"signal": dict(row, **patch)}
 
 
 def action_swing_get_signal(conn, instance_id, signal_id):

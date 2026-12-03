@@ -65,6 +65,13 @@
         </h2>
         <p class="text-sm text-slate-500 mt-0.5">Scored candidates waiting for your review</p>
       </div>
+      <div class="flex items-center gap-2 shrink-0">
+      <button
+        v-if="dismissableIds.length >= 2"
+        @click="dismissAll"
+        :disabled="dismissingAll"
+        class="ui-btn-ghost h-8 px-3 text-xs text-slate-400 disabled:opacity-40"
+      >{{ dismissingAll ? 'Dismissing…' : `Dismiss all (${dismissableIds.length})` }}</button>
       <button
         @click="load"
         :disabled="loading"
@@ -76,6 +83,7 @@
           {{ loading ? 'progress_activity' : 'refresh' }}
         </span>
       </button>
+      </div>
     </div>
 
     <div class="ui-card overflow-hidden">
@@ -213,6 +221,13 @@
                 @click="trackOrder(s.id)"
                 class="ui-btn-ghost h-7 px-2 text-xs"
               >Refresh</button>
+              <button
+                v-if="kind === 'decided' && dismissableIds.includes(s.id)"
+                @click="dismissOne(s.id)"
+                :disabled="!!dismissing[s.id]"
+                class="ui-btn-ghost h-7 px-2 text-xs text-slate-400 disabled:opacity-40"
+                :aria-label="`Dismiss ${s.symbol}`"
+              >{{ dismissing[s.id] ? 'Dismissing…' : 'Dismiss' }}</button>
             </p>
             <p v-if="statusById[s.id].reason" class="text-sm text-slate-400 mt-1 pl-3.5 leading-relaxed break-words">
               {{ statusById[s.id].reason }}
@@ -421,6 +436,8 @@ import {
   orderStatusView,
   orderTerminal,
   orderWaiting,
+  orderDismissable,
+  dismissAllNotice,
   anyRegradeLive,
   applyLocalRegrades,
   cardSections,
@@ -493,8 +510,17 @@ const tracking = ref({})            // id -> { timedOut } while this page waits 
 const orderTimers = new Map()       // id -> the pending poll timer
 const sendErrors = ref({})          // id -> why the approval POST itself failed (nothing queued)
 let fetchSeq = 0                    // orders the reads: an older answer never overwrites a newer one
+const dismissing = ref({})          // id -> true while its dismiss is out
+const dismissingAll = ref(false)
+const dismissedIds = ref(new Set()) // dismissed on this page: a load in flight never brings one back
 const cards = computed(() => mergeCards(signals.value, decided.value,
-  new Set([...stuck.value.map(s => s.id), ...Object.keys(uncertain.value)])))
+  new Set([...stuck.value.map(s => s.id), ...Object.keys(uncertain.value), ...dismissedIds.value])))
+// Approved cards whose order never reached a fill: each gets a Dismiss.
+const dismissableIds = computed(() => cards.value
+  .filter(({ kind, signal: s }) => kind === 'decided' && orderDismissable(orderOf(s) || fallbackOrder(s), {
+    timedOut: !!tracking.value[s.id]?.timedOut, decidedAt: s.decided_at, nowMs: nowMs.value,
+  }))
+  .map(({ signal: s }) => s.id))
 const sections = computed(() => cardSections({
   loaded: loaded.value, loading: loading.value, signals: signals.value,
   stuck: stuck.value, uncertain: uncertain.value,
@@ -711,6 +737,66 @@ function settleOrder(id, row) {
   stopTracking(id)
   sayOrder(id, row)
   tracking.value = omit(tracking.value, id)
+}
+
+// Dismiss: hides the card for good (stamped on the signal server-side); the
+// broker and its order are never touched. 409: its order is working or has
+// shares, so the card stays and the notice says why.
+async function postDismiss(id) {
+  const instanceAtStart = props.instanceId
+  let res
+  try {
+    res = await fetch(`${signalsUrl()}/${encodeURIComponent(id)}/dismiss`, { method: 'POST', headers: authHeaders() })
+  } catch {
+    return { ok: false, message: 'Could not reach the server.' }
+  }
+  if (disposed || props.instanceId !== instanceAtStart) return { ok: false, message: '' }
+  if (res.ok || res.status === 404) {
+    stopTracking(id)
+    tracking.value = omit(tracking.value, id)
+    decided.value = omit(decided.value, id)
+    dismissedIds.value = new Set([...dismissedIds.value, id])
+    return { ok: true }
+  }
+  let detail = ''
+  try { detail = String((await res.json())?.detail || '') } catch { /* no body */ }
+  if (res.status === 401) {
+    stopPolling()
+    return { ok: false, message: 'Session expired — please sign in again.' }
+  }
+  return { ok: false, message: detail || `Could not dismiss (${res.status})` }
+}
+
+async function dismissOne(id) {
+  if (dismissing.value[id]) return
+  dismissing.value = { ...dismissing.value, [id]: true }
+  try {
+    const out = await postDismiss(id)
+    if (!out.ok && out.message) showNotice('error', out.message)
+  } finally {
+    dismissing.value = omit(dismissing.value, id)
+  }
+}
+
+async function dismissAll() {
+  if (dismissingAll.value) return
+  dismissingAll.value = true
+  const ids = [...dismissableIds.value]
+  let done = 0
+  const failures = []
+  try {
+    for (const id of ids) {
+      dismissing.value = { ...dismissing.value, [id]: true }
+      const out = await postDismiss(id)
+      dismissing.value = omit(dismissing.value, id)
+      if (out.ok) done += 1
+      else if (out.message) failures.push(out.message)
+    }
+    const notice = dismissAllNotice(done, failures)
+    showNotice(notice.tone, notice.text)
+  } finally {
+    dismissingAll.value = false
+  }
 }
 
 // The confirm button: an approval sends a real order, so it is the one
@@ -1205,6 +1291,8 @@ watch(() => props.instanceId, (next, prev) => {
   decided.value = {}
   sessionApproved.clear()
   sendErrors.value = {}
+  dismissedIds.value = new Set()
+  dismissing.value = {}
   // A load still out for the old instance drops its answer; refresh() runs
   // this instance's read after it rather than skipping it.
   refresh()

@@ -179,6 +179,21 @@ struct SwingRepositoryTests {
         #expect(try await repo.resend("i1", "a1").detail == "re-send received — x")
     }
 
+    @Test func dismissPostsToDismissWithNoBodyAndTypesTheAnswer() async throws {
+        let stub = DataStub(json: #"{"signal": {"id": "a1", "dismissed_at": "2026-12-03T15:00:00Z"}}"#)
+        let repo = SwingRepository(client: stub.client)
+        #expect(await repo.dismissSignal(instanceId: "i1", signalId: "a1") == .dismissed)
+        #expect(stub.last?.method == "POST")
+        #expect(stub.last?.path == "/instances/i1/swing/signals/a1/dismiss")
+        #expect(stub.last?.jsonBody == .null)
+        stub.respond(status: 409, json: #"{"detail": "The order is working at the broker."}"#)
+        #expect(await repo.dismissSignal(instanceId: "i1", signalId: "a1") == .conflict("The order is working at the broker."))
+        stub.respond(status: 404, json: #"{"detail": "Signal not found"}"#)
+        #expect(await repo.dismissSignal(instanceId: "i1", signalId: "a1") == .notFound)
+        stub.respond(status: 500, json: #"{"detail": "boom"}"#)
+        #expect(await repo.dismissSignal(instanceId: "i1", signalId: "a1") == .failed("boom"))
+    }
+
     @Test func wheelParsesTheAddendumShapeAndToleratesNulls() async throws {
         let stub = DataStub(json: encode([
             "open_puts": [

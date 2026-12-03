@@ -232,6 +232,37 @@ nonisolated struct UncertainCard: Hashable, Sendable {
     }
 }
 
+/// A sending or unknown approval decided this long ago may be dismissed even
+/// while its poll still runs (swing dismiss, 2026-12-03).
+nonisolated let swingDismissWaitingAfter: TimeInterval = 60
+
+/// Whether an approved card's order may be dismissed — the web's
+/// `orderDismissable` (frontend/src/utils/swing.js): rejected, failed or
+/// stalled; canceled or expired with nothing filled; sending or unknown only
+/// once the card's poll timed out or it was decided over a minute ago. Never
+/// with any filled shares, and never for working, partially_filled, filled
+/// or a state this build does not know.
+nonisolated func swingOrderDismissable(_ order: SwingOrderStatus?, timedOut: Bool, decidedAt: Date?, now: Date) -> Bool {
+    guard let order else { return false }
+    if let filled = order.filledQty, filled > 0 { return false }
+    switch order.state {
+    case "rejected", "failed", "stalled", "canceled", "expired":
+        return true
+    case "sending", "unknown":
+        if timedOut { return true }
+        guard let decidedAt else { return false }
+        return elapsed(decidedAt, now) > swingDismissWaitingAfter
+    default:
+        return false
+    }
+}
+
+/// What a Dismiss (or Dismiss all) tells the operator.
+nonisolated struct SwingDismissNotice: Hashable, Sendable {
+    let message: String
+    let isError: Bool
+}
+
 /// Where a card's short poll after an approval (or a re-send) stands
 /// (wheel-approval broker status, 2026-12-03).
 nonisolated enum SwingOrderWatch: Hashable, Sendable {
@@ -270,6 +301,22 @@ nonisolated struct PendingSignalsState: Hashable, Sendable {
     var notSent: [String: String] = [:]
     /// id -> its short poll after an approval or a re-send.
     var watching: [String: SwingOrderWatch] = [:]
+    /// Signal ids whose dismiss request is in flight.
+    var dismissing: Set<String> = []
+    /// Dismiss all is running.
+    var dismissingAll = false
+
+    /// A decided card whose order was not placed may be dismissed.
+    func canDismiss(_ s: SwingSignal, now: Date) -> Bool {
+        s.status != "pending"
+            && decided.contains { $0.id == s.id }
+            && swingOrderDismissable(s.order, timedOut: watching[s.id] == .timedOut, decidedAt: s.decidedAt, now: now)
+    }
+
+    /// The cards Dismiss all would take off, in list order.
+    func dismissable(now: Date) -> [SwingSignal] {
+        cards.filter { canDismiss($0, now: now) }
+    }
 
     func isDeciding(_ id: String) -> Bool { deciding.contains(id) }
     func isResending(_ id: String) -> Bool { resending.contains(id) }
@@ -318,6 +365,7 @@ nonisolated protocol SwingSignalsSource: Sendable {
     func signal(_ instanceId: String, _ signalId: String) async throws -> SwingSignal
     func recentSignals(_ instanceId: String, limit: Int) async throws -> [SwingSignal]
     func regradeSignal(_ instanceId: String, _ signalId: String) async throws -> SwingSignal
+    func dismissSignal(instanceId: String, signalId: String) async -> SwingDismissOutcome
     func startWheelRun(_ instanceId: String) async throws -> WheelRunStatus
     func wheelRunStatus(_ instanceId: String) async throws -> WheelRunStatus
 }
@@ -387,6 +435,10 @@ final class PendingSignalsModel {
     @ObservationIgnored private var notSentMap: [String: String] = [:]
     /// The waits between a card's status reads after an approval.
     @ObservationIgnored private let orderSleep: PollingSleep
+    /// id -> the generation current when its dismiss landed. A list begun
+    /// before then cannot bring the card back; one begun later that still
+    /// has it (its order went live after all) ends the hide.
+    @ObservationIgnored private var dismissedAt: [String: Int] = [:]
 
     /// A card's status reads after an approval: the broker answers in about
     /// a second, so its answer is on the card long before the 30 s poll. A
@@ -452,6 +504,7 @@ final class PendingSignalsModel {
         fresh.deciding = state.value?.deciding ?? []
         fresh.approving = state.value?.approving ?? []
         fresh.regrading = state.value?.regrading ?? []
+        fresh.dismissing = state.value?.dismissing ?? []
         state = .loaded(apply(fresh, gen, load))
     }
 
@@ -528,6 +581,9 @@ final class PendingSignalsModel {
         decidedCopies = decidedCopies.filter { id, copy in
             found[id] != nil || !reads.contains { $0.rows != nil && $0.statuses.contains(copy.row.status) }
         }
+        // A dismissed card that a list begun after the dismiss still has
+        // came back on purpose (its order went live): show it again.
+        dismissedAt = dismissedAt.filter { id, at in !(gen > at && found[id] != nil) }
         for (id, row) in found where gen >= (decidedCopies[id]?.gen ?? .min) {
             decidedCopies[id] = (row, gen)
         }
@@ -584,6 +640,7 @@ final class PendingSignalsModel {
         let elsewhere = pendingIds
             .union(next.stuck.map(\.id))
             .union(uncertainCards.map { $0.id })
+            .union(dismissedAt.keys)
         next.decided = decidedCards(excluding: elsewhere)
         notSentMap = notSentMap.filter { pendingIds.contains($0.key) }
         next.notSent = notSentMap
@@ -922,6 +979,71 @@ final class PendingSignalsModel {
     private func endWatch(_ id: String) {
         watchMap[id] = nil
         if let current = state.value { state = .loaded(redrawn(current)) }
+    }
+
+    // MARK: Dismiss (swing dismiss, 2026-12-03)
+
+    /// Takes an approved card whose order was not placed off the list for
+    /// good (POST .../dismiss). 200 and 404 remove it at once; a 409 or a
+    /// failure keeps it and says why. nil: nothing to tell the operator.
+    func dismiss(_ id: String) async -> SwingDismissNotice? {
+        switch await dismissOne(id) {
+        case .conflict(let message)?, .failed(let message)?:
+            return SwingDismissNotice(message: message, isError: true)
+        case .dismissed?, .notFound?, nil:
+            return nil
+        }
+    }
+
+    /// Dismisses every dismissable card, one after another, and sums up.
+    func dismissAll() async -> SwingDismissNotice? {
+        guard let current = state.value, !current.dismissingAll else { return nil }
+        let ids = current.dismissable(now: clock()).map(\.id)
+        guard !ids.isEmpty else { return nil }
+        setDismissingAll(true)
+        defer { setDismissingAll(false) }
+        var done = 0
+        var refused: [String] = []
+        for id in ids {
+            switch await dismissOne(id) {
+            case .dismissed?, .notFound?: done += 1
+            case .conflict(let message)?, .failed(let message)?: refused.append(message)
+            case nil: continue
+            }
+        }
+        guard let first = refused.first else { return SwingDismissNotice(message: "Dismissed \(done)", isError: false) }
+        return SwingDismissNotice(message: "Dismissed \(done), \(refused.count) could not be dismissed: \(first)", isError: true)
+    }
+
+    private func setDismissingAll(_ on: Bool) {
+        var next = state.value ?? PendingSignalsState()
+        next.dismissingAll = on
+        state = .loaded(next)
+    }
+
+    /// One dismiss request; nil when ignored (not a decided card, or one
+    /// already in flight).
+    private func dismissOne(_ id: String) async -> SwingDismissOutcome? {
+        guard let current = state.value,
+              !current.dismissing.contains(id),
+              current.decided.contains(where: { $0.id == id })
+        else { return nil }
+        var next = current
+        next.dismissing.insert(id)
+        state = .loaded(next)
+        let outcome = await source().dismissSignal(instanceId: instanceId, signalId: id)
+        var after = state.value ?? PendingSignalsState()
+        after.dismissing.remove(id)
+        switch outcome {
+        case .dismissed, .notFound:
+            dismissedAt[id] = generation
+            unfollow(id)
+            decidedCopies[id] = nil
+            state = .loaded(redrawn(after))
+        case .conflict, .failed:
+            state = .loaded(after)
+        }
+        return outcome
     }
 
     /// 404: the signal is gone (or another instance's). Drops its card.

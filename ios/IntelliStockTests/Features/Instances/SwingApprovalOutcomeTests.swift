@@ -468,6 +468,146 @@ struct SwingDecidedCardsTests {
     }
 }
 
+// MARK: - Dismiss (swing dismiss, 2026-12-03)
+
+@Suite(.serialized)
+struct SwingDismissTests {
+    let clock = SwingTestClock(now0)
+
+    private func start(_ repo: SwingFakeSource) async -> PendingSignalsModel {
+        let model = PendingSignalsModel(instanceId: "swing-paper", source: { repo }, clock: { clock.now }, orderSleep: { _ in })
+        await model.build()
+        return model
+    }
+
+    private func failedRow(_ id: String, _ state: String = "rejected", filled: Double? = nil) -> SwingSignal {
+        orderTestRow(
+            swingTestSignal(id, createdAt: "2026-12-03T13:00:00Z"), state, status: "failed",
+            reason: "Not enough buying power.", filled: filled, decidedAt: "2026-12-03T14:30:00Z"
+        )
+    }
+
+    @Test func theRuleTable() {
+        func ok(_ state: String, filled: Double? = nil, timedOut: Bool = false, decidedAgo: TimeInterval? = 10) -> Bool {
+            swingOrderDismissable(
+                SwingOrderStatus(state: state, filledQty: filled), timedOut: timedOut,
+                decidedAt: decidedAgo.map { now0.addingTimeInterval(-$0) }, now: now0
+            )
+        }
+        for state in ["rejected", "failed", "stalled", "canceled", "expired"] {
+            #expect(ok(state), "\(state)")
+            #expect(ok(state, filled: 0), "\(state) 0 filled")
+            #expect(!ok(state, filled: 3), "\(state) with fills")
+        }
+        for state in ["sending", "unknown"] {
+            #expect(!ok(state), "\(state) fresh")
+            #expect(!ok(state, decidedAgo: nil), "\(state) undated")
+            #expect(ok(state, timedOut: true), "\(state) timed out")
+            #expect(ok(state, decidedAgo: 61), "\(state) over a minute")
+            #expect(!ok(state, filled: 1, timedOut: true), "\(state) with fills")
+        }
+        for state in ["working", "partially_filled", "filled", "not_sent", "mystery"] {
+            #expect(!ok(state, timedOut: true, decidedAgo: 3600), "\(state)")
+        }
+        #expect(!swingOrderDismissable(nil, timedOut: true, decidedAt: nil, now: now0))
+    }
+
+    @Test func a200RemovesTheCardAndAListInFlightCannotBringItBack() async {
+        let repo = SwingGatedSource([swingTestSignal("p1", createdAt: "2026-12-03T14:00:00Z")])
+        repo.listGate.open()
+        repo.failed = [failedRow("f1")]
+        let model = await start(repo)
+        #expect(model.s.canDismiss(model.s.decided[0], now: now0))
+        #expect(!model.s.canDismiss(model.s.signals[0], now: now0))
+        // A poll begun before the dismiss still lists the card.
+        let hold = SwingTestGate()
+        repo.nextListGate = hold
+        let older = Task { await model.refresh() }
+        #expect(await eventually { repo.listCalls == 2 })
+        #expect(await model.dismiss("f1") == nil)
+        #expect(repo.dismissCalls == ["f1"])
+        #expect(ids(model.s.cards) == ["p1"])
+        #expect(model.s.dismissing.isEmpty)
+        hold.open()
+        await older.value
+        #expect(ids(model.s.cards) == ["p1"])
+        // A later list without it keeps it gone; one that has it (its order
+        // went live after all) shows it again.
+        repo.failed = []
+        await model.refresh()
+        #expect(ids(model.s.cards) == ["p1"])
+        repo.submitted = [orderTestRow(swingTestSignal("f1", createdAt: "2026-12-03T13:00:00Z"), "working", decidedAt: "2026-12-03T14:30:00Z")]
+        await model.refresh()
+        #expect(ids(model.s.cards) == ["p1", "f1"])
+    }
+
+    @Test func a409KeepsTheCardAndSaysWhy() async {
+        let repo = SwingFakeSource([])
+        repo.failed = [failedRow("f1")]
+        repo.dismissOutcomes["f1"] = .conflict("The order is working at the broker.")
+        let model = await start(repo)
+        #expect(await model.dismiss("f1") == SwingDismissNotice(message: "The order is working at the broker.", isError: true))
+        #expect(ids(model.s.decided) == ["f1"])
+        #expect(model.s.dismissing.isEmpty)
+    }
+
+    @Test func a404DropsTheCardQuietly() async {
+        let repo = SwingFakeSource([])
+        repo.failed = [failedRow("f1")]
+        repo.dismissOutcomes["f1"] = .notFound
+        let model = await start(repo)
+        #expect(await model.dismiss("f1") == nil)
+        #expect(model.s.decided.isEmpty)
+    }
+
+    @Test func aPendingOrLiveCardIsNeverSent() async {
+        let repo = SwingFakeSource([swingTestSignal("p1")])
+        repo.submitted = [orderTestRow(swingTestSignal("w1", createdAt: "2026-12-03T13:00:00Z"), "working", decidedAt: "2026-12-03T14:30:00Z")]
+        let model = await start(repo)
+        #expect(model.s.dismissable(now: now0).isEmpty)
+        #expect(await model.dismiss("p1") == nil)
+        #expect(await model.dismissAll() == nil)
+        #expect(repo.dismissCalls.isEmpty)
+        // A live card is never offered, though the server is the guard.
+        #expect(!model.s.canDismiss(model.s.decided[0], now: now0))
+    }
+
+    @Test func dismissAllGoesOneByOneAndSumsUp() async {
+        let repo = SwingFakeSource([swingTestSignal("p1")])
+        repo.failed = [failedRow("f1"), failedRow("f2", "failed"), failedRow("f3", "canceled"), failedRow("f4", "canceled", filled: 2)]
+        let model = await start(repo)
+        #expect(Set(ids(model.s.dismissable(now: now0))) == ["f1", "f2", "f3"])
+        #expect(await model.dismissAll() == SwingDismissNotice(message: "Dismissed 3", isError: false))
+        #expect(Set(repo.dismissCalls) == ["f1", "f2", "f3"])
+        #expect(ids(model.s.decided) == ["f4"])
+        #expect(model.s.dismissingAll == false)
+
+        let more = SwingFakeSource([])
+        more.failed = [failedRow("f1"), failedRow("f2"), failedRow("f3")]
+        more.dismissOutcomes = ["f2": .conflict("The order has filled shares."), "f3": .failed("Could not dismiss that card.")]
+        let second = await start(more)
+        #expect(await second.dismissAll() == SwingDismissNotice(
+            message: "Dismissed 1, 2 could not be dismissed: The order has filled shares.", isError: true
+        ))
+        #expect(Set(ids(second.s.decided)) == ["f2", "f3"])
+    }
+
+    @Test func aSendingCardIsOfferedOnceItsPollTimesOut() async {
+        let repo = SwingFakeSource([aapl])
+        repo.decideReceipt = approved200(aapl)
+        let model = await start(repo)
+        _ = await model.decide(aapl, "approve")
+        #expect(!model.s.canDismiss(model.s.decided[0], now: now0))
+        repo.signalAnswers = [.success(orderTestRow(aapl, "sending", status: "approved"))]
+        await model.pollOrders()
+        #expect(model.s.watching["a1"] == .timedOut)
+        #expect(model.s.canDismiss(model.s.decided[0], now: now0))
+        #expect(await model.dismiss("a1") == nil)
+        #expect(model.s.cards.isEmpty)
+        #expect(model.s.watching.isEmpty)
+    }
+}
+
 // MARK: - Copy
 
 struct SwingOrderLineTests {

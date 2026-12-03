@@ -421,3 +421,114 @@ def test_a_swept_failure_with_no_command_says_to_check_open_orders():
 ])
 def test_reasons_read_in_plain_words(raw, said):
     assert interactive_utils._swing_plain_reason(raw) == said
+
+
+# -- dismissing a card whose order was not placed (feat/swing-dismiss-card) ----------
+
+def dismiss(world, sid):
+    return world.api.post(f"/instances/{IID}/swing/signals/{sid}/dismiss")
+
+
+def listed(world, status):
+    return [r["id"] for r in world.api.get(f"/instances/{IID}/swing/signals",
+                                           params={"status": status}).json()["signals"]]
+
+
+def test_a_broker_rejected_card_is_dismissed_for_good_and_kept_for_history(world):
+    def refuse(**kw):
+        raise InsufficientBuyingPower("insufficient buying power for order")
+
+    sid = pending()
+    broker_runs(world, approve(world, sid)["command_id"], service(refuse))
+    assert sid in listed(world, "failed")
+    res = dismiss(world, sid)
+    assert res.status_code == 200, res.text
+    body = res.json()["signal"]
+    assert body["dismissed_by"] == "pranav" and body["dismissed_at"]
+    assert body["order"]["state"] == "rejected"
+    # Gone from the list after a reload; the row stays, stamped, for history.
+    assert sid not in listed(world, "failed")
+    row = signals_store.get_signal(sid)
+    assert row["status"] == "failed" and row["dismissed_at"] == body["dismissed_at"]
+    # Again: the same answer, nothing new written.
+    again = dismiss(world, sid)
+    assert again.status_code == 200 and again.json()["signal"]["dismissed_at"] == body["dismissed_at"]
+
+
+def test_a_gate_failure_and_a_never_sent_approval_can_be_dismissed(world):
+    failed_sid = pending("MSFT")
+    stalled_sid = pending("NVDA")
+    world.store.update(SIGNALS_TABLE, failed_sid, {"status": "failed",
+                                                   "decided_at": RTH.isoformat()})
+    world.store.update(SIGNALS_TABLE, stalled_sid, {"status": "approved",
+                                                    "decided_at": RTH.isoformat()})
+    for sid in (failed_sid, stalled_sid):
+        assert dismiss(world, sid).status_code == 200
+    assert failed_sid not in listed(world, "failed")
+    assert stalled_sid not in listed(world, "approved")
+
+
+@pytest.mark.parametrize("state,qty", [(LifecycleState.ACKNOWLEDGED, None),
+                                       (LifecycleState.PARTIAL, "30"),
+                                       (LifecycleState.FILLED, "74")])
+def test_a_working_or_filled_order_is_409_and_stays_listed(world, state, qty):
+    sid = pending()
+    svc = service()
+    broker_runs(world, approve(world, sid)["command_id"], svc)
+    if state is not LifecycleState.ACKNOWLEDGED:
+        broker_event(svc, sid, state, qty=qty, price="100.6")
+    res = dismiss(world, sid)
+    assert res.status_code == 409
+    assert "cannot be dismissed" in res.json()["detail"]
+    assert "dismissed_at" not in signals_store.get_signal(sid)
+    assert sid in listed(world, "submitted")
+
+
+def test_a_canceled_order_with_shares_is_409_but_unfilled_is_dismissed(world):
+    part, none = pending("AAPL"), pending("MSFT")
+    svc = service()
+    for sid in (part, none):
+        broker_runs(world, approve(world, sid)["command_id"], svc)
+    broker_event(svc, part, LifecycleState.PARTIAL, qty="20", price="100.5")
+    broker_event(svc, part, LifecycleState.CANCELED, qty="20", price="100.5")
+    broker_event(svc, none, LifecycleState.CANCELED)
+    assert dismiss(world, part).status_code == 409
+    assert dismiss(world, none).status_code == 200
+
+
+def test_a_pending_or_operator_rejected_signal_is_409(world):
+    sid = pending()
+    assert dismiss(world, sid).status_code == 409
+    world.api.post(f"/instances/{IID}/swing/signals/{sid}/decision", json={"decision": "reject"})
+    res = dismiss(world, sid)
+    assert res.status_code == 409 and "not an approved card" in res.json()["detail"]
+
+
+def test_dismiss_never_touches_the_broker_or_the_queue(world, monkeypatch):
+    sid = pending()
+    world.store.update(SIGNALS_TABLE, sid, {"status": "failed", "decided_at": RTH.isoformat()})
+
+    def forbidden(*a, **k):
+        raise AssertionError("dismiss queued a broker command")
+
+    monkeypatch.setattr(live_state, "submit_command", forbidden)
+    monkeypatch.setattr(interactive_utils, "action_submit_live_command", forbidden)
+    assert dismiss(world, sid).status_code == 200
+
+
+def test_a_dismissed_card_whose_order_goes_live_is_listed_again(world):
+    sid = pending()
+    svc = service()
+    world_cmd = approve(world, sid)["command_id"]
+    # Dismissed while it still read "sending" (the page stopped waiting) ...
+    assert dismiss(world, sid).status_code == 200
+    assert sid not in listed(world, "approved")
+    # ... then the broker placed it: a live order is never hidden.
+    broker_runs(world, world_cmd, svc)
+    assert sid in listed(world, "submitted")
+
+
+def test_an_unknown_or_foreign_signal_is_404_on_dismiss(world):
+    assert dismiss(world, "nope").status_code == 404
+    sid = pending(instance_id="other")
+    assert dismiss(world, sid).status_code == 404

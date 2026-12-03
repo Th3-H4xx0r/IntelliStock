@@ -108,6 +108,33 @@ struct SnapshotScreensShell {
         }
     }
 
+    /// Approved cards whose order was not placed (rejected, failed) with
+    /// Dismiss, and Dismiss all in the header (swing dismiss, 2026-12-03).
+    /// Over the in-process fake: nothing is sent.
+    @Test func swingDismiss() async throws {
+        let amd = SwingSignal(json: Self.amd)
+        let xle = SwingSignal(json: Self.xle)
+        let repo = SwingFakeSource([])
+        repo.failed = [
+            orderTestRow(amd, "rejected", status: "failed", reason: "Not enough buying power.", decidedAt: "2026-12-03T14:40:00Z"),
+            orderTestRow(xle, "failed", status: "failed", reason: "The option contract could not be resolved.", decidedAt: "2026-12-03T14:30:00Z"),
+        ]
+        let model = PendingSignalsModel(
+            instanceId: "snapshot-swing", source: { repo }, clock: { swingUTC(2026, 12, 3, 15) }, orderSleep: { _ in }
+        )
+        await model.build()
+        try await Snapshot.capture("shell-swing-dismiss") { _ in
+            NavigationStack {
+                List {
+                    PendingSignalsSection(model: model, actions: PendingSignalsActions(), cash: 22_480, showToast: { _ in })
+                }
+                .dsList()
+                .navigationTitle("Swing lab")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+    }
+
     /// The review before approving a sold put (collateral above the cash).
     /// The swing/wheel instance's own detail screen, where the lanes live in
     /// the app: checks the swing cards sit in the restyled list.

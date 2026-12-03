@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import {
   cardSections, decidedOn, foldDecided, fmtQty, fulfilledRows, mergeCards, nextOrderPollDelay,
   nyDate, orderNotice, orderOf, orderStatusView, orderWaiting, ORDER_POLL_BUDGET_MS,
+  orderDismissable, dismissAllNotice,
 } from '../src/utils/swing.js'
 
 const AAPL = { id: 'a', symbol: 'AAPL' }
@@ -152,4 +153,30 @@ test('decided cards alone keep the list from reading empty', () => {
   const base = { loaded: true, loading: false, signals: [], stuck: [], uncertain: {} }
   assert.equal(cardSections(base).empty, true)
   assert.deepEqual([cardSections({ ...base, decided: 1 }).empty, cardSections({ ...base, decided: 1 }).pending], [false, true])
+})
+
+test('Dismiss shows only for an order that never reached a fill', () => {
+  const now = Date.parse('2026-12-03T16:00:00Z')
+  const yes = [
+    { state: 'rejected', reason: 'x' }, { state: 'failed' }, { state: 'stalled' },
+    { state: 'canceled', filled_qty: 0 }, { state: 'expired', filled_qty: null },
+  ]
+  for (const order of yes) assert.equal(orderDismissable(order, { nowMs: now }), true, order.state)
+  const no = [
+    { state: 'working' }, { state: 'partially_filled', filled_qty: 30 }, { state: 'filled', filled_qty: 74 },
+    { state: 'canceled', filled_qty: 20 }, { state: 'expired', filled_qty: 1 }, { state: 'not_sent' }, null,
+  ]
+  for (const order of no) assert.equal(orderDismissable(order, { nowMs: now }), false, order?.state)
+  // Waiting: only once the page stopped waiting, or the approval is over a minute old.
+  const sending = { state: 'sending', waiting: true }
+  assert.equal(orderDismissable(sending, { nowMs: now, decidedAt: '2026-12-03T15:59:30Z' }), false)
+  assert.equal(orderDismissable(sending, { nowMs: now, decidedAt: '2026-12-03T15:58:30Z' }), true)
+  assert.equal(orderDismissable({ state: 'unknown', waiting: true }, { timedOut: true, nowMs: now }), true)
+})
+
+test('Dismiss all says how many went and why any stayed', () => {
+  assert.deepEqual(dismissAllNotice(3), { tone: 'ok', text: 'Dismissed 3 cards' })
+  assert.deepEqual(dismissAllNotice(1), { tone: 'ok', text: 'Dismissed 1 card' })
+  assert.deepEqual(dismissAllNotice(1, ['This order is working at the broker, so its card cannot be dismissed.']),
+    { tone: 'error', text: 'Dismissed 1; 1 could not be dismissed: This order is working at the broker, so its card cannot be dismissed.' })
 })
