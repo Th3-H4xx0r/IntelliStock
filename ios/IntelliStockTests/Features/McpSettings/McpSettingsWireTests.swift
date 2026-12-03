@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UIKit
 @testable import IntelliStock
 
 /// The GET /mcp/settings body read field by field, the status line, the
@@ -420,7 +421,7 @@ struct McpClientWireTests {
         #expect(jarvis.enabled && !jarvis.isPending && jarvis.activeSessions == 1 && jarvis.loopbackAnyPort)
         #expect(jarvis.redirectUris == ["http://127.0.0.1:8765/callback"] && jarvis.addCommand == nil)
         #expect(jarvis.lastUsedAt == date("2026-12-02T16:55:00Z") && jarvis.createdBy == nil)
-        #expect(jarvis.preset == "jarvis" && jarvis.logo == nil && jarvis.monogram == "J")
+        #expect(jarvis.preset == "jarvis" && jarvis.logo == "jarvis" && jarvis.monogram == "J")
         #expect(jarvis.setupSteps.count == 3)
         #expect(jarvis.setupSteps[1] == McpSetupStep(text: "Set Access to Sign in. Under Advanced, enter the client ID:", code: "jarvis"))
         #expect(jarvis.setupSteps[2].code == nil)
@@ -461,7 +462,7 @@ struct McpClientWireTests {
         #expect(claude.steps.count == 2 && !claude.canConnect && !claude.isOther)
 
         let codex = McpFixtures.preset("codex")
-        #expect(!codex.connected && codex.available && codex.canConnect && codex.logo == nil && codex.monogram == "Cx")
+        #expect(!codex.connected && codex.available && codex.canConnect && codex.logo == "codex" && codex.monogram == "Cx")
         #expect(codex.steps.count == 4)
         // A config block keeps its new lines.
         #expect(codex.steps[1].code?.contains("\n[mcp_servers.intellistock.oauth]\n") == true)
@@ -472,7 +473,8 @@ struct McpClientWireTests {
         #expect(cloud.unavailableReason == "Needs a public address. This app connects from the cloud, which can't reach a private address like this one.")
 
         let jarvis = McpFixtures.preset("jarvis")
-        #expect(jarvis.connected && jarvis.docsUrl == nil && jarvis.logo == nil && jarvis.monogram == "J")
+        #expect(jarvis.connected && jarvis.docsUrl == nil && jarvis.logo == "jarvis" && jarvis.monogram == "J")
+        #expect(McpFixtures.preset("chatgpt").logo == "openai" && McpFixtures.preset("vscode").logo == "visualstudiocode")
 
         let other = McpFixtures.preset("other")
         #expect(other.isOther && !other.registerable && other.clientId.isEmpty && other.registration == "manual")
@@ -520,6 +522,21 @@ struct McpClientWireTests {
         #expect(pub.clientPresets.allSatisfy { $0.available })
         #expect(pub.preset("claude-ai")?.canConnect == true && pub.preset("claude-ai")?.unavailableReason == nil)
         #expect(pub.preset("claude-ai")?.steps.first?.code == "https://mcp.example.com/mcp")
+    }
+
+    /// Every card the backend lists has its mark in the asset catalog, so
+    /// none falls back to letters; an unknown or missing logo still does.
+    @Test func everyPlatformCardHasABundledLogo() {
+        for preset in McpBackendFixtures.on.clientPresets {
+            #expect(McpLogo.assetName(preset.logo) != nil, "\(preset.key)")
+        }
+        for client in McpBackendFixtures.on.clients where client.preset != nil {
+            #expect(McpLogo.assetName(client.logo) != nil, "\(client.clientId)")
+        }
+        for logo in McpLogo.known {
+            #expect(UIImage(named: "McpLogo-\(logo)") != nil, "\(logo)")
+        }
+        #expect(McpLogo.assetName("githubcopilot") == nil && McpLogo.assetName(nil) == nil)
     }
 
     @Test func clientsReadTolerantly() {
