@@ -51,8 +51,10 @@ struct SwingOrderReview: Identifiable {
 /// (`SwingOrderReviewModal.vue`): the symbol and side over "Review the order
 /// before it goes to the broker", the plan, the chart, the figures, the
 /// broker's caveat verbatim, then a swipe up that names the order ("Approve
-/// sell 1 QCOM put") and sends it. A recorded approval plays the sent mark
-/// and closes; a failure stays open with its reason.
+/// sell 1 QCOM put") and sends it. A recorded approval closes at once: the
+/// approval only queues the order, so its card on the screen says where it
+/// stands at the broker (wheel-approval broker status, 2026-12-03). A 202
+/// says it was recorded; a failure stays open with its reason.
 struct SwingOrderReviewSheet: View {
     let review: SwingOrderReview
     let cash: Double?
@@ -101,7 +103,7 @@ struct SwingOrderReviewSheet: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    if case .done(let result) = phase, !Self.isSent(result) {
+                    if case .done(let result) = phase, !Self.closesOnItsOwn(result) {
                         Button("Done") { close(result) }
                     }
                 }
@@ -111,7 +113,8 @@ struct SwingOrderReviewSheet: View {
         .interactiveDismissDisabled(phase != .review)
         .sensoryFeedback(trigger: phase) { _, new in
             guard case .done(let result) = new else { return nil }
-            return Self.isSent(result) ? .success : .error
+            // Nothing here is a success: at best the approval was recorded.
+            return result.outcome == .uncertain ? .warning : .error
         }
     }
 
@@ -121,9 +124,16 @@ struct SwingOrderReviewSheet: View {
         result.outcome == .ignored || result.outcome == .regraded
     }
 
-    /// The approval reached the server: the broker takes it from here.
-    nonisolated static func isSent(_ result: DecisionResult) -> Bool {
-        result.outcome == .recorded || result.outcome == .uncertain
+    /// A 200: the approval is recorded and its broker command queued. The
+    /// sheet closes with no result step; the card shows the broker status.
+    nonisolated static func dismissesAtOnce(_ result: DecisionResult) -> Bool {
+        result.outcome == .recorded
+    }
+
+    /// A 202: the result step shows briefly, then the sheet closes; the
+    /// waiting card on the screen carries the advice.
+    nonisolated static func closesOnItsOwn(_ result: DecisionResult) -> Bool {
+        result.outcome == .uncertain
     }
 
     // MARK: Review
@@ -218,8 +228,12 @@ struct SwingOrderReviewSheet: View {
                 }
                 return
             }
+            if Self.dismissesAtOnce(result) {
+                close(result)
+                return
+            }
             withAnimation(DSMotion.ease(0.25)) { phase = .done(result) }
-            if Self.isSent(result) {
+            if Self.closesOnItsOwn(result) {
                 try? await Task.sleep(for: .seconds(1.8))
                 close(result)
             }
@@ -235,9 +249,10 @@ struct SwingOrderReviewSheet: View {
 // `SwipeUpHint` (the hint under the order card) lives in the design system:
 // DesignSystem/Components/SwipeUpHint.swift, shared with the trade review.
 
-/// The result (the web's result step): a gain check that draws itself in
-/// for a sent approval, a loss mark for one that did not go, a quiet info
-/// mark when it is no longer pending; then the title and the server's words.
+/// The result (the web's result step): a quiet info mark that draws itself
+/// in for a recorded approval (a 202) or one no longer pending, a loss mark
+/// for one that did not go; then the title and the server's words. Never a
+/// gain mark: a recorded approval is not an order at the broker yet.
 private struct SwingOrderOutcomeView: View {
     let result: DecisionResult
 
@@ -285,28 +300,29 @@ private struct SwingOrderOutcomeView: View {
 
     private var symbol: String {
         switch result.outcome {
-        case .recorded, .uncertain: "checkmark.circle"
-        case .noLongerPending, .regraded: "info.circle"
+        case .recorded, .uncertain, .noLongerPending, .regraded: "info.circle"
         case .failed, .ignored: "xmark.circle"
         }
     }
 
     private var tint: Color {
         switch result.outcome {
-        case .recorded, .uncertain: DS.Palette.gain
-        case .noLongerPending, .regraded: DS.Text.secondary
+        case .recorded, .uncertain, .noLongerPending, .regraded: DS.Text.secondary
         case .failed, .ignored: DS.Palette.loss
         }
     }
 
-    private var title: String {
-        switch result.outcome {
-        case .recorded: "Sent to the broker"
-        case .uncertain: "Approved"
-        case .noLongerPending: "No longer pending"
-        case .regraded: "Card changed"
-        case .failed, .ignored: "Not sent"
-        }
+    private var title: String { swingReviewOutcomeTitle(result.outcome) }
+}
+
+/// The result step's title. A 200 never shows one (the sheet closes); a 202
+/// is only recorded, so neither says it reached the broker.
+nonisolated func swingReviewOutcomeTitle(_ outcome: DecisionOutcome) -> String {
+    switch outcome {
+    case .recorded, .uncertain: "Approval recorded"
+    case .noLongerPending: "No longer pending"
+    case .regraded: "Card changed"
+    case .failed, .ignored: "Not sent"
     }
 }
 

@@ -253,7 +253,7 @@ struct SwingRegradePresentationTests {
 // MARK: - The model
 
 private func start(_ repo: SwingFakeSource, _ clock: SwingTestClock) async -> PendingSignalsModel {
-    let model = PendingSignalsModel(instanceId: "i1", source: { repo }, clock: { clock.now }, followSleep: nil)
+    let model = PendingSignalsModel(instanceId: "i1", source: { repo }, clock: { clock.now })
     await model.build()
     return model
 }

@@ -58,13 +58,16 @@ nonisolated class SwingFakeSource: SwingSignalsSource, @unchecked Sendable {
     /// Fails only the approved lists; `listError` fails both.
     var approvedError: (any Error)?
     var wheelCalls = 0
-    /// What `GET /live-commands/{id}` answers, by command id (an absent id
-    /// reads pending).
-    var commandStatuses: [String: SwingCommandStatus] = [:]
-    var commandError: (any Error)?
-    private let commandLock = NSLock()
-    private var _commandReads: [String] = []
-    var commandReads: [String] { commandLock.withLock { _commandReads } }
+    /// What `GET .../swing/signals/{id}` answers, in order; the last one
+    /// repeats. Empty: 404.
+    var signalAnswers: [Result<SwingSignal, any Error>] = []
+    private let signalLock = NSLock()
+    private var _signalReads: [String] = []
+    /// The ids `signal(_:_:)` was asked for, in order.
+    var signalReads: [String] { signalLock.withLock { _signalReads } }
+    /// Holds the next `signal(_:_:)` answer only; it is the one current when
+    /// the read was sent.
+    var signalGate: SwingTestGate?
     /// What the unfiltered signal list answers (the wheel's scan links).
     var recent: [SwingSignal] = []
     var recentError: (any Error)?
@@ -143,10 +146,17 @@ nonisolated class SwingFakeSource: SwingSignalsSource, @unchecked Sendable {
         return wheelSnapshot
     }
 
-    func commandStatus(_ commandId: String) async throws -> SwingCommandStatus {
-        commandLock.withLock { _commandReads.append(commandId) }
-        if let commandError { throw commandError }
-        return commandStatuses[commandId] ?? SwingCommandStatus(json: ["id": .string(commandId), "status": "pending"])
+    func signal(_ instanceId: String, _ signalId: String) async throws -> SwingSignal {
+        let answer = signalLock.withLock { () -> Result<SwingSignal, any Error>? in
+            _signalReads.append(signalId)
+            return signalAnswers.count > 1 ? signalAnswers.removeFirst() : signalAnswers.first
+        }
+        if let gate = signalGate {
+            signalGate = nil
+            await gate.wait()
+        }
+        guard let answer else { throw ApiError(message: "Signal not found: \(signalId)", statusCode: 404) }
+        return try answer.get()
     }
 
     func recentSignals(_ instanceId: String, limit: Int) async throws -> [SwingSignal] {
@@ -181,11 +191,42 @@ nonisolated class SwingFakeSource: SwingSignalsSource, @unchecked Sendable {
     }
 }
 
-/// A live command as `GET /live-commands/{id}` answers it.
-func swingTestCommand(_ id: String, _ status: String, error: String? = nil) -> SwingCommandStatus {
-    var json: JSONObject = ["id": .string(id), "status": .string(status)]
-    if let error { json["error"] = .string(error) }
-    return SwingCommandStatus(json: .object(json))
+/// `s` as GET .../swing/signals/{id} answers it: `status` and an `order`
+/// block in `state` (the backend's `_swing_order_view` shape).
+func orderTestRow(
+    _ s: SwingSignal, _ state: String, status: String = "submitted", reason: String? = nil,
+    qty: Double? = nil, filled: Double? = nil, avg: Double? = nil, decidedAt: String? = nil
+) -> SwingSignal {
+    var order: JSONObject = [
+        "state": .string(state),
+        "waiting": .bool(state == "sending" || state == "unknown"),
+        "terminal": .bool(["filled", "rejected", "canceled", "expired", "failed", "not_sent"].contains(state)),
+        "reason": reason.map(JSON.string) ?? .null,
+        "qty": qty.map(JSON.double) ?? .null,
+        "filled_qty": filled.map(JSON.double) ?? .null,
+        "avg_price": avg.map(JSON.double) ?? .null,
+        "client_order_id": .string("swing-\(s.id)"),
+        "broker_order_id": .null,
+        "command_id": "c1",
+        "updated_at": "2026-12-03T15:00:01+00:00",
+    ]
+    if state == "sending" || state == "not_sent" { order["client_order_id"] = .null }
+    var json: JSONObject = [
+        "id": .string(s.id),
+        "lane": .string(s.lane),
+        "symbol": .string(s.symbol),
+        "session": .string(s.session),
+        "created_at": .string(s.createdAt),
+        "score": JSON(s.score),
+        "recommendation": .string(s.recommendation),
+        "reasoning": .string(s.reasoning),
+        "key_risks": .array(s.keyRisks.map(JSON.string)),
+        "proposal": .object(s.proposal),
+        "status": .string(status),
+        "order": .object(order),
+    ]
+    if let decidedAt { json["decided_at"] = .string(decidedAt) }
+    return SwingSignal(json: .object(json))
 }
 
 /// A pending wheel signal the broker claimed and put back (QCOM, 2026-10-02).

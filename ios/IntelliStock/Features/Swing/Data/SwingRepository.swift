@@ -58,6 +58,10 @@ nonisolated struct SwingSignal: Hashable, Sendable, Identifiable {
     let regrade: SwingRegrade?
     /// "manual_scan" for a card a manual wheel run made; "" otherwise.
     let source: String
+    /// Where the order an approval made stands at the broker (the server's
+    /// `order` block); nil when the row has none (pending and never
+    /// refused, rejected by the operator, or an older API build).
+    let order: SwingOrderStatus?
 
     init(json j: JSON) {
         id = swingStr(j["id"])
@@ -78,6 +82,32 @@ nonisolated struct SwingSignal: Hashable, Sendable, Identifiable {
         context = j["context"].orderedObjectValue
         regrade = j["regrade"].isObject ? SwingRegrade(json: j["regrade"]) : nil
         source = swingStr(j["source"])
+        order = j["order"].isObject ? SwingOrderStatus(json: j["order"]) : nil
+    }
+
+    /// `base` as it reads once a decision on this device has landed: its
+    /// new `status` and broker status. Stands in for the row a 200 carries
+    /// when an older API build sent none; every other field is `base`'s.
+    init(_ base: SwingSignal, status: String, order: SwingOrderStatus?) {
+        id = base.id
+        lane = base.lane
+        symbol = base.symbol
+        session = base.session
+        createdAt = base.createdAt
+        score = base.score
+        recommendation = base.recommendation
+        reasoning = base.reasoning
+        keyRisks = base.keyRisks
+        sizeAdjustment = base.sizeAdjustment
+        proposal = base.proposal
+        self.status = status
+        decidedAt = base.decidedAt
+        orderClientId = base.orderClientId
+        claimedAt = base.claimedAt
+        context = base.context
+        regrade = base.regrade
+        source = base.source
+        self.order = order
     }
 
     /// Made by a manual "Run wheel now", not the weekly scan.
@@ -131,6 +161,74 @@ nonisolated struct SwingSignal: Hashable, Sendable, Identifiable {
     var collateral: Double? {
         guard let s = strike, let q = qty else { return nil }
         return s * 100 * Double(q)
+    }
+}
+
+/// A signal's `order` block (backend `_swing_order_view`): where the order
+/// an approval made stands at the broker. The approval only queues a broker
+/// command, so a card reads this back until the broker answers
+/// (wheel-approval broker status, 2026-12-03).
+nonisolated struct SwingOrderStatus: Hashable, Sendable {
+    /// sending | unknown | stalled | working | partially_filled | filled |
+    /// rejected | failed | not_sent | canceled | expired; a later build may
+    /// add more.
+    let state: String
+    /// The broker has not answered yet (sending, unknown): keep polling.
+    let waiting: Bool
+    /// Nothing further will happen to the order.
+    let terminal: Bool
+    /// Why, in plain words ("Not enough buying power."); nil when none.
+    let reason: String?
+    let qty: Double?
+    let filledQty: Double?
+    let avgPrice: Double?
+    let clientOrderId: String?
+    let brokerOrderId: String?
+    let commandId: String?
+    let updatedAt: Date?
+
+    init(
+        state: String, waiting: Bool = false, terminal: Bool = false, reason: String? = nil,
+        qty: Double? = nil, filledQty: Double? = nil, avgPrice: Double? = nil,
+        clientOrderId: String? = nil, brokerOrderId: String? = nil, commandId: String? = nil,
+        updatedAt: Date? = nil
+    ) {
+        self.state = state
+        self.waiting = waiting
+        self.terminal = terminal
+        self.reason = reason
+        self.qty = qty
+        self.filledQty = filledQty
+        self.avgPrice = avgPrice
+        self.clientOrderId = clientOrderId
+        self.brokerOrderId = brokerOrderId
+        self.commandId = commandId
+        self.updatedAt = updatedAt
+    }
+
+    init(json j: JSON) {
+        func text(_ key: String) -> String? {
+            let s = swingStr(j[key]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return s.isEmpty ? nil : s
+        }
+        self.init(
+            state: swingStr(j["state"]),
+            waiting: j["waiting"].bool,
+            terminal: j["terminal"].bool,
+            reason: text("reason"),
+            qty: swingNum(j["qty"]),
+            filledQty: swingNum(j["filled_qty"]),
+            avgPrice: swingNum(j["avg_price"]),
+            clientOrderId: text("client_order_id"),
+            brokerOrderId: text("broker_order_id"),
+            commandId: text("command_id"),
+            updatedAt: DartDateTime.tryParse(swingStr(j["updated_at"]))
+        )
+    }
+
+    /// What the server says right after an approval: queued for the broker.
+    static func sending(commandId: String? = nil) -> SwingOrderStatus {
+        SwingOrderStatus(state: "sending", waiting: true, commandId: commandId)
     }
 }
 
@@ -398,42 +496,39 @@ nonisolated struct DecisionReceipt: Hashable, Sendable {
     /// The broker command an approval queued (`command_id`); nil for a
     /// rejection or when the server had none.
     let commandId: String?
+    /// The decided row (`signal`), with its `order` block; nil when the
+    /// body had none (an older API build, a re-send).
+    let signal: SwingSignal?
+    /// The approval's broker status (top-level `order`): "sending" on a
+    /// 200; nil for a rejection or an older API build.
+    let order: SwingOrderStatus?
 
-    init(uncertain: Bool = false, detail: String = "", commandId: String? = nil) {
+    init(
+        uncertain: Bool = false, detail: String = "", commandId: String? = nil,
+        signal: SwingSignal? = nil, order: SwingOrderStatus? = nil
+    ) {
         self.uncertain = uncertain
         self.detail = detail
         self.commandId = commandId
+        self.signal = signal
+        self.order = order
     }
 
     init(json data: JSON) {
         if data.isObject {
             let command = swingStr(data["command_id"])
+            let row = data["signal"].isObject ? SwingSignal(json: data["signal"]) : nil
             self.init(
                 uncertain: data["uncertain"].bool,
                 detail: swingStr(data["detail"]).trimmingCharacters(in: .whitespacesAndNewlines),
-                commandId: command.isEmpty ? nil : command
+                commandId: command.isEmpty ? nil : command,
+                signal: (row?.id.isEmpty ?? true) ? nil : row,
+                order: data["order"].isObject ? SwingOrderStatus(json: data["order"]) : nil
             )
         } else {
             self = .recorded
         }
     }
-}
-
-/// `GET /live-commands/{id}`: where an approval's broker command stands.
-nonisolated struct SwingCommandStatus: Hashable, Sendable {
-    let id: String
-    /// pending | running | completed | failed.
-    let status: String
-    /// The broker's reason when it failed ("order gate blocked: ...").
-    let error: String
-
-    init(json j: JSON) {
-        id = swingStr(j["id"])
-        status = swingStr(j["status"]).isEmpty ? "pending" : swingStr(j["status"])
-        error = swingStr(j["error"]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    var isTerminal: Bool { status == "completed" || status == "failed" }
 }
 
 // MARK: - Repository
@@ -456,8 +551,8 @@ nonisolated struct SwingRepository: Sendable {
         try await signals(instanceId, "pending").sorted { dartCompare($0.createdAt, $1.createdAt) > 0 }
     }
 
-    /// Signals that read `status` (follow-up 2 reads "submitted" and
-    /// "failed" while a card waits for the broker).
+    /// Signals that read `status` (every load reads "submitted" and
+    /// "failed": today's decided cards and the 202 waiting cards).
     func signalsWithStatus(_ instanceId: String, _ status: String) async throws -> [SwingSignal] {
         try await signals(instanceId, status)
     }
@@ -500,9 +595,15 @@ nonisolated struct SwingRepository: Sendable {
         return DecisionReceipt(json: data)
     }
 
-    /// `GET /live-commands/{id}`: an approval's broker command.
-    func commandStatus(_ commandId: String) async throws -> SwingCommandStatus {
-        SwingCommandStatus(json: try await client.get("/live-commands/\(commandId)"))
+    /// `GET .../swing/signals/{id}` (`{"signal": {...}}`): one signal with
+    /// its broker status, which a card polls after an approval. Throws
+    /// `ApiError` on non-2xx (404: unknown, or another instance's).
+    func signal(_ instanceId: String, _ signalId: String) async throws -> SwingSignal {
+        let data = try await client.get("/instances/\(instanceId)/swing/signals/\(signalId)")
+        let row = SwingSignal(json: data["signal"].isObject ? data["signal"] : data)
+        // A 2xx without a row says nothing about the order: the poll goes on.
+        guard !row.id.isEmpty else { throw ApiError(message: "The server sent no signal.") }
+        return row
     }
 
     /// Every recent signal, any status (the wheel's scan rows link to them).

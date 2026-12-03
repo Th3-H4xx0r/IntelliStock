@@ -111,6 +111,12 @@ private struct InstanceDetailContent: View {
             .task(id: signals.regradeLive) {
                 if signals.regradeLive { await signals.pollRegrades(lifecycle: services.lifecycle) }
             }
+            // An approval's card reads its broker status for a minute, while
+            // the screen is up; a new approval or Refresh starts it again.
+            // Its one toast says what the card says.
+            .task(id: signals.orderPollEpoch) {
+                await signals.pollOrders { toast = Toast($0) }
+            }
             .task(id: account?.id) {
                 if let account { await services.instanceRows.refreshAccounts([account]) }
             }

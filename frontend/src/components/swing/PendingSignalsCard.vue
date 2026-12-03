@@ -6,6 +6,14 @@
      broker rebuilds the order at the live price, so the numbers on a card
      are the proposal, not the fill.
 
+     The approved card stays where it was and shows the order's broker status
+     in place (the API's `order` block): "Sending to the broker…" while the
+     command waits, then the broker's answer (working, filled, rejected with
+     the reason, ...), read by a short poll of GET .../signals/{id} and by
+     every list load, so today's approvals keep their status after a reload.
+     A pending card whose approval did not reach the broker (a 503, or a
+     transient refusal that put it back to pending) says why above Approve.
+
      A decision cannot be undone from here (swing_trader.approvals.decide),
      though a transient broker refusal returns an approval to pending. So
      every button goes through a confirm step, is disabled while its request is in flight, and a
@@ -99,11 +107,34 @@
 
       <div v-else-if="sections.pending" class="divide-y divide-white/[0.05]">
         <div
-          v-for="s in signals"
+          v-for="{ kind, signal: s } in cards"
           :id="swingSignalAnchor(s.id)"
           :key="s.id"
           class="px-5 py-4 scroll-mt-24"
         >
+          <!-- An approved card stays where it was and shows the broker's
+               answer: one status line, and the reason when there is one. -->
+          <template v-if="kind === 'decided'">
+            <div class="flex items-baseline gap-x-3 gap-y-1 flex-wrap">
+              <span class="text-sm font-medium text-slate-100">{{ s.symbol }}</span>
+              <span class="text-xs text-slate-400 capitalize">{{ s.lane }}</span>
+              <span class="text-xs text-slate-400">{{ s.status === 'approved_half' ? 'Approved ½' : 'Approved' }}</span>
+              <span class="text-xs text-slate-500 tabular-nums">
+                Session {{ s.session || '—' }} · {{ s.lane === 'wheel' ? scoredAtLabel(s) : fmtWhen(s.created_at) }}
+              </span>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3 mt-3 max-w-3xl">
+              <div v-for="row in proposalRows(s)" :key="row.label" class="min-w-0">
+                <div class="text-xs text-slate-500">{{ row.label }}</div>
+                <div
+                  class="text-sm text-slate-100 tabular-nums truncate mt-0.5"
+                  :class="row.mono ? 'font-mono text-[13px]' : ''"
+                  :title="row.value"
+                >{{ row.value }}</div>
+              </div>
+            </div>
+          </template>
+          <template v-else>
           <div class="flex items-baseline gap-x-3 gap-y-1 flex-wrap">
             <span class="text-sm font-medium text-slate-100">{{ s.symbol }}</span>
             <span class="text-xs text-slate-400 capitalize">{{ s.lane }}</span>
@@ -166,6 +197,29 @@
             <span class="text-slate-500">Risks</span> {{ joinKeyRisks(s.key_risks) }}
           </p>
 
+          </template>
+
+          <div v-if="statusById[s.id]" class="mt-3 max-w-3xl" role="status" aria-live="polite">
+            <p class="flex items-center gap-2 text-sm min-h-6" :class="statusTextClass(statusById[s.id].tone)">
+              <span
+                v-if="statusById[s.id].spinner"
+                class="material-symbols-outlined text-[16px] leading-none animate-spin text-slate-400 -ml-0.5"
+                aria-hidden="true"
+              >progress_activity</span>
+              <span v-else class="ui-dot" :class="statusDotClass(statusById[s.id].tone)"></span>
+              <span class="tabular-nums">{{ statusById[s.id].line }}</span>
+              <button
+                v-if="statusById[s.id].refresh"
+                @click="trackOrder(s.id)"
+                class="ui-btn-ghost h-7 px-2 text-xs"
+              >Refresh</button>
+            </p>
+            <p v-if="statusById[s.id].reason" class="text-sm text-slate-400 mt-1 pl-3.5 leading-relaxed break-words">
+              {{ statusById[s.id].reason }}
+            </p>
+          </div>
+
+          <template v-if="kind === 'pending'">
           <!-- Confirm step: nothing is sent until this second click. An
                approval's second click is in the order review modal below;
                a rejection confirms here. -->
@@ -217,6 +271,7 @@
               {{ regrading[s.id] ? 'Regrading…' : regradeById[s.id].control.label }}
             </button>
           </div>
+          </template>
         </div>
       </div>
 
@@ -357,6 +412,15 @@ import {
   detailText,
   joinKeyRisks,
   addUncertain,
+  foldDecided,
+  fulfilledRows,
+  mergeCards,
+  nextOrderPollDelay,
+  orderNotice,
+  orderOf,
+  orderStatusView,
+  orderTerminal,
+  orderWaiting,
   anyRegradeLive,
   applyLocalRegrades,
   cardSections,
@@ -378,7 +442,6 @@ import {
   scoreTone,
   stuckLabel,
   uncertainBadge,
-  uncertainListsNeeded,
   WAITING_COPY,
   waitingCanDismiss,
 } from '../../utils/swing.js'
@@ -419,10 +482,37 @@ const resendGuard = createInFlightGuard()
 const resentAt = new Map()       // signal id -> epoch ms of this page's last re-send (or refusal)
 const uncertain = ref({})        // signal id -> { signal, since, sinceMs, resolved } after a 202 (follow-up 2)
 const stuckMemory = createStuckMemory() // dismissed and joined stuck ids on this page (round 3 FU-1, round 4)
+// -- The broker status of an approval (fix/wheel-approval-broker-status) -------
+// An approved card stays in the list and reads its order's status back:
+// decided (id -> { row, stamp }) holds those cards, fed by the approval's own
+// answer, a short poll of GET .../signals/{id} until the broker answers, and
+// every list load (today's decisions, so the status survives a reload).
+const decided = ref({})
+const sessionApproved = new Set()   // ids approved on this page
+const tracking = ref({})            // id -> { timedOut } while this page waits for the broker
+const orderTimers = new Map()       // id -> the pending poll timer
+const sendErrors = ref({})          // id -> why the approval POST itself failed (nothing queued)
+let fetchSeq = 0                    // orders the reads: an older answer never overwrites a newer one
+const cards = computed(() => mergeCards(signals.value, decided.value,
+  new Set([...stuck.value.map(s => s.id), ...Object.keys(uncertain.value)])))
 const sections = computed(() => cardSections({
   loaded: loaded.value, loading: loading.value, signals: signals.value,
   stuck: stuck.value, uncertain: uncertain.value,
+  decided: cards.value.length - signals.value.length,
 }))
+// Each card's status line: a decided card's order, or a pending card's failed
+// send / transient refusal (the reason sits above its Approve button).
+const statusById = computed(() => Object.fromEntries(cards.value.map(({ kind, signal: s }) => {
+  if (kind === 'decided') {
+    return [s.id, orderStatusView(orderOf(s) || fallbackOrder(s), { timedOut: !!tracking.value[s.id]?.timedOut })]
+  }
+  if (sendErrors.value[s.id]) return [s.id, orderStatusView(null, { sendError: sendErrors.value[s.id] })]
+  if (deciding.value[s.id] && confirming.value[s.id] && confirming.value[s.id] !== 'reject') {
+    return [s.id, orderStatusView({ state: 'sending', waiting: true })]
+  }
+  const order = orderOf(s)
+  return [s.id, order?.state === 'not_sent' ? orderStatusView(order) : null]
+})))
 let pollTimer = null
 let noticeTimer = null
 
@@ -489,6 +579,140 @@ function scoreClass(score) {
   }[scoreTone(score)]
 }
 
+// A status line is a dot and a word: green only for an order the broker
+// took, red for a refusal, amber while something is unsettled.
+function statusTextClass(tone) {
+  return {
+    gain: 'text-gain', loss: 'text-loss', warn: 'text-slate-200',
+    neutral: 'text-slate-200', pending: 'text-slate-300',
+  }[tone] || 'text-slate-200'
+}
+
+function statusDotClass(tone) {
+  return {
+    gain: 'bg-gain', loss: 'ui-dot-error', warn: 'ui-dot-warn', neutral: 'bg-slate-300',
+  }[tone] || 'ui-dot-off'
+}
+
+/** An API build without the `order` block: the signal's status is all there is. */
+function fallbackOrder(signal) {
+  const status = String(signal?.status || '')
+  if (status === 'failed') return { state: 'failed', waiting: false }
+  if (status === 'submitted' && signal.order_client_id) return { state: 'working', waiting: false }
+  return { state: 'sending', waiting: true }
+}
+
+function stopTracking(id) {
+  clearTimeout(orderTimers.get(id))
+  orderTimers.delete(id)
+}
+
+function clearTracking() {
+  for (const timer of orderTimers.values()) clearTimeout(timer)
+  orderTimers.clear()
+  tracking.value = {}
+}
+
+// Read the approved card ORDER_POLL_DELAYS_MS apart, within
+// ORDER_POLL_BUDGET_MS, until the order is final (a market order is usually
+// accepted, then filled, within a second or two). Each new answer from the
+// broker brings its notice. A broker that never answered leaves "Still
+// waiting for the broker" with a Refresh, which starts over; an order still
+// working at the end is left to the regular poll.
+function trackOrder(id) {
+  stopTracking(id)
+  const startedMs = Date.now()
+  tracking.value = { ...tracking.value, [id]: { timedOut: false, said: '' } }
+  const schedule = attempt => {
+    const delay = nextOrderPollDelay(attempt, Date.now() - startedMs)
+    if (delay == null) {
+      orderTimers.delete(id)
+      const row = decided.value[id]?.row
+      const order = row ? orderOf(row) || fallbackOrder(row) : null
+      if (!order || !orderWaiting(order)) {
+        tracking.value = omit(tracking.value, id)
+        return
+      }
+      tracking.value = { ...tracking.value, [id]: { ...tracking.value[id], timedOut: true } }
+      const notice = orderNotice(row, order, { timedOut: true })
+      if (notice) showNotice(notice.tone, notice.text)
+      return
+    }
+    orderTimers.set(id, setTimeout(() => readOrder(id, () => schedule(attempt + 1)), delay))
+  }
+  schedule(0)
+}
+
+async function readOrder(id, again) {
+  const instanceAtStart = props.instanceId
+  const stamp = ++fetchSeq
+  let res
+  try {
+    res = await fetch(`${signalsUrl()}/${encodeURIComponent(id)}`, { headers: authHeaders() })
+  } catch {
+    if (!disposed && props.instanceId === instanceAtStart && tracking.value[id]) again()
+    return
+  }
+  if (disposed || props.instanceId !== instanceAtStart || !tracking.value[id]) return
+  if (res.status === 404) {
+    decided.value = omit(decided.value, id)
+    tracking.value = omit(tracking.value, id)
+    return
+  }
+  if (res.status === 401) {
+    tracking.value = omit(tracking.value, id)
+    stopPolling()
+    loadError.value = 'Session expired — please sign in again.'
+    return
+  }
+  let row = null
+  if (res.ok) {
+    try { row = (await res.json())?.signal } catch { /* read it again */ }
+  }
+  if (!row || typeof row !== 'object' || !row.id) {
+    again()
+    return
+  }
+  if (String(row.status || 'pending') === 'pending') {
+    // A transient refusal put it back: its pending card says why and offers
+    // Approve again. A load begun now reads it past the decision's hide.
+    decided.value = omit(decided.value, id)
+    if (!signals.value.some(s => s.id === id)) {
+      signals.value = [...signals.value, row].sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
+    }
+    settleOrder(id, row)
+    refresh()
+    return
+  }
+  decided.value = foldDecided(decided.value, [row], stamp, {
+    today: nyDate(Date.now()), sessionIds: sessionApproved,
+  })
+  const order = orderOf(row) || fallbackOrder(row)
+  if (orderTerminal(order)) {
+    settleOrder(id, row)
+    return
+  }
+  if (!orderWaiting(order)) sayOrder(id, row)
+  again()
+}
+
+// One notice per new answer from the broker; it says what the card says.
+function sayOrder(id, row) {
+  const order = orderOf(row)
+  const entry = tracking.value[id]
+  if (!order || (entry && entry.said === order.state)) return
+  if (entry) tracking.value = { ...tracking.value, [id]: { ...entry, said: order.state } }
+  const notice = orderNotice(row, order)
+  if (notice) showNotice(notice.tone, notice.text)
+}
+
+// The order is final: say so and stop reading it.
+function settleOrder(id, row) {
+  stopTracking(id)
+  sayOrder(id, row)
+  tracking.value = omit(tracking.value, id)
+}
+
 // The confirm button: an approval sends a real order, so it is the one
 // primary action on the card; a rejection stays a plain button.
 function decisionClass(decision) {
@@ -525,13 +749,15 @@ async function load() {
   if (loading.value) return
   loading.value = true
   const generation = latch.beginLoad()
+  const stamp = ++fetchSeq
   const instanceAtStart = props.instanceId
   try {
     // The approved lists feed the "Approved, not yet sent" cards, and they
     // end the hide on a card this page decided (FW-api-I2). Each read settles
     // on its own (follow-up 4): one failing never stops the others.
-    const statuses = ['pending', 'approved', 'approved_half']
-    if (uncertainListsNeeded(uncertain.value)) statuses.push('submitted', 'failed')
+    // submitted and failed: today's approvals keep their broker status on
+    // their cards across a reload (and settle a waiting card, follow-up 2).
+    const statuses = ['pending', 'approved', 'approved_half', 'submitted', 'failed']
     const settled = await Promise.allSettled(statuses.map(fetchSignals))
     // The instance changed while this read was out: its rows are another
     // instance's. The watcher queued a fresh load (refresh), run in finally.
@@ -560,6 +786,13 @@ async function load() {
       if (!stuckIds.has(id) && !resending.value[id]) resendConfirming.value = omit(resendConfirming.value, id)
     }
     signals.value = merged.rows
+    decided.value = foldDecided(decided.value, fulfilledRows(results), stamp, {
+      today: nyDate(nowMs.value), sessionIds: sessionApproved,
+      pendingIds: new Set(merged.rows.map(s => s.id)),
+    })
+    for (const id of Object.keys(sendErrors.value)) {
+      if (!live.has(id)) sendErrors.value = omit(sendErrors.value, id)
+    }
     adoptReviewedAfter412(generation)
     stuck.value = out.stuck
     uncertain.value = out.uncertain
@@ -732,6 +965,7 @@ async function submit(signal, shown = signal) {
   const decision = confirming.value[signal.id]
   if (!decision || !guard.tryAcquire(signal.id)) return
   deciding.value = { ...deciding.value, [signal.id]: true }
+  sendErrors.value = omit(sendErrors.value, signal.id)
   try {
     const body = decisionBody(decision, reasons.value[signal.id], shown)
     const res = await fetch(`${signalsUrl()}/${encodeURIComponent(signal.id)}/decision`, {
@@ -747,13 +981,23 @@ async function submit(signal, shown = signal) {
       const outcome = classifyDecisionSuccess(res.status, body, signal, decision)
       latch.record(signal.id)
       removeCard(signal.id)
+      sendErrors.value = omit(sendErrors.value, signal.id)
       stuckMemory.noteDecision(signal.id) // R3-2: a new decision forgets an old dismissal
       if (outcome.uncertain) {
         // Follow-up 2: the advice stays on a card until a poll settles it.
         uncertain.value = addUncertain(uncertain.value, { ...signal, ...(body?.signal || {}), id: signal.id },
           latch.current(), Date.now())
-      } else {
+      } else if (decision === 'reject') {
         showNotice(outcome.tone, outcome.message)
+      } else {
+        // Recorded and queued, not placed: the card stays where it was and
+        // reads "Sending to the broker…" until the broker answers. No notice
+        // yet; the broker's answer brings one.
+        const row = { ...signal, ...(body?.signal || {}), id: signal.id }
+        row.order = orderOf(row) || orderOf({ order: body?.order }) || { state: 'sending', waiting: true }
+        sessionApproved.add(signal.id)
+        decided.value = { ...decided.value, [signal.id]: { row, stamp: ++fetchSeq } }
+        trackOrder(signal.id)
       }
       emit('decided')
       return { kind: outcome.uncertain ? 'uncertain' : 'sent', message: outcome.message }
@@ -766,6 +1010,11 @@ async function submit(signal, shown = signal) {
       loadError.value = verdict.message
     }
     if (verdict.removeCard) removeCard(signal.id)
+    // Nothing was queued (503, or a failure that kept the card): the card
+    // says so in place, with the reason; Approve stays and is safe again.
+    if (!verdict.removeCard && decision !== 'reject' && ['unavailable', 'failed', 'forbidden'].includes(verdict.kind)) {
+      sendErrors.value = { ...sendErrors.value, [signal.id]: verdict.message }
+    }
     // Regraded since the review opened: the card stays pending and the
     // re-read brings its new terms into the review, to approve again.
     const since = latch.current()
@@ -777,6 +1026,7 @@ async function submit(signal, shown = signal) {
   } catch (e) {
     const message = classifyDecisionFailure(0, e?.message).message
     showNotice('error', message)
+    if (decision !== 'reject') sendErrors.value = { ...sendErrors.value, [signal.id]: message }
     return { kind: 'failed', message }
   } finally {
     guard.release(signal.id)
@@ -865,9 +1115,14 @@ async function confirmReview() {
     reviewError.value = out.message
     return
   }
+  if (out.kind === 'sent') {
+    // Recorded, not yet placed: the review closes at once and the card it
+    // came from shows the broker's answer in place (never "Sent").
+    closeReview()
+    return
+  }
   reviewResult.value = out
-  if (out.kind === 'sent' || out.kind === 'uncertain') {
-    // As on iOS: the sent mark shows, then the review closes by itself.
+  if (out.kind === 'uncertain') {
     reviewCloseTimer = setTimeout(() => { if (review.value === r) closeReview() }, 1800)
   }
 }
@@ -914,6 +1169,7 @@ onMounted(() => {
 onUnmounted(() => {
   disposed = true
   stopPolling()
+  clearTracking()
   clearTimeout(noticeTimer)
   clearTimeout(reviewCloseTimer)
 })
@@ -945,6 +1201,10 @@ watch(() => props.instanceId, (next, prev) => {
   stuckMemory.clear()
   localRegrades = {}
   regradeErrors.value = {}
+  clearTracking()
+  decided.value = {}
+  sessionApproved.clear()
+  sendErrors.value = {}
   // A load still out for the old instance drops its answer; refresh() runs
   // this instance's read after it rather than skipping it.
   refresh()

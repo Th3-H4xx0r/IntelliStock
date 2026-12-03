@@ -79,38 +79,154 @@ nonisolated func swingUncertainCopy(_ card: UncertainCard) -> String {
     }
 }
 
-// MARK: - Approval outcomes (swing-approvals fix, 2026-10-02)
+// MARK: - Broker status on a card (wheel-approval broker status, 2026-12-03)
 
-/// A broker refusal as the card shows it: a plain headline, then the
-/// server's own words.
-nonisolated struct SwingRefusalText: Hashable, Sendable {
-    let headline: String
-    let detail: String
+/// The line while an approval has not reached the broker.
+nonisolated let swingSendingText = "Sending to the broker…"
+
+/// The line once the short poll's minute ran out with no answer.
+nonisolated let swingStillWaitingText = "Still waiting for the broker"
+
+/// A status line's tone: gain only for an order the broker took or filled.
+nonisolated enum SwingOrderTone: Hashable, Sendable {
+    case gain, loss, warn, neutral
 }
 
-/// The headline for a broker refusal (`LiveCommands.error`), keyed on the
-/// gate codes and handler phrases `_execute_swing_approval` writes.
-nonisolated func swingRefusalText(_ error: String) -> SwingRefusalText {
-    let e = error.lowercased()
-    let headline: String
-    if e.contains("dependency.watchdog") {
-        headline = "The order gate's safety watchdog has stopped reporting, so the broker refuses every new order. Approving again won't help until it reports again; restarting the instance restarts it."
-    } else if e.contains("collateral_insufficient") || e.contains("cash.insufficient") {
-        headline = "Not enough cash to secure this put."
-    } else if e.contains("underlying_cap") {
-        headline = "This put would tie up more of the account in one stock than the lane allows."
-    } else if e.contains("market.closed") || e.contains("regular_hours_required") || e.contains("after the close") {
-        headline = "The market is closed. Approve again during regular hours."
-    } else if e.contains("quote.stale") || e.contains("no live price") || e.contains("no usable options snapshot") {
-        headline = "There was no fresh quote. Approve again once the market is open."
-    } else if e.contains("no put contracts found") {
-        headline = "No put contract matched this strike and expiry."
-    } else if e.contains("approve a fresh signal") {
-        headline = "This approval is from an earlier day. Approve a fresh signal."
-    } else {
-        headline = "The broker did not send it."
+/// The one status line on a card (and the reason under it): where its
+/// approval stands at the broker, so the card itself says what happened.
+nonisolated struct SwingOrderLine: Hashable, Sendable {
+    let text: String
+    let tone: SwingOrderTone
+    var reason: String?
+    /// "Sending to the broker…": a progress indicator stands in for the dot.
+    var inProgress = false
+    /// The card is pending (again): Approve and Reject stay under the line.
+    var keepsButtons = false
+    /// "Still waiting for the broker": Refresh polls again.
+    var canRefresh = false
+
+    static let sending = SwingOrderLine(text: swingSendingText, tone: .neutral, inProgress: true)
+
+    /// The short poll gave up: the broker still had not answered.
+    static func stillWaiting(reason: String? = nil) -> SwingOrderLine {
+        SwingOrderLine(text: swingStillWaitingText, tone: .warn, reason: reason, canRefresh: true)
     }
-    return SwingRefusalText(headline: headline, detail: error)
+
+    /// An approval request that failed (503, a network error): nothing was
+    /// queued, the card is still pending, and approving again is safe.
+    static func requestFailed(_ reason: String) -> SwingOrderLine {
+        SwingOrderLine(text: "Not sent", tone: .loss, reason: reason, keepsButtons: true)
+    }
+}
+
+/// A share or contract count: whole numbers bare, else up to four decimals
+/// with the trailing zeros dropped ("74", "0.5", "1.2345").
+nonisolated func swingOrderQtyText(_ v: Double) -> String {
+    if v == v.rounded(), abs(v) < 1e15 { return String(Int(v)) }
+    var text = dartToStringAsFixed(v, 4)
+    while text.hasSuffix("0") { text.removeLast() }
+    if text.hasSuffix(".") { text.removeLast() }
+    return text
+}
+
+/// " · 30 of 74 @ $100.55": the counts and the broker's average price, each
+/// left out when the server has none.
+nonisolated private func swingFillSuffix(_ filled: Double?, of qty: Double?, avg: Double?) -> String {
+    let counts = filled.map { f in qty.map { "\(swingOrderQtyText(f)) of \(swingOrderQtyText($0))" } ?? swingOrderQtyText(f) }
+    let price = avg.map { "@ \(fmtMoney($0))" }
+    switch (counts, price) {
+    case let (c?, p?): return " · \(c) \(p)"
+    case let (c?, nil): return " · \(c)"
+    case let (nil, p?): return " \(p)"
+    case (nil, nil): return ""
+    }
+}
+
+/// " · 30 of 74 filled" for an order that ended part filled; "" when none was.
+nonisolated private func swingPartFill(_ o: SwingOrderStatus) -> String? {
+    guard let filled = o.filledQty, filled > 0 else { return nil }
+    return "\(swingOrderQtyText(filled))\(o.qty.map { " of \(swingOrderQtyText($0))" } ?? "") filled"
+}
+
+/// The status line for a card's `order` block, by state. A state this
+/// build does not know reads sentence-cased, in a neutral tone.
+nonisolated func swingOrderLine(_ o: SwingOrderStatus) -> SwingOrderLine {
+    switch o.state {
+    case "sending":
+        return .sending
+    case "unknown":
+        return SwingOrderLine(text: "Waiting for the broker to confirm", tone: .warn, reason: o.reason)
+    case "stalled":
+        return SwingOrderLine(text: "Not picked up by the broker", tone: .warn, reason: o.reason)
+    case "working":
+        return SwingOrderLine(text: "Accepted · working at the broker", tone: .neutral)
+    case "partially_filled":
+        return SwingOrderLine(text: "Partially filled" + swingFillSuffix(o.filledQty, of: o.qty, avg: o.avgPrice), tone: .gain)
+    case "filled":
+        return SwingOrderLine(text: "Filled" + swingFillSuffix(o.filledQty ?? o.qty, of: nil, avg: o.avgPrice), tone: .gain)
+    case "rejected":
+        return SwingOrderLine(text: "Rejected by the broker", tone: .loss, reason: o.reason)
+    case "failed":
+        return SwingOrderLine(text: "Not placed", tone: .loss, reason: o.reason)
+    case "not_sent":
+        // The broker put the signal back to pending: approving again is safe.
+        return SwingOrderLine(text: "Not sent", tone: .warn, reason: o.reason, keepsButtons: true)
+    case "canceled":
+        return SwingOrderLine(text: "Canceled" + (swingPartFill(o).map { " · \($0)" } ?? ""), tone: .neutral, reason: o.reason)
+    case "expired":
+        return SwingOrderLine(text: swingPartFill(o).map { "Expired · \($0)" } ?? "Expired unfilled", tone: .neutral, reason: o.reason)
+    default:
+        return SwingOrderLine(text: o.state.replacingOccurrences(of: "_", with: " ").dsSentenceCased, tone: .neutral, reason: o.reason)
+    }
+}
+
+/// A toast's tone: success only for an order the broker took or filled.
+nonisolated enum SwingNoticeTone: Hashable, Sendable {
+    case success, error, neutral
+}
+
+/// The one toast when an approval's short poll settles; it says what the
+/// card says.
+nonisolated struct SwingOrderNotice: Hashable, Sendable {
+    let message: String
+    let tone: SwingNoticeTone
+}
+
+/// The toast for a settled approval of `symbol`; nil while the broker has
+/// not answered (sending, unknown).
+nonisolated func swingOrderNotice(_ symbol: String, _ o: SwingOrderStatus) -> SwingOrderNotice? {
+    func because(_ text: String) -> String { o.reason.map { "\(text): \($0)" } ?? text }
+    switch o.state {
+    case "sending", "unknown":
+        return nil
+    case "filled":
+        return SwingOrderNotice(message: "\(symbol) filled" + swingFillSuffix(o.filledQty ?? o.qty, of: nil, avg: o.avgPrice), tone: .success)
+    case "partially_filled":
+        return SwingOrderNotice(message: "\(symbol) partially filled" + swingFillSuffix(o.filledQty, of: o.qty, avg: o.avgPrice), tone: .success)
+    case "working":
+        return SwingOrderNotice(message: "\(symbol) accepted by the broker · working", tone: .success)
+    case "rejected":
+        return SwingOrderNotice(message: because("\(symbol) rejected by the broker"), tone: .error)
+    case "failed":
+        return SwingOrderNotice(message: because("\(symbol) not placed"), tone: .error)
+    case "not_sent":
+        return SwingOrderNotice(message: because("\(symbol) not sent"), tone: .neutral)
+    case "canceled":
+        return SwingOrderNotice(message: "\(symbol) canceled at the broker", tone: .neutral)
+    case "expired":
+        // The web's copy; the card's line gives any part fill.
+        return SwingOrderNotice(message: "\(symbol) expired unfilled", tone: .neutral)
+    case "stalled":
+        return SwingOrderNotice(message: "\(symbol) not picked up by the broker", tone: .neutral)
+    default:
+        // A state this build does not know: the card says it, no toast.
+        return nil
+    }
+}
+
+/// The toast when the short poll's minute ran out with no answer.
+nonisolated func swingOrderTimeoutNotice(_ symbol: String) -> SwingOrderNotice {
+    SwingOrderNotice(message: "\(symbol): still waiting for the broker", tone: .neutral)
 }
 
 /// The note on a pending card the broker claimed and put back while this

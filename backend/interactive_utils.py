@@ -6760,12 +6760,335 @@ def _ny_today(now=None):
 
 def action_swing_list_signals(conn, instance_id, status=None, limit=100):
     """{"signals": [...]} newest first (interfaces §9 item 1); empty before a
-    lane has created its tables."""
+    lane has created its tables. Each row carries `order`: the broker status
+    its card shows (_swing_order_view), or null."""
     from swing_trader import signals_store
     _inst, real_id = _swing_instance(conn, instance_id)
-    return {"signals": _swing_read(
+    rows = _swing_read(
         lambda: signals_store.list_signals(real_id, status=(status or None), limit=limit),
-        [])}
+        [])
+    return {"signals": _swing_with_orders(real_id, rows)}
+
+
+def action_swing_get_signal(conn, instance_id, signal_id):
+    """{"signal": {...}} with its `order` block: what a card polls after an
+    approval until the broker answers. Unknown, or another instance's:
+    LookupError (404)."""
+    from swing_trader import signals_store
+    _inst, real_id = _swing_instance(conn, instance_id)
+    signal = _swing_read(lambda: signals_store.get_signal(signal_id), None)
+    if not signal or str(signal.get("instance_id") or "") != real_id:
+        raise LookupError("Signal not found: %s" % signal_id)
+    return {"signal": _swing_with_orders(real_id, [signal])[0]}
+
+
+# --- the broker status on a swing / wheel card ----------------------------------
+# An approval reaches the broker asynchronously (the 1-second command worker,
+# broker._execute_swing_approval), so a card reads its outcome back from what
+# is stored: the signal row (status, order_client_id), the newest
+# swing_approval LiveCommand for it (status, error), and the order's
+# LiveOrderLifecycle row (the broker's own state, fills and reason).
+
+#: The broker has not answered yet: a card keeps polling in these states.
+SWING_ORDER_WAITING = frozenset({"sending", "unknown"})
+#: Nothing further will happen to the order.
+SWING_ORDER_TERMINAL = frozenset({"filled", "rejected", "canceled", "expired", "failed",
+                                  "not_sent"})
+
+_SWING_LIFECYCLE_STATES = {
+    "intent": "sending", "submitting": "sending", "unknown": "unknown",
+    "acknowledged": "working", "partial": "partially_filled", "filled": "filled",
+    "canceled": "canceled", "rejected": "rejected", "expired": "expired",
+}
+
+# broker_adapters.errors: a refusal the broker answered, by class name.
+_SWING_BROKER_REFUSALS = {
+    "InsufficientBuyingPower": "Not enough buying power",
+    "PDTRestricted": "Pattern day trader rule: no day trades left",
+    "AssetHalted": "Trading in this symbol is halted",
+    "AssetNotTradable": "This symbol can't be traded on this account",
+    "WashSale": "Blocked by the wash-sale rule",
+    "FractionalNotAllowed": "This symbol can't be traded in fractional shares",
+    "OptionsNotPermitted": "The account isn't approved for this option order",
+    "BrokerPreflightBlocked": "Blocked by the broker's pre-trade checks",
+    "BrokerError": "The broker refused the order",
+}
+
+# live_orders.gate reason codes, in the operator's words.
+_SWING_GATE_WORDS = {
+    "cash.insufficient": "Not enough cash",
+    "exposure.max_order_notional": "Larger than the per-order limit",
+    "exposure.max_position_quantity": "Over the position size limit",
+    "idempotency.open_order_exists": "An order for it is already working",
+    "identity.not_armed": "Live orders aren't armed on this instance",
+    "identity.account_mismatch": "The order's account doesn't match this instance",
+    "identity.instance_mismatch": "The order's instance doesn't match",
+    "authorization.source_denied": "This order source isn't allowed",
+    "market.closed": "The market is closed",
+    "market.regular_hours_required": "Options trade only during regular hours",
+    "option.already_short_contract": "Already short this contract",
+    "option.collateral_insufficient": "Not enough cash to secure the put",
+    "option.collateral_unknown": "The put's collateral couldn't be checked",
+    "option.underlying_cap": "Over the cap for this underlying",
+    "option.underlying_cap_unknown": "The cap for this underlying couldn't be checked",
+    "quote.stale": "The quote was out of date",
+    "quote.invalid_price": "The quote had no usable price",
+    "quote.timestamp_mismatch": "The quote moved while the order was checked",
+    "quote.reference_price_mismatch": "The price moved while the order was checked",
+    "positions.stale": "Positions were out of date",
+    "risk.snapshot_mismatch": "The risk limits changed while the order was checked",
+    "persistence.intent.failed": "The order could not be recorded",
+    "persistence.submitting.failed": "The order could not be recorded",
+}
+
+_SWING_EXC_DETAIL = re.compile(r"\s*\((?:[A-Za-z_][\w.]*(?:Error|Exception)\b[^)]*|[^)]*\bError: [^)]*)\)\s*$")
+_SWING_EXC_PREFIX = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception|Conflict|Unreadable):\s*")
+
+
+def _swing_sentence(text):
+    text = str(text or "").strip().rstrip(";,")
+    if not text:
+        return ""
+    text = text[0].upper() + text[1:]
+    return text if text[-1] in ".!?" else text + "."
+
+
+def _swing_code_words(code):
+    code = str(code or "").strip()
+    if code.startswith("broker.rejected."):
+        name = code.rsplit(".", 1)[-1]
+        return _SWING_BROKER_REFUSALS.get(name, "The broker refused the order")
+    if code in _SWING_GATE_WORDS:
+        return _SWING_GATE_WORDS[code]
+    if code.startswith("dependency."):
+        what = code.split(".")[1] if code.count(".") else code
+        return "A safety check wasn't ready (%s)" % what.replace("_", " ")
+    return "Blocked by the order checks (%s)" % code
+
+
+def _swing_plain_reason(text):
+    """A command error or a lifecycle reason in plain words, or None.
+
+    "order gate blocked: market.closed — approve again after the open" reads
+    "The market is closed. Approve again after the open."; a refusal the
+    broker answered reads by its error class ("Not enough buying power.");
+    a rebuild error loses its exception class; anything else is kept as the
+    broker handler wrote it, without a trailing "(SomeError: ...)"."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    head, _sep, tail = text.partition(" — ")
+    head = _SWING_EXC_DETAIL.sub("", head).strip()
+    tail = _SWING_EXC_DETAIL.sub("", tail).strip()
+    lower = head.lower()
+    if lower.startswith("order gate blocked:"):
+        words = []
+        for code in head.split(":", 1)[1].split(","):
+            if code.strip():
+                said = _swing_code_words(code)
+                if said not in words:
+                    words.append(said)
+        head = ". ".join(words) or "Blocked by the order checks"
+    elif lower.startswith("swing approval failed:"):
+        head = _SWING_EXC_PREFIX.sub("", head.split(":", 1)[1].strip())
+    elif lower.startswith("order outcome unknown"):
+        head = "The broker has not confirmed the order yet"
+    elif lower.startswith("unified live order service unavailable"):
+        head = "Live order placement isn't available on this instance"
+    else:
+        name, colon, rest = head.partition(":")
+        if colon and name.strip() in _SWING_BROKER_REFUSALS:
+            head = _SWING_BROKER_REFUSALS[name.strip()]
+        elif colon and "transport outcome unknown" in rest:
+            head = "The broker has not confirmed the order yet"
+        else:
+            head = _SWING_EXC_PREFIX.sub("", head)
+    said = _swing_sentence(head)
+    if tail:
+        said = (said + " " + _swing_sentence(tail)).strip()
+    return said or None
+
+
+def _swing_number(value):
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out == out and out not in (float("inf"), float("-inf")) else None
+
+
+def _swing_iso(value):
+    if isinstance(value, datetime.datetime):
+        return value.isoformat()
+    return str(value) if value else None
+
+
+def _swing_latest_approval_commands(real_id, limit=200):
+    """{signal_id: its newest swing_approval submit_order LiveCommand} for this
+    instance, from the newest `limit` submit_order commands. Raises when the
+    queue cannot be read."""
+    import live_state as _ls_mod
+    pred = (store.P.field("instance_id").eq(str(real_id))
+            & store.P.field("type").eq("submit_order"))
+    sel = store.limit(store.order_by(store.filter(_ls_mod.LIVE_COMMANDS_TABLE, pred),
+                                     fields=(store.desc("created_at"),)), limit)
+    out = {}
+    for cmd in store.run(sel):
+        payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
+        if str(payload.get("source") or "") != "swing_approval":
+            continue
+        sid = str(payload.get("signal_id") or "")
+        if sid and sid not in out:
+            out[sid] = cmd
+    return out
+
+
+def _swing_lifecycle_rows(keys):
+    """{client_order_id: LiveOrderLifecycle row} for the given order keys."""
+    wanted = sorted({str(k) for k in keys if k})
+    if not wanted:
+        return {}
+    from nexus_runtime_state import LIFECYCLE_TABLE
+    out = {}
+    for row in store.get_all(LIFECYCLE_TABLE, *wanted):
+        if isinstance(row, dict):
+            out[str(row.get("client_order_id") or row.get("id") or "")] = row
+    return out
+
+
+def _swing_with_orders(real_id, rows):
+    """Copies of `rows` with each one's `order` block. The status is for
+    display: a read that fails leaves what it would have added out (the
+    command's error, the broker's fills), never the row."""
+    rows = [dict(r) for r in (rows or []) if isinstance(r, dict)]
+    if not rows:
+        return rows
+    commands, lifecycles = {}, {}
+    if any(str(r.get("status") or "") in ("pending", "approved", "approved_half",
+                                           "submitted", "failed") for r in rows):
+        try:
+            commands = _swing_latest_approval_commands(real_id)
+        except Exception as exc:
+            _swing_log("swing order status: the command queue could not be read (%s: %s)"
+                       % (type(exc).__name__, exc), "yellow")
+    keys = [r.get("order_client_id") for r in rows
+            if str(r.get("status") or "") in ("submitted", "failed")]
+    try:
+        lifecycles = _swing_lifecycle_rows(keys)
+    except Exception as exc:
+        _swing_log("swing order status: the order lifecycle could not be read (%s: %s)"
+                   % (type(exc).__name__, exc), "yellow")
+    for row in rows:
+        try:
+            row["order"] = _swing_order_view(
+                row, commands.get(str(row.get("id") or "")),
+                lifecycles.get(str(row.get("order_client_id") or "")))
+        except Exception as exc:
+            _swing_log("swing order status for %s could not be read (%s: %s)"
+                       % (row.get("id"), type(exc).__name__, exc), "yellow")
+            row["order"] = None
+    return rows
+
+
+def _swing_order_view(signal, command=None, lifecycle=None):
+    """The broker status a card shows for one signal, or None when it has none
+    (still pending and never refused, rejected by the operator, ...).
+
+    {"state", "waiting", "terminal", "reason", "qty", "filled_qty",
+     "avg_price", "client_order_id", "broker_order_id", "command_id",
+     "updated_at"}. state is one of:
+    - sending: approved, the broker has not placed it yet;
+    - unknown: placed, but the broker has not confirmed it (a reconcile will);
+    - stalled: approved, and the broker's command finished without placing it;
+    - working, partially_filled, filled, canceled, expired, rejected: the
+      broker's own state for the order (LiveOrderLifecycle);
+    - failed: refused before it reached the broker (the order checks, a
+      rebuild error, a stale approval);
+    - not_sent: a transient refusal put the signal back to pending; approving
+      it again is safe.
+    `waiting` is true while the broker has not answered (sending, unknown).
+    """
+    status = str(signal.get("status") or "")
+    cmd = command if isinstance(command, dict) else None
+    cmd_status = str((cmd or {}).get("status") or "")
+    cmd_error = str((cmd or {}).get("error") or "")
+    result = (cmd or {}).get("result") if isinstance((cmd or {}).get("result"), dict) else {}
+    key = signal.get("order_client_id") or result.get("client_order_id") or None
+
+    def view(state, reason=None, **extra):
+        out = {"state": state, "waiting": state in SWING_ORDER_WAITING,
+               "terminal": state in SWING_ORDER_TERMINAL, "reason": reason or None,
+               "qty": None, "filled_qty": None, "avg_price": None,
+               "client_order_id": key, "broker_order_id": result.get("order_id") or None,
+               "command_id": (cmd or {}).get("id"),
+               "updated_at": _swing_iso((cmd or {}).get("completed_at")
+                                        or signal.get("claimed_at")
+                                        or signal.get("decided_at"))}
+        out.update(extra)
+        return out
+
+    if status == "pending":
+        # A transient refusal (no quote before the open, an unreadable book)
+        # puts an approval back to pending: say why, once per approval.
+        made = _as_utc((cmd or {}).get("created_at"))
+        born = _as_utc(signal.get("created_at"))
+        if cmd_status == "failed" and made is not None and (born is None or made >= born):
+            return view("not_sent", _swing_plain_reason(cmd_error)
+                        or "The broker could not place it yet; approve again.")
+        return None
+    if status in ("approved", "approved_half"):
+        decided = _as_utc(signal.get("decided_at"))
+        made = _as_utc((cmd or {}).get("created_at"))
+        if (cmd is None or cmd_status in ("pending", "running")
+                or (decided is not None and made is not None and made < decided)):
+            return view("sending")
+        return view("stalled", _swing_plain_reason(cmd_error)
+                    or "The broker finished its command without placing the order.")
+    if status not in ("submitted", "failed"):
+        return None
+    if isinstance(lifecycle, dict) and lifecycle.get("events"):
+        return _swing_lifecycle_view(lifecycle, view, cmd_error)
+    if status == "submitted":
+        if signal.get("order_client_id"):
+            return view("working")
+        if cmd_status == "failed":
+            return view("unknown", "The broker has not confirmed the order yet. Check open "
+                                   "orders before placing it by hand.")
+        return view("sending")
+    refused = "broker.rejected." in cmd_error
+    reason = _swing_plain_reason(cmd_error) if cmd_status == "failed" else None
+    return view("rejected" if refused else "failed",
+                reason or "No order was recorded for this approval. Check open orders "
+                          "before placing it by hand.")
+
+
+def _swing_lifecycle_view(lifecycle, view, cmd_error=""):
+    """The order's LiveOrderLifecycle row as a card status."""
+    events = [e for e in lifecycle.get("events") or [] if isinstance(e, dict)]
+    last = events[-1] if events else {}
+    raw = str(lifecycle.get("state") or last.get("state") or "").lower()
+    state = _SWING_LIFECYCLE_STATES.get(raw, "unknown")
+    intent = lifecycle.get("intent") if isinstance(lifecycle.get("intent"), dict) else {}
+    average = None
+    broker_id = None
+    for event in reversed(events):
+        if average is None and event.get("cumulative_average_price") is not None:
+            average = _swing_number(event.get("cumulative_average_price"))
+        if broker_id is None and event.get("broker_order_id"):
+            broker_id = str(event.get("broker_order_id"))
+    reason = None
+    if state in ("rejected", "canceled", "expired", "unknown"):
+        reason = _swing_plain_reason(last.get("reason"))
+        if state == "rejected" and not reason:
+            reason = _swing_plain_reason(cmd_error) or "The broker rejected the order."
+    filled = _swing_number(last.get("cumulative_quantity"))
+    return view(state, reason,
+                qty=_swing_number(intent.get("quantity")),
+                filled_qty=filled if filled else (0.0 if filled == 0 else None),
+                avg_price=average,
+                client_order_id=str(lifecycle.get("client_order_id") or "") or None,
+                broker_order_id=broker_id,
+                updated_at=_swing_iso(last.get("occurred_at")))
 
 
 def action_swing_decide_signal(conn, instance_id, signal_id, decision, reason=None,
@@ -6823,6 +7146,13 @@ def action_swing_decide_signal(conn, instance_id, signal_id, decision, reason=No
             return _swing_after_failed_enqueue(real_id, signal_id, signal, decided, exc,
                                                started)
         out["command_id"] = (cmd or {}).get("command_id")
+    # The card's broker status: "sending" until the command worker answers
+    # (GET .../signals/{id} reads it back); null for a rejection, which
+    # reaches no broker. Added beside the old fields, which stay as they were.
+    order = (_swing_order_view(decided, {"id": out["command_id"], "status": "pending"})
+             if approving else None)
+    out["signal"] = dict(decided, order=order)
+    out["order"] = order
     return out
 
 

@@ -72,6 +72,42 @@ struct SnapshotScreensShell {
         }
     }
 
+    /// An approved card in place with its broker status (wheel-approval
+    /// broker status, 2026-12-03): sending, accepted, filled and rejected,
+    /// above a card still pending. Over the in-process fake: nothing is sent.
+    @Test func swingOrderStatus() async throws {
+        let amd = SwingSignal(json: Self.amd)
+        let xle = SwingSignal(json: Self.xle)
+        let answers: [(name: String, row: SwingSignal?)] = [
+            ("sending", nil),
+            ("accepted", orderTestRow(amd, "working", qty: 12)),
+            ("filled", orderTestRow(amd, "filled", qty: 12, filled: 12, avg: 148.31)),
+            ("rejected", orderTestRow(amd, "rejected", status: "failed", reason: "Not enough buying power.")),
+        ]
+        for answer in answers {
+            let repo = SwingFakeSource([amd, xle])
+            let sent = orderTestRow(amd, "sending", status: "approved", decidedAt: "2026-11-12T17:40:00Z")
+            repo.decideReceipt = DecisionReceipt(commandId: "c1", signal: sent, order: sent.order)
+            let model = PendingSignalsModel(instanceId: "snapshot-swing", source: { repo }, orderSleep: { _ in })
+            await model.build()
+            _ = await model.decide(amd, "approve")
+            if let row = answer.row {
+                repo.signalAnswers = [.success(row)]
+                await model.pollOrders()
+            }
+            try await Snapshot.capture("shell-swing-order-\(answer.name)") { _ in
+                NavigationStack {
+                    List {
+                        PendingSignalsSection(model: model, actions: PendingSignalsActions(), cash: 22_480, showToast: { _ in })
+                    }
+                    .dsList()
+                    .navigationTitle("Swing lab")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+            }
+        }
+    }
+
     /// The review before approving a sold put (collateral above the cash).
     /// The swing/wheel instance's own detail screen, where the lanes live in
     /// the app: checks the swing cards sit in the restyled list.
