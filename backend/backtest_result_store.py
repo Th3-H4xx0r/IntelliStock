@@ -513,6 +513,85 @@ def assemble_field(backtest_id, key: str):
     return [] if key in _ALWAYS_PRESENT else None
 
 
+# One point per curve row, as JSON text: [seq, 1, <its value>] for an object
+# point, [seq, 0, <the point>] for anything else. Built as text, because a
+# jsonb_agg of 92k arrays costs twice as much on the server.
+_CURVE_POINT_SQL = (
+    "seq::text || CASE WHEN jsonb_typeof(doc) = 'object' "
+    "THEN ',1,' || coalesce((doc->'value')::text, 'null') "
+    "ELSE ',0,' || coalesce(doc::text, 'null') END")
+
+
+def _curve_entries(bid: str, final: bool):
+    """[[seq, is_object, value-or-point], ...] of the pv rows of one copy,
+    ordered by seq (a final copy's seq-0 marker left out), or None when that
+    copy has no rows at all."""
+    from db import json as dbjson
+    rows = store.sql(
+        "SELECT count(*) AS n, '[[' || string_agg(" + _CURVE_POINT_SQL + ", '],[' ORDER BY seq) "
+        "FILTER (WHERE NOT final OR seq > 0) || ']]' AS points "
+        'FROM "BacktestSteps" WHERE backtest_id = %s AND kind = %s AND final = %s',
+        (bid, "pv", bool(final)))
+    if not rows or not rows[0]["n"]:
+        return None
+    points = rows[0]["points"]
+    return dbjson.loads(points) if points else []
+
+
+def assemble_curve(backtest_id, whole_positions) -> list:
+    """portfolio_value_history as assemble() carries it, for a reader that
+    needs every point's value but only some points whole.
+
+    The backtest summary walks every value of the curve (drawdown, volatility,
+    high and low) but shows only 512 of its points. bt 903517's curve is 92k
+    points of ~300 bytes (each carries its prices and a positions snapshot);
+    decoding all of them was most of the 1.8 s that summary took. Here each
+    object point is {"value": <its value>}, unless it is at one of the
+    positions whole_positions(n) names, which are read whole: n is the number
+    of object points and a position counts object points only. A point that
+    is not a JSON object is carried as it is. The rows are the ones assemble()
+    would use: the final copy, else the live one capped the same way.
+    """
+    bid = _bid(backtest_id)
+    final = True
+    entries = _curve_entries(bid, final=True)
+    if entries is None:
+        final = False
+        entries = _apply_cap(_curve_entries(bid, final=False) or [], _CAP_FOR_KIND["pv"])
+    points = [{"value": payload} if is_object else payload for _seq, is_object, payload in entries]
+    objects = [index for index, entry in enumerate(entries) if entry[1]]   # where the object points are
+    wanted = {}                                                             # seq -> index in points
+    for position in whole_positions(len(objects)):
+        index = objects[position]
+        wanted[int(entries[index][0])] = index
+    if wanted:
+        for row in store.sql('SELECT seq, doc FROM "BacktestSteps" WHERE backtest_id = %s '
+                             "AND kind = %s AND final = %s AND seq = ANY(%s)",
+                             (bid, "pv", final, sorted(wanted))):
+            points[wanted[int(row["seq"])]] = row["doc"]
+    return points
+
+
+def final_curve_identity(backtest_id) -> Optional[tuple]:
+    """(the xmin of its seq-0 marker, its last seq) for a backtest whose
+    portfolio history has a final copy, else None (a running backtest).
+
+    finalize_steps deletes the final copy, writes a new marker and then every
+    entry in one INSERT, so a final copy only ever changes by being replaced
+    (a new marker) or by its entries landing (a new last seq). Two index
+    lookups, so a cache can check it on every read.
+    """
+    bid = _bid(backtest_id)
+    rows = store.sql(
+        'SELECT m.xmin::text AS marker, (SELECT max(seq) FROM "BacktestSteps" s '
+        "WHERE s.backtest_id = m.backtest_id AND s.kind = m.kind AND s.final) AS last "
+        'FROM "BacktestSteps" m WHERE m.backtest_id = %s AND m.kind = %s AND m.final AND m.seq = 0',
+        (bid, "pv"))
+    if not rows:
+        return None
+    return (str(rows[0]["marker"]), int(rows[0]["last"] or 0))
+
+
 def delete_backtest(backtest_id) -> bool:
     """Remove the row from all three tables. False when nothing was there."""
     bid = _bid(backtest_id)
