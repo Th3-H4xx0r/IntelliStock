@@ -31,6 +31,7 @@ struct RouteDestination: View {
         case .settings: SettingsView()
         case .notificationSettings: NotificationSettingsView()
         case .approvalDevices: ApprovalDeviceSettingsView()
+        case .mcpServer: McpServerView()
         case .approvals: ApprovalsView()
         case .approval(let id): ApprovalDetailView(approvalId: id)
         case .connect: ConnectView()

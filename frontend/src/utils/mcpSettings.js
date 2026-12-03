@@ -1,7 +1,8 @@
-// Pure logic for the MCP (Jarvis) settings row (components/mcp/McpSettingsCard.vue)
-// and its clients (components/mcp/McpClientsSection.vue): the one-line status,
-// the settings draft and the PUT body built from it, the client form and its
-// bodies, which changes need the operator's password, and readable error messages.
+// Pure logic for the MCP server page (components/mcp/McpSettingsCard.vue and the
+// sections it holds): the one-line status and the problem banner, the Advanced
+// form and the PUT body built from it, the "Connect an app" presets, the client
+// form and its bodies, which changes need the operator's password, and readable
+// error messages.
 // The API never returns a secret, and nothing here keeps a password or an
 // enrollment link. Requests live in composables/useMcpSettingsApi.js.
 
@@ -12,13 +13,15 @@ export const POLL_WINDOW_MS = 15000
 /** Chatbot approval expiry: empty or 0 is "never"; otherwise 1 to this many minutes. */
 export const TTL_MAX_MIN = 10080
 
-/** Changing any of these needs the password and restarts the MCP server. */
-export const RESTART_FIELDS = ['public_base', 'jarvis_callback_port', 'jarvis_client_id', 'extra_allowed_hosts']
+/**
+ * Changing any of these needs the password and restarts the MCP server. The
+ * old jarvis_callback_port and jarvis_client_id settings are gone: each app's
+ * client id and callback live on its own entry under Connected apps.
+ */
+export const RESTART_FIELDS = ['public_base', 'extra_allowed_hosts']
 
-/** Every field the settings form edits, in form order. */
-export const EDIT_FIELDS = [...RESTART_FIELDS, 'chatbot_approval_ttl_min']
-
-const CLIENT_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
+/** Every field the Advanced form edits, in form order. */
+export const EDIT_FIELDS = [...RESTART_FIELDS]
 
 // ── Small formatters ─────────────────────────────────────────────────────────
 
@@ -47,10 +50,9 @@ export function secretLabel(source) {
   return 'Missing'
 }
 
-/** A setting's source, in words; '' when the value was set in the app. */
+/** A setting's source, as a short hint for the Advanced section; '' unless it comes from the server environment. */
 export function sourceLabel(source) {
-  if (source === 'env') return 'From the server environment'
-  if (source === 'default') return 'Default'
+  if (source === 'env') return 'Set in the server environment'
   return ''
 }
 
@@ -99,20 +101,47 @@ export function fmtWait(seconds) {
   return Math.ceil(s / 60) + ' min'
 }
 
-// ── The collapsed row ────────────────────────────────────────────────────────
+// ── The header ───────────────────────────────────────────────────────────────
 
-/** The one line under "MCP (Jarvis)": "On · 1 session · MCP server reachable" or "Off". */
+/** How many apps have a signed-in session: distinct client ids among the sessions, else the clients' counts. */
+export function appsSignedIn(settings) {
+  const sessions = Array.isArray(settings?.status?.sessions) ? settings.status.sessions : null
+  if (sessions) return new Set(sessions.map(s => String(s?.client_id ?? '')).filter(Boolean)).size
+  return clientList(settings).filter(c => Number(c.active_sessions) > 0).length
+}
+
+/** The header's one status line: "On · reachable · 2 apps signed in", "On · restarting to apply", or "Off". */
 export function statusLine(settings) {
   if (!settings) return ''
   if (!settings.enabled) return 'Off'
   const st = settings.status || {}
   const parts = ['On']
-  if (typeof st.active_sessions === 'number') parts.push(plural(st.active_sessions, 'session', 'sessions'))
-  if (st.kill_switch === true) parts.push('Kill switch set')
-  if (!st.mcp_reachable) parts.push('MCP server not reachable')
-  else if (st.settings_applied === false) parts.push('Restarting to apply')
-  else parts.push('MCP server reachable')
+  if (!st.mcp_reachable) parts.push('not reachable')
+  else if (st.settings_applied === false) parts.push('restarting to apply')
+  else parts.push('reachable')
+  const apps = appsSignedIn(settings)
+  parts.push(apps ? plural(apps, 'app', 'apps') + ' signed in' : 'no apps signed in')
   return parts.join(' · ')
+}
+
+/**
+ * The one problem worth a banner, or null when all is well: the MCP server
+ * not configured, not reachable while on, the kill switch, or a missing
+ * secret. { tone: 'error' | 'warn', title, problems }.
+ */
+export function statusProblem(settings) {
+  if (!settings) return null
+  const st = settings.status || {}
+  const missing = settings.secrets && Object.entries(settings.secrets).filter(([, v]) => v === 'missing').map(([k]) => k)
+  const warning = configWarning(st)
+  if (warning) return { tone: 'error', ...warning }
+  if (!settings.enabled) return null
+  if (!st.mcp_reachable) {
+    return { tone: 'error', title: "The MCP server isn't answering", problems: ['It may still be starting. If this stays, check the mcp container'] }
+  }
+  if (st.kill_switch === true) return { tone: 'warn', title: 'The kill switch is set on the MCP server', problems: ['Apps can sign in but every tool call is refused'] }
+  if (missing && missing.length) return { tone: 'error', title: 'A server secret is missing', problems: missing.map(k => k.replace(/_/g, ' ')) }
+  return null
 }
 
 /** The row's status dot: live when on and healthy, warn while applying or kill-switched, error when unreachable. */
@@ -139,17 +168,12 @@ export function configWarning(status) {
 
 // ── The settings form ────────────────────────────────────────────────────────
 
-/** A form draft (all strings) from the GET /mcp/settings payload. */
+/** The Advanced form's draft (all strings) from the GET /mcp/settings payload. */
 export function settingsDraft(payload) {
-  const port = payload?.jarvis_callback_port
-  const ttl = payload?.chatbot_approval_ttl_min
   const hosts = Array.isArray(payload?.extra_allowed_hosts) ? payload.extra_allowed_hosts : []
   return {
     public_base: payload?.public_base == null ? '' : String(payload.public_base),
-    jarvis_callback_port: port == null ? '' : String(port),
-    jarvis_client_id: payload?.jarvis_client_id == null ? '' : String(payload.jarvis_client_id),
     extra_allowed_hosts: hosts.map(String).join(', '),
-    chatbot_approval_ttl_min: ttl == null || Number(ttl) === 0 ? '' : String(ttl),
   }
 }
 
@@ -175,18 +199,14 @@ function intOrNull(v) {
 }
 
 /**
- * The values a draft stands for, as the PUT body spells them. An empty address,
- * port or client id is null: the server falls back to its environment value.
- * An empty hosts field is [] (no extra hosts). An empty or 0 expiry is null (never).
+ * The values a draft stands for, as the PUT body spells them. An empty address
+ * is null: the server falls back to its environment value. An empty hosts
+ * field is [] (no extra hosts).
  */
 export function draftValues(draft) {
-  const ttl = intOrNull(draft?.chatbot_approval_ttl_min)
   return {
     public_base: trimOrNull(draft?.public_base),
-    jarvis_callback_port: intOrNull(draft?.jarvis_callback_port),
-    jarvis_client_id: trimOrNull(draft?.jarvis_client_id),
     extra_allowed_hosts: parseHosts(draft?.extra_allowed_hosts),
-    chatbot_approval_ttl_min: ttl === 0 ? null : ttl,
   }
 }
 
@@ -203,7 +223,7 @@ function sameValue(a, b) {
  * an environment or default value stays as it is. Extra hosts are not here:
  * an emptied hosts field is [] (explicitly none).
  */
-export const SERVER_VALUE_FIELDS = ['public_base', 'jarvis_callback_port', 'jarvis_client_id']
+export const SERVER_VALUE_FIELDS = ['public_base']
 
 /** True when the field's value was set in the app, so "Use server value" (null) can clear it. */
 export function canUseServerValue(field, sources) {
@@ -217,8 +237,8 @@ export function useServerValueBody(field, password) {
 
 /**
  * Only the fields the draft changed against the saved draft: the PUT body
- * before any password. An emptied address, port or client id whose value
- * comes from the server environment or a default is not a change.
+ * before any password. An emptied address whose value comes from the server
+ * environment or a default is not a change.
  */
 export function settingsChanges(draft, saved, sources = {}) {
   const a = draftValues(draft)
@@ -294,19 +314,6 @@ function publicBaseIssue(value) {
   return ''
 }
 
-function portIssue(value) {
-  const n = intOrNull(value)
-  if (n === null) return ''
-  if (!Number.isInteger(n) || n < 10 || n > 65535) return 'A whole number from 10 to 65535'
-  return ''
-}
-
-function clientIdIssue(value) {
-  const s = String(value ?? '').trim()
-  if (!s) return ''
-  return CLIENT_ID_RE.test(s) ? '' : '1 to 64 letters, digits, dots, dashes or underscores'
-}
-
 function hostsIssue(value) {
   for (const h of parseHosts(value)) {
     if (h.includes('/')) return h + ': host or host:port only, with no https:// or path'
@@ -322,15 +329,35 @@ function ttlIssue(value) {
   return ''
 }
 
-/** Per-field problems with a draft, '' when fine. The server checks again (400). */
+/** Per-field problems with the Advanced draft, '' when fine. The server checks again (400). */
 export function settingsIssues(draft) {
   return {
     public_base: publicBaseIssue(draft?.public_base),
-    jarvis_callback_port: portIssue(draft?.jarvis_callback_port),
-    jarvis_client_id: clientIdIssue(draft?.jarvis_client_id),
     extra_allowed_hosts: hostsIssue(draft?.extra_allowed_hosts),
-    chatbot_approval_ttl_min: ttlIssue(draft?.chatbot_approval_ttl_min),
   }
+}
+
+// ── Approval expiry ──────────────────────────────────────────────────────────
+
+/** The approval expiry in words: "Never", "45 min", "2 h", "1 h 30 min". */
+export function ttlLabel(minutes) {
+  const n = Number(minutes)
+  if (minutes == null || !Number.isFinite(n) || n <= 0) return 'Never'
+  if (n < 60) return n + ' min'
+  const h = Math.floor(n / 60)
+  const m = n % 60
+  return m ? h + ' h ' + m + ' min' : h + ' h'
+}
+
+/** The problem with a typed expiry ('' or 0 is never), '' when fine. */
+export function ttlFieldIssue(value) {
+  return ttlIssue(value)
+}
+
+/** The PUT /mcp/settings body for an expiry field: null (never) when empty or 0. No password. */
+export function ttlBody(value) {
+  const n = intOrNull(value)
+  return { chatbot_approval_ttl_min: n === 0 || n === null ? null : n }
 }
 
 /** True when any field has a problem. */
@@ -340,32 +367,27 @@ export function hasIssues(issues) {
 
 // ── Turning MCP on ───────────────────────────────────────────────────────────
 
-/** True when turning on must also ask for the public address and callback port (either is empty). */
+/** True when turning on must also ask for the public address (none is set). */
 export function enableNeedsAddress(settings) {
-  return !settings?.public_base || settings?.jarvis_callback_port == null
+  return !settings?.public_base
 }
 
-/** Problems with the address and port typed in the turn-on dialog. Both are required there. */
+/** Problems with the address typed in the turn-on dialog. It is required there. */
 export function enableIssues(form) {
-  const issues = {
-    public_base: publicBaseIssue(form?.public_base),
-    jarvis_callback_port: portIssue(form?.jarvis_callback_port),
-  }
+  const issues = { public_base: publicBaseIssue(form?.public_base) }
   if (!String(form?.public_base ?? '').trim()) issues.public_base = 'Enter the public address'
-  if (!String(form?.jarvis_callback_port ?? '').trim()) issues.jarvis_callback_port = 'Enter the callback port'
   return issues
 }
 
 /**
  * The PUT body that turns MCP on. With the dialog's address form, it also
- * carries the address and port when they differ from the saved ones.
+ * carries the address when it differs from the saved one.
  */
 export function enableBody(settings, form, password) {
   const body = { enabled: true }
   if (form) {
     const v = draftValues(form)
     if (v.public_base !== (settings?.public_base ?? null)) body.public_base = v.public_base
-    if (v.jarvis_callback_port !== (settings?.jarvis_callback_port ?? null)) body.jarvis_callback_port = v.jarvis_callback_port
   }
   body.password = password
   return body
@@ -404,13 +426,13 @@ export const CLIENT_NAME_MAX = 80
 export const REDIRECT_URIS_MAX = 5
 export const REDIRECT_URI_MAX_LEN = 512
 
-// A registry client id starts with a letter or digit (Jarvis's own id need not).
+// A registry client id starts with a letter or digit (the legacy built-in client's need not).
 const REGISTRY_CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const LOOPBACK_HOSTS = ['127.0.0.1', '[::1]', 'localhost']
 const HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/
 const URI_PATH_RE = /^\/[A-Za-z0-9._~/-]*$/
 
-/** The clients in a GET /mcp/settings payload, in the server's order (Jarvis first). */
+/** The clients in a GET /mcp/settings payload, in the server's order. */
 export function clientList(settings) {
   return Array.isArray(settings?.clients) ? settings.clients.filter(c => c && typeof c === 'object') : []
 }
@@ -439,18 +461,19 @@ export function clientOriginLabel(client) {
   return client?.created_by ? 'Added by ' + client.created_by : 'Added in the app'
 }
 
-/** The line under a client's name: where it came from, its sessions and its last use. */
+/** The line under a client's name: its last use and its sessions ("Used 3 min ago · 1 session"). */
 export function clientMeta(client, nowMs = Date.now()) {
-  const parts = [clientOriginLabel(client)]
-  if (typeof client?.active_sessions === 'number') parts.push(plural(client.active_sessions, 'session', 'sessions'))
-  parts.push(client?.last_used_at ? 'used ' + ago(client.last_used_at, nowMs) : 'not used yet')
+  const parts = [client?.last_used_at ? 'Used ' + ago(client.last_used_at, nowMs) : 'Not used yet']
+  const n = Number(client?.active_sessions)
+  if (Number.isFinite(n) && n > 0) parts.push(plural(n, 'session', 'sessions'))
   return parts.join(' · ')
 }
 
 /**
- * What the app can do with a client: nothing for the built-in Jarvis (it is
- * edited through the sign-in settings); otherwise 'approve' while it waits for
- * approval, else 'on' or 'off', then 'edit' and 'remove'.
+ * What the app can do with a client: nothing for a client set by the server's
+ * environment (builtin, only before the registry takes it over); otherwise
+ * 'approve' while it waits for approval, else 'on' or 'off', then 'edit' and
+ * 'remove'.
  */
 export function clientActions(client) {
   if (!client || client.builtin) return []
@@ -497,7 +520,7 @@ function registryClientIdIssue(value, clients) {
   if (!s) return 'Enter a client id'
   if (!REGISTRY_CLIENT_ID_RE.test(s)) return '1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit'
   const same = (clients || []).find(c => c && String(c.client_id ?? '') === s)
-  if (same) return same.builtin ? 'Jarvis uses this client id' : 'Another app uses this client id'
+  if (same) return same.builtin ? "The server's built-in client uses this client id" : 'Another app uses this client id'
   return ''
 }
 
@@ -544,7 +567,7 @@ export function redirectUrisIssue(text) {
 
 /**
  * Per-field problems with a client form, '' when fine. A new client's id is
- * checked against every client, Jarvis included; an edit can't change the id.
+ * checked against every client, a built-in one included; an edit can't change the id.
  */
 export function clientIssues(form, clients, { isNew = true } = {}) {
   return {
@@ -554,7 +577,7 @@ export function clientIssues(form, clients, { isNew = true } = {}) {
   }
 }
 
-/** The POST /mcp/settings/clients body. A preset only fills the form: no preset key is sent. */
+/** The POST /mcp/settings/clients body for an app added by hand. */
 export function newClientBody(form, password) {
   return {
     name: String(form?.name ?? '').trim(),
@@ -592,6 +615,63 @@ export function clientOnBody(password) {
 /** The PUT body that turns a client off. Its sessions end. No password. */
 export function clientOffBody() {
   return { enabled: false }
+}
+
+/** The POST /mcp/settings/clients body that connects a "Connect an app" preset: the server fills in the rest. */
+export function presetClientBody(preset, password) {
+  return { preset: String(preset?.key ?? preset ?? ''), password }
+}
+
+/** The POST /mcp/settings/sessions/revoke body that ends every session of one client. No password. */
+export function clientRevokeBody(client) {
+  return { client_id: String(client?.client_id ?? '') }
+}
+
+// ── Connect an app ───────────────────────────────────────────────────────────
+
+/** The "Connect an app" presets in a GET /mcp/settings payload, in the server's order. */
+export function presetList(settings) {
+  return Array.isArray(settings?.client_presets)
+    ? settings.client_presets.filter(p => p && typeof p === 'object' && p.key)
+    : []
+}
+
+/** The setup steps to show: [{ text, code }] with non-empty text. */
+export function setupSteps(source) {
+  const steps = Array.isArray(source?.steps) ? source.steps : Array.isArray(source?.setup_steps) ? source.setup_steps : []
+  return steps
+    .filter(s => s && String(s.text ?? '').trim())
+    .map(s => ({ text: String(s.text).trim(), code: s.code == null || s.code === '' ? null : String(s.code) }))
+}
+
+/**
+ * What tapping a preset card leads to: 'steps' when it is connected, or can
+ * only be added by hand ('manual'); 'connect' when one password step adds it;
+ * 'unavailable' when the server can't serve it yet (unavailable_reason says why).
+ */
+export function presetAction(preset) {
+  if (!preset) return 'unavailable'
+  if (preset.available === false) return 'unavailable'
+  if (preset.connected) return 'steps'
+  if (preset.registerable && preset.registration !== 'manual') return 'connect'
+  return 'steps'
+}
+
+/** The short state under a preset card's name: "Connected", "Needs a public address", or ''. */
+export function presetBadge(preset) {
+  if (preset?.connected) return 'Connected'
+  if (preset?.available === false) return preset?.needs_public ? 'Needs a public address' : 'Not available yet'
+  return ''
+}
+
+/** The preset a client was added from, by its preset key, else by a matching client id. */
+export function presetForClient(client, presets) {
+  const list = Array.isArray(presets) ? presets : []
+  if (client?.preset) {
+    const byKey = list.find(p => p.key === client.preset)
+    if (byKey) return byKey
+  }
+  return list.find(p => p.connected_client_id && p.connected_client_id === client?.client_id) || null
 }
 
 /** The PUT /mcp/settings body for "Let apps register themselves". Turning it on needs the password. */

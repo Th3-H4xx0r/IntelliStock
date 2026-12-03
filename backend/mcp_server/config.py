@@ -75,7 +75,9 @@ class Settings:
     service_token: str = field(repr=False)
     data_dir: str
     jarvis_client_id: str
-    jarvis_redirect_uri: str
+    # The legacy built-in client's exact callback (MCP_JARVIS_REDIRECT_URI); None when none is set. Once the app's
+    # client registry holds every client (a sync's "registry_only"), the built-in client is no longer used.
+    jarvis_redirect_uri: Optional[str]
     master_key: bytes = field(repr=False)
     extra_allowed_hosts: tuple[str, ...]
     log_level: str
@@ -103,7 +105,10 @@ class Settings:
         return tuple(dict.fromkeys((urlsplit(self.public_base).netloc,) + self.extra_allowed_hosts))
 
     @property
-    def redirect_origin(self) -> str:
+    def redirect_origin(self) -> Optional[str]:
+        """The legacy built-in client's callback origin, or None without one."""
+        if not self.jarvis_redirect_uri:
+            return None
         parts = urlsplit(self.jarvis_redirect_uri)
         return f"{parts.scheme}://{parts.netloc}"
 
@@ -357,7 +362,7 @@ def valid_extra_host(value: str) -> bool:
     return _valid_host_port(value)
 
 
-def signin_fingerprint(public_base: str, rp_id: str, client_id: str, redirect_uri: str,
+def signin_fingerprint(public_base: str, rp_id: str, client_id: str, redirect_uri: Optional[str],
                        extra_hosts: Sequence[str]) -> str:
     """sha256 hex over the settings a running server is built from; equal fingerprints, same server."""
     payload = json.dumps([public_base, rp_id, client_id, redirect_uri, list(extra_hosts)], separators=(",", ":"))
@@ -422,7 +427,8 @@ def load_settings(env: Mapping[str, str]) -> Settings:
     if client_id is not None and not valid_client_id(client_id):
         errors.append("MCP_JARVIS_CLIENT_ID must be 1-64 characters from A-Z a-z 0-9 . _ -")
 
-    redirect_uri = require("MCP_JARVIS_REDIRECT_URI")
+    # Optional: the legacy built-in client. Every other client comes from the app's registry.
+    redirect_uri = get("MCP_JARVIS_REDIRECT_URI")
     if redirect_uri is not None:
         if redirect_port(redirect_uri) is None:
             errors.append("MCP_JARVIS_REDIRECT_URI must be exactly http://127.0.0.1:<port>/callback")

@@ -231,7 +231,8 @@ body_sha256. A pending row is never altered, so while a decision is possible it 
 re-hashes.
 
 Push (C → APNs via apns_sender.send_to_user): category "MCP_APPROVAL",
-title "Jarvis wants to act", body = summary, data {"approval_id": id}.
+title "An AI agent wants to act" (was "Jarvis wants to act" until 2026-12-02), body = summary,
+data {"approval_id": id}.
 
 Expiry: 15 minutes (MCP_APPROVAL_TTL_S=900). A background sweep or lazy check marks
 pending → expired.
@@ -284,14 +285,16 @@ DENIED_PATH_PREFIXES ("/mcp/settings") whatever their annotation says:
 - GET /mcp/settings: the settings in force, where each came from (app, env, default),
   where each secret comes from (env, generated, missing; never a value), the MCP
   container's last report and the recent commands.
-- PUT /mcp/settings {enabled, public_base, jarvis_client_id, jarvis_callback_port,
-  extra_allowed_hosts, chatbot_approval_ttl_min, password}: only the fields sent change;
+- PUT /mcp/settings {enabled, public_base, extra_allowed_hosts, chatbot_approval_ttl_min,
+  password} (jarvis_client_id and jarvis_callback_port are legacy: refused with a 400 once
+  the registry holds every client, §10): only the fields sent change;
   null falls back to the environment. The password is required (403 code
   password_required / password_incorrect) to turn MCP on or change a sign-in field.
   Validation is backend/mcp_server/config.py's own code.
 - POST /mcp/settings/enrollment-link {username, password}: 201 {link, username,
   expires_at}; the api keeps only the token's sha256, as a command for the container.
-- POST /mcp/settings/sessions/revoke {session_id} | {all, username?}: 202, no password.
+- POST /mcp/settings/sessions/revoke {session_id} | {client_id} | {all, username?}: 202, no
+  password. {client_id} (a registry client; 404 otherwise) queues revoke_client.
 - POST /mcp/settings/lockouts/clear {username|null, password}: 202.
 
 Password attempts go through the login limiter keyed (username, "mcp-settings"), charged
@@ -312,8 +315,9 @@ client_id. Pre-registration and RFC 7591 dynamic registration are supported; Cli
 Metadata Documents are not (the SDK pinned here, mcp 2.1.1, has no server-side CIMD, and a
 safe fetcher needs DNS-pinned SSRF guards; the AS metadata does not advertise it).
 
-- Jarvis is unchanged: built from MCP_JARVIS_CLIENT_ID / MCP_JARVIS_REDIRECT_URI (or the
-  app's values, §8), one exact redirect URI, and its tokens carry client_id "jarvis" as before.
+- Jarvis was unchanged here: built from MCP_JARVIS_CLIENT_ID / MCP_JARVIS_REDIRECT_URI (or
+  the app's values, §8), one exact redirect URI, tokens with client_id "jarvis". Since §10 it
+  is moved into the registry once and served as an ordinary client.
 - The registry is the McpSettings row "clients" (own revision). An entry: client_id (1-64 of
   A-Z a-z 0-9 . _ -, starting alphanumeric, never Jarvis's), name (1-80), redirect_uris
   (1-5), enabled, status approved|pending, origin operator|dcr, created/approved by and at.
@@ -349,3 +353,40 @@ safe fetcher needs DNS-pinned SSRF guards; the AS metadata does not advertise it
   client's gets " (self-registered)" appended.
 - No MCP caller can reach any of this: /mcp/settings* is denied on :8012 (§8) and the
   sync route is service-level and never in the tool schema.
+
+
+## 10. Platform-neutral clients (added 2026-12-02)
+
+The MCP server is no longer built around Jarvis. Every app, Jarvis included, is an ordinary
+registry client (§9), added from the app's "Connect an app" presets or by hand.
+
+- Migration, once (backend/mcp_settings.py read_registry): when the effective legacy
+  settings (MCP_JARVIS_CLIENT_ID / MCP_JARVIS_REDIRECT_URI, or the stored jarvis_* fields)
+  name a client and the registry has not been seeded, the api adds an entry with the same
+  client_id and the same canonical redirect URI, name "Jarvis", origin "migrated", preset
+  "jarvis", approved and enabled, and stores builtin_migrated: true with it (CAS on the
+  registry rev, 3 tries). It never seeds again, so removing that entry is final. An id or
+  redirect the registry cannot hold (e.g. an id starting with "_") stays a built-in client.
+- The sync answer adds registry_only: true once migrated. The container then treats the
+  built-in id as an ordinary registry client (ClientRegistry.is_builtin false), so its
+  existing sessions, refresh families and access tokens carry on: same client_id, same
+  redirect, no restart (the sign-in fingerprint is unchanged). An older api sends no flag
+  and an older container ignores it, so either order of deploy is safe.
+- Turning MCP on needs only a public address. MCP_JARVIS_REDIRECT_URI is optional.
+- GET /mcp/settings adds public_reach ("private" for a tailnet, .local, dotless or
+  non-global-IP host; "public" otherwise; null without an address), registry_migrated,
+  client_presets[] and, per client, preset, logo, monogram and setup_steps[{text, code}].
+  It still returns jarvis_client_id, jarvis_callback_port and jarvis_redirect_uri for one
+  release, DEPRECATED, for app builds that decode them (iOS 263362234); remove them after.
+- client_presets (backend/mcp_client_presets.py, which cites each platform's docs): claude-code,
+  codex, claude-ai, chatgpt, cursor, vscode, gemini-cli, jarvis, other. Each: key, name,
+  summary, client_id, redirect_uris, registration (client_id | manual), registerable,
+  loopback, needs_dcr, needs_public, docs_url, logo (a bundled simple-icons slug or null),
+  monogram, connected, connected_client_id, available, unavailable_reason and steps rendered
+  with this server's MCP URL and client id. A preset that connects from the cloud
+  (claude-ai, chatgpt) is unavailable while public_reach is "private".
+- GET /mcp/settings/client-presets -> {presets, public_reach, mcp_url} (class "never").
+- POST /mcp/settings/clients {preset, password} adds a preset's client (name, client_id and
+  redirect_uris from the preset; 400 for an unknown preset, a manual one, or one already
+  connected). Rules are unchanged: public PKCE clients only, exact https matching, loopback
+  matching on any port, and self-registered clients wait for the operator's approval.

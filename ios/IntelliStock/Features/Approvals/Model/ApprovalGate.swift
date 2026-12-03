@@ -3,11 +3,11 @@ import Foundation
 // Who may decide an approval, and the copy the detail screen shows when it
 // can't. Plan: docs/superpowers/plans/2026-11-19-mcp-ios-approvals.md, Task 4.
 
-nonisolated let kApprovalRegisterFirst = "Register this iPhone in Settings › Jarvis approvals to decide requests."
+nonisolated let kApprovalRegisterFirst = "Register this iPhone in Settings › Agent approvals to decide requests."
 nonisolated let kApprovalExpired = "This request expired."
 nonisolated let kApprovalFingerprintMismatch = "The parameters shown don't match this request's fingerprint, so it can't be approved here. Deny it, or check the server."
-nonisolated let kApprovalNoKey = "This iPhone has no approval key. Register it again in Settings › Jarvis approvals."
-nonisolated let kApprovalKeyInvalidated = "Face ID changed since this iPhone was registered, so its approval key no longer works. Register it again in Settings › Jarvis approvals."
+nonisolated let kApprovalNoKey = "This iPhone has no approval key. Register it again in Settings › Agent approvals."
+nonisolated let kApprovalKeyInvalidated = "Face ID changed since this iPhone was registered, so its approval key no longer works. Register it again in Settings › Agent approvals."
 nonisolated let kApprovalUncertain = "Couldn't confirm the server got the decision. Showing where the request stands now."
 /// What the server's 403 says when the decision's timestamp is outside its
 /// 60 s window: "ts is more than 60 s from the server clock".

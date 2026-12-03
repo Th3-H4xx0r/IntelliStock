@@ -3,16 +3,17 @@ import Observation
 
 /// What the password sheet is for. Each one needs the operator's password.
 nonisolated enum McpPrompt: Hashable, Sendable, Identifiable {
-    /// Turning MCP on; also asks for the public address and the callback port
-    /// when the server has none.
-    case turnOn(needsAddress: Bool, needsPort: Bool)
+    /// Turning MCP on; also asks for the public address when the server has none.
+    case turnOn(needsAddress: Bool)
     /// Saving settings that restart the MCP server.
     case save(McpSettingsChange)
     case enroll
     /// One user's lockout, or (nil) every lockout.
     case clearLockouts(username: String?)
-    /// Adding a client; the form starts from the preset when there is one.
-    case addClient(McpClientPreset?)
+    /// Adding an app by hand ("Other app").
+    case addClient
+    /// Connecting a platform card's app (`POST {"preset"}`).
+    case connectPreset(McpClientPreset)
     /// Changing a client's name or redirect URIs.
     case editClient(McpClient)
     /// Approving a pending client, or turning a client back on.
@@ -23,10 +24,10 @@ nonisolated enum McpPrompt: Hashable, Sendable, Identifiable {
     var id: Self { self }
 }
 
-/// Settings › Security › MCP (Jarvis): the on/off switch, the settings form,
-/// the status the API and the MCP container report, and the actions
-/// (clients, enrollment links, sessions, lockouts). The approval devices come
-/// from the shared `ApprovalDevicesModel`.
+/// Settings › MCP server: the on/off switch, the platform cards, the
+/// connected apps, sign-in and security, the Advanced form, and the status
+/// the API and the MCP container report. The approval devices come from the
+/// shared `ApprovalDevicesModel`.
 ///
 /// After anything the MCP container has to apply (a command, a settings
 /// change), the settings are read again every 2 s, up to 8 times, until the
@@ -39,14 +40,15 @@ final class McpSettingsModel {
     static let followUpRounds = 8
 
     private(set) var settings: Loadable<McpSettings> = .loading
-    /// The settings form. A read that lands while the operator edits keeps
+    /// The Advanced form. A read that lands while the operator edits keeps
     /// the fields they touched.
     var draft = McpSettingsDraft()
-    /// The row's disclosure.
-    var expanded = false
+    /// Advanced is open (it starts closed).
+    var advancedExpanded = false
     /// A switch or settings change is in flight.
     private(set) var saving = false
-    /// Session ids with a revoke in flight; `allSessionsKey` for revoke all.
+    /// Session ids with a revoke in flight; `allSessionsKey` for revoke all,
+    /// `clientSessionsKey(id)` for one app's sessions.
     private(set) var revoking: Set<String> = []
     /// Client ids with a change in flight; `newClientKey` while one is added.
     private(set) var clientsBusy: Set<String> = []
@@ -59,6 +61,9 @@ final class McpSettingsModel {
 
     static let allSessionsKey = "*all*"
     static let newClientKey = "*new*"
+
+    static func clientSessionsKey(_ clientId: String) -> String { "*client*:" + clientId }
+    static func presetKey(_ key: String) -> String { "*preset*:" + key }
 
     @ObservationIgnored private let repository: () -> any McpSettingsSource
     @ObservationIgnored private let sleep: PollingSleep
@@ -127,24 +132,17 @@ final class McpSettingsModel {
     /// The sheet the switch opens when turned on.
     func turnOnPrompt() -> McpPrompt? {
         guard let s = settings.value else { return nil }
-        return .turnOn(needsAddress: s.publicBase == nil, needsPort: s.jarvisCallbackPort == nil)
+        return .turnOn(needsAddress: s.publicBase == nil)
     }
 
-    /// Turns MCP on with the password; `publicBase` and `callbackPort` are the
-    /// sheet's fields when it asked for them. Nil when it worked.
-    func turnOn(password: String, publicBase: String?, callbackPort: String?) async -> McpFailure? {
+    /// Turns MCP on with the password; `publicBase` is the sheet's field when
+    /// it asked for one. Nil when it worked.
+    func turnOn(password: String, publicBase: String?) async -> McpFailure? {
         var change = McpSettingsChange(enabled: true)
         if let publicBase {
             let base = publicBase.trimmingCharacters(in: .whitespacesAndNewlines)
             if base.isEmpty { return McpFailure(message: "Enter the public address.") }
             change.publicBase = .some(base)
-        }
-        if let callbackPort {
-            switch McpSettingsDraft.port(callbackPort) {
-            case .failure(let failure): return failure
-            case .success(nil): return McpFailure(message: "Enter the Jarvis callback port.")
-            case .success(let port?): change.jarvisCallbackPort = .some(port)
-            }
         }
         return await send(change, password: password)
     }
@@ -215,6 +213,18 @@ final class McpSettingsModel {
         try await runCommand(key: Self.allSessionsKey) { try await $0.revokeAllSessions(username: nil) }
     }
 
+    /// Ends every session of one app; no password. Throws the failure.
+    func endSessions(of clientId: String) async throws {
+        try await runCommand(key: Self.clientSessionsKey(clientId)) { try await $0.revokeClientSessions(clientId) }
+    }
+
+    /// Sets how long chatbot approvals wait (nil: never expire); no password. Nil when it worked.
+    func setApprovalExpiry(_ minutes: Int?) async -> McpFailure? {
+        let ttl = minutes == 0 ? nil : minutes
+        guard ttl != settings.value?.chatbotApprovalTtlMin else { return nil }
+        return await save(McpSettingsChange(chatbotApprovalTtlMin: .some(ttl)), password: nil)
+    }
+
     /// Clears one user's lockout, or every lockout. Nil when it worked.
     func clearLockouts(username: String?, password: String) async -> McpFailure? {
         do {
@@ -249,6 +259,16 @@ final class McpSettingsModel {
     }
 
     // MARK: Clients
+
+    /// Connects a platform card's app with the password: the server fills in
+    /// its name, id and redirect URIs. Nil when it worked.
+    func connectPreset(_ preset: McpClientPreset, password: String) async -> McpFailure? {
+        if preset.isOther { return McpFailure(message: "Add this app with its own client ID.") }
+        if preset.connected { return McpFailure(message: "\(preset.name) is already connected.") }
+        return await changeClient(Self.presetKey(preset.key)) {
+            try await $0.addPreset(McpPresetClient(key: preset.key), password: password)
+        }
+    }
 
     /// Adds the client in `draft` with the password. Nil when it worked.
     func addClient(_ draft: McpClientDraft, password: String) async -> McpFailure? {
@@ -346,20 +366,72 @@ final class McpSettingsModel {
 
 // MARK: - Presentation
 
-/// The collapsed row's one line: "Off", or "On · 1 session · MCP server reachable".
+/// The one status line under the switch, and the Settings row's subtitle:
+/// "Off", or "On · reachable · 2 apps signed in".
 nonisolated func mcpStatusLine(_ s: McpSettings) -> String {
     guard s.enabled else { return "Off" }
     var parts = ["On"]
-    if s.status.killSwitch == true { parts.append("kill switch set") }
-    if let n = s.status.activeSessions { parts.append(n == 1 ? "1 session" : "\(n) sessions") }
     if !s.status.mcpReachable {
-        parts.append("MCP server not reachable")
+        parts.append("not reachable")
     } else if s.status.settingsApplied == false {
-        parts.append("restarting to apply")
+        parts.append("restarting")
     } else {
-        parts.append("MCP server reachable")
+        parts.append("reachable")
+    }
+    if s.clients.isEmpty {
+        if let n = s.status.activeSessions, n > 0 { parts.append(n == 1 ? "1 session" : "\(n) sessions") }
+    } else {
+        let signedIn = s.clients.filter { $0.activeSessions > 0 }.count
+        if signedIn > 0 { parts.append(signedIn == 1 ? "1 app signed in" : "\(signedIn) apps signed in") }
     }
     return parts.joined(separator: " · ")
+}
+
+/// The status line's dot.
+nonisolated func mcpStatusTone(_ s: McpSettings) -> DSStatusTone {
+    guard s.enabled else { return .off }
+    if !s.status.mcpReachable { return .error }
+    if s.status.settingsApplied == false || !mcpProblems(s).isEmpty { return .warn }
+    return .live
+}
+
+/// Something wrong enough to show above everything else.
+nonisolated struct McpProblem: Hashable, Sendable, Identifiable {
+    let title: String
+    /// The server's own words, at most 10 lines.
+    var details: [String] = []
+
+    var id: String { title }
+}
+
+/// What the header warns about. Empty when all is well, and while MCP is
+/// off except for apps waiting for approval.
+nonisolated func mcpProblems(_ s: McpSettings) -> [McpProblem] {
+    var out: [McpProblem] = []
+    let st = s.status
+    if s.enabled {
+        if !st.mcpReachable {
+            out.append(McpProblem(title: "The MCP server isn't reachable. It hasn't reported in for over 30 seconds."))
+        } else if st.settingsApplied == false {
+            out.append(McpProblem(title: "Restarting to apply your changes."))
+        }
+        if let problems = mcpConfigProblems(st) {
+            out.append(McpProblem(title: "The MCP server isn't fully configured.", details: problems))
+        }
+        if st.killSwitch == true {
+            out.append(McpProblem(title: "The kill switch is on. Apps can't use IntelliStock."))
+        }
+        if st.schemaMismatch {
+            out.append(McpProblem(title: "The MCP server runs a different API schema. Redeploy it to match."))
+        }
+    }
+    let pending = s.pendingClients
+    if pending.count == 1 {
+        out.append(McpProblem(title: "\(pending[0].name) is waiting for your approval."))
+    } else if pending.count > 1 {
+        out.append(McpProblem(title: "\(pending.count) apps are waiting for your approval."))
+    }
+    return out
 }
 
 /// The status block's warning when the MCP server reports incomplete or
@@ -414,25 +486,57 @@ nonisolated func mcpLockoutTitle(_ lockout: McpLockout) -> String {
     lockout.isGlobal ? "Every user" : (lockout.username ?? "Unknown user")
 }
 
-/// A client's state word and dot: "Waiting for approval", "On" or "Off".
+/// A connected app's state word and dot: "Waiting for approval", "On" or "Off".
 nonisolated func mcpClientStatus(_ client: McpClient) -> (label: String, tone: DSStatusTone) {
     if client.isPending { return ("Waiting for approval", .warn) }
     return client.enabled ? ("On", .positive) : ("Off", .off)
 }
 
-/// A client's line: "Built in · jarvis · 1 session · used 5m ago". A
-/// self-registered client says so; a new one just shows its id.
+/// A connected app's line: "Last used 2h ago · 1 session", "Never used",
+/// "Off · Last used 3d ago" or "Waiting for approval".
 nonisolated func mcpClientSubtitle(_ client: McpClient, now: Date) -> String {
+    if client.isPending { return "Waiting for approval" }
     var parts: [String] = []
-    if client.builtin {
-        parts.append("Built in")
-    } else if client.origin == .dcr {
-        parts.append("Registered itself")
+    if !client.enabled { parts.append("Off") }
+    if let used = client.lastUsedAt {
+        parts.append("Last used \(fmtRelative(used, now: now).lowercased())")
+    } else if client.enabled {
+        parts.append("Never used")
     }
-    parts.append(client.clientId)
-    if client.activeSessions > 0 {
+    if client.enabled, client.activeSessions > 0 {
         parts.append(client.activeSessions == 1 ? "1 session" : "\(client.activeSessions) sessions")
     }
-    if let used = client.lastUsedAt { parts.append("used \(fmtRelative(used, now: now).lowercased())") }
     return parts.joined(separator: " · ")
+}
+
+/// Where an app came from, for its detail sheet.
+nonisolated func mcpClientOriginLabel(_ client: McpClient) -> String? {
+    switch client.origin {
+    case .dcr?: "Registered itself"
+    case .migrated?: "Moved from the old sign-in settings"
+    case .operator?: client.createdBy.map { "Added by \($0)" } ?? "Added in the app"
+    case .builtin?, nil: nil
+    }
+}
+
+/// A platform card's short status: "Connected", "Set up", or why it can't work here.
+nonisolated func mcpPresetStatus(_ preset: McpClientPreset) -> (label: String, tone: DSStatusTone?) {
+    if preset.connected { return ("Connected", .positive) }
+    if !preset.available { return (preset.needsPublic ? "Needs a public address" : "Needs an address", nil) }
+    return ("Set up", nil)
+}
+
+/// The chatbot approval expiry in words: "Never", "15 min", "1 h", "1 day".
+nonisolated func mcpExpiryLabel(_ minutes: Int?) -> String {
+    guard let minutes, minutes > 0 else { return "Never" }
+    if minutes % 1440 == 0 { return minutes == 1440 ? "1 day" : "\(minutes / 1440) days" }
+    if minutes % 60 == 0 { return "\(minutes / 60) h" }
+    return "\(minutes) min"
+}
+
+/// The expiry menu's choices, with the current value when it is not one of them.
+nonisolated func mcpExpiryOptions(current: Int?) -> [Int?] {
+    var minutes = [5, 15, 30, 60, 240, 1440]
+    if let current, current > 0, !minutes.contains(current) { minutes.append(current) }
+    return [nil] + minutes.sorted().map(Optional.some)
 }

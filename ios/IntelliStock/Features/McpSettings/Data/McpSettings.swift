@@ -1,9 +1,10 @@
 import Foundation
 
-// The MCP (Jarvis) settings wire shapes: `GET` / `PUT /mcp/settings` and its
-// actions. The operator turns Jarvis's MCP server on and configures it from
-// the apps instead of from server environment variables. The API never
-// returns a secret: `secrets` only says where each one comes from.
+// The MCP server settings wire shapes: `GET` / `PUT /mcp/settings` and its
+// actions. The operator turns the MCP server on, connects AI apps (Claude
+// Code, Codex, Jarvis, …) and configures it from the apps instead of from
+// server environment variables. The API never returns a secret: `secrets`
+// only says where each one comes from.
 
 /// Where a setting's current value came from.
 nonisolated enum McpValueSource: String, Hashable, Sendable {
@@ -23,7 +24,7 @@ nonisolated enum McpSecretSource: String, Hashable, Sendable {
     }
 }
 
-/// One session the MCP server holds, for Jarvis or another client.
+/// One session the MCP server holds for a connected app.
 nonisolated struct McpSession: Hashable, Sendable, Identifiable {
     let id: String
     let username: String?
@@ -50,15 +51,41 @@ nonisolated struct McpSession: Hashable, Sendable, Identifiable {
 
 /// Where an MCP client came from.
 nonisolated enum McpClientOrigin: String, Hashable, Sendable {
-    /// Jarvis, set through the sign-in settings.
+    /// An older server's built-in client. Read for compatibility; shown like any other.
     case builtin
+    /// Moved into the registry from the old sign-in settings.
+    case migrated
     /// Added in the app.
     case `operator`
     /// Registered itself (dynamic client registration).
     case dcr
 }
 
-/// One app that can sign in to the MCP server. Jarvis is always first.
+/// One step of an app's setup: a line of text, and a command or value to
+/// copy when there is one. The server fills in its own address and the
+/// app's client id.
+nonisolated struct McpSetupStep: Hashable, Sendable {
+    let text: String
+    let code: String?
+
+    init(text: String, code: String? = nil) {
+        self.text = text
+        self.code = code
+    }
+
+    init(json j: JSON) {
+        text = mcpText(j["text"]) ?? ""
+        // Kept as sent: a config block's indentation and new lines matter.
+        code = j["code"].string.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+
+    /// A step list from JSON, empty steps dropped.
+    static func list(_ j: JSON) -> [McpSetupStep] {
+        j.objectElements.map(McpSetupStep.init(json:)).filter { !$0.text.isEmpty || $0.code != nil }
+    }
+}
+
+/// One app that can sign in to the MCP server.
 nonisolated struct McpClient: Hashable, Sendable, Identifiable {
     let clientId: String
     let name: String
@@ -67,7 +94,7 @@ nonisolated struct McpClient: Hashable, Sendable, Identifiable {
     /// approved | pending.
     let status: String
     let origin: McpClientOrigin?
-    /// Jarvis: changed through the sign-in settings, never edited, turned off or removed here.
+    /// An older server's built-in client. Decoded for compatibility; the app treats it like any other.
     let builtin: Bool
     /// A loopback redirect matches any port at sign-in.
     let loopbackAnyPort: Bool
@@ -79,6 +106,14 @@ nonisolated struct McpClient: Hashable, Sendable, Identifiable {
     let activeSessions: Int
     /// The `claude mcp add` command, once there is a public address.
     let addCommand: String?
+    /// The platform it was added from (`claude-code`, `jarvis`, …); nil for a manual or self-registered app.
+    let preset: String?
+    /// A bundled logo name (`McpLogo.known`); nil draws `monogram`.
+    let logo: String?
+    /// One or two letters for the tile when there is no logo.
+    let monogram: String
+    /// How to set the app up against this server. May be empty.
+    let setupSteps: [McpSetupStep]
 
     init(json j: JSON) {
         clientId = mcpText(j["client_id"]) ?? ""
@@ -96,6 +131,10 @@ nonisolated struct McpClient: Hashable, Sendable, Identifiable {
         lastUsedAt = DartDateTime.tryParse(j["last_used_at"].string)
         activeSessions = j["active_sessions"].int ?? 0
         addCommand = mcpText(j["add_command"])
+        preset = mcpText(j["preset"])
+        logo = mcpText(j["logo"])
+        monogram = mcpText(j["monogram"]) ?? mcpMonogram(name)
+        setupSteps = McpSetupStep.list(j["setup_steps"])
     }
 
     var id: String { clientId }
@@ -104,22 +143,70 @@ nonisolated struct McpClient: Hashable, Sendable, Identifiable {
     var isPending: Bool { status == "pending" }
 }
 
-/// A form prefill for adding a client ("Claude Code"). Only the form uses it;
-/// the request carries the fields, never the preset.
+/// One platform card under "Connect an app" (Claude Code, Codex, Jarvis, …,
+/// and "Other app"), in the server's order. Connecting one posts its `key`.
 nonisolated struct McpClientPreset: Hashable, Sendable, Identifiable {
+    /// The catch-all card: a manual client, never posted as a preset.
+    static let otherKey = "other"
+
     let key: String
     let name: String
+    let summary: String
+    /// The client id it registers; empty for "Other app".
     let clientId: String
     let redirectUris: [String]
+    /// `client_id` (posted as a preset) or `manual` (added through the form).
+    let registration: String
+    /// It can be added with `POST /mcp/settings/clients {"preset": key}`.
+    let registerable: Bool
+    /// It signs in through a localhost redirect.
+    let loopback: Bool
+    /// It needs apps to register themselves.
+    let needsDcr: Bool
+    /// It connects from the cloud, so this server needs a public address.
+    let needsPublic: Bool
+    let docsUrl: URL?
+    /// A bundled logo name (`McpLogo.known`); nil draws `monogram`.
+    let logo: String?
+    let monogram: String
+    /// One of the registered apps came from this card.
+    let connected: Bool
+    let connectedClientId: String?
+    /// It can work with this server as it is set up now.
+    let available: Bool
+    /// Why it can't, in the server's words; nil when it can.
+    let unavailableReason: String?
+    let steps: [McpSetupStep]
 
     init(json j: JSON) {
         key = mcpText(j["key"]) ?? ""
-        name = mcpText(j["name"]) ?? ""
+        name = mcpText(j["name"]) ?? key
+        summary = mcpText(j["summary"]) ?? ""
         clientId = mcpText(j["client_id"]) ?? ""
         redirectUris = j["redirect_uris"].arrayValue.compactMap(mcpText)
+        registration = mcpText(j["registration"]) ?? "manual"
+        registerable = j["registerable"].bool
+        loopback = j["loopback"].bool
+        needsDcr = j["needs_dcr"].bool
+        needsPublic = j["needs_public"].bool
+        docsUrl = mcpText(j["docs_url"]).flatMap(mcpWebURL)
+        logo = mcpText(j["logo"])
+        monogram = mcpText(j["monogram"]) ?? mcpMonogram(name)
+        connected = j["connected"].bool
+        connectedClientId = mcpText(j["connected_client_id"])
+        // Missing means an older server that didn't say: assume it works.
+        available = j["available"].boolValue ?? true
+        unavailableReason = available ? nil : mcpText(j["unavailable_reason"])
+        steps = McpSetupStep.list(j["steps"])
     }
 
-    var id: String { key.isEmpty ? clientId : key }
+    var id: String { key }
+
+    /// "Other app": steps and the manual form, never a preset post.
+    var isOther: Bool { key == Self.otherKey || registration == "manual" }
+
+    /// Connect posts the preset: it isn't added yet, the server can register it, and it would work here.
+    var canConnect: Bool { !connected && registerable && available && !isOther }
 }
 
 /// A sign-in lockout: one user's, or the global one.
@@ -212,16 +299,23 @@ nonisolated struct McpServerStatus: Hashable, Sendable {
     }
 }
 
-/// The body of `GET` and `PUT /mcp/settings`.
+/// Whether apps in the cloud can reach the public address.
+nonisolated enum McpPublicReach: String, Hashable, Sendable {
+    /// A tailnet or LAN address: only apps on your devices reach it.
+    case `private`
+    case `public`
+}
+
+/// The body of `GET` and `PUT /mcp/settings`. The deprecated
+/// `jarvis_client_id`, `jarvis_callback_port` and `jarvis_redirect_uri`
+/// keys are ignored: Jarvis is one of `clients`.
 nonisolated struct McpSettings: Hashable, Sendable {
     let enabled: Bool
     let publicBase: String?
+    /// Private (tailnet) or public; nil while there is no address.
+    let publicReach: McpPublicReach?
     /// Derived from `publicBase`; read-only.
     let rpId: String?
-    let jarvisClientId: String?
-    let jarvisCallbackPort: Int?
-    /// Derived from the port; read-only.
-    let jarvisRedirectUri: String?
     let extraAllowedHosts: [String]
     /// Nil (or 0): chatbot approvals never expire.
     let chatbotApprovalTtlMin: Int?
@@ -237,18 +331,18 @@ nonisolated struct McpSettings: Hashable, Sendable {
     let dcrEnabled: Bool
     /// The address an MCP client connects to; nil while there is no public address.
     let mcpUrl: String?
-    /// Every app that can sign in, Jarvis first. Empty on a server without the client registry.
+    /// Every app that can sign in. Empty on a server without the client registry.
     let clients: [McpClient]
-    /// Prefills for adding a client.
+    /// The platform cards under "Connect an app", in the server's order.
     let clientPresets: [McpClientPreset]
+    /// The old sign-in settings were moved into the client registry.
+    let registryMigrated: Bool
 
     init(json j: JSON) {
         enabled = j["enabled"].bool
         publicBase = mcpText(j["public_base"])
+        publicReach = j["public_reach"].string.flatMap(McpPublicReach.init(rawValue:))
         rpId = mcpText(j["rp_id"])
-        jarvisClientId = mcpText(j["jarvis_client_id"])
-        jarvisCallbackPort = j["jarvis_callback_port"].int
-        jarvisRedirectUri = mcpText(j["jarvis_redirect_uri"])
         extraAllowedHosts = j["extra_allowed_hosts"].arrayValue.compactMap(mcpText)
         let ttl = j["chatbot_approval_ttl_min"].int
         chatbotApprovalTtlMin = ttl == 0 ? nil : ttl
@@ -266,33 +360,48 @@ nonisolated struct McpSettings: Hashable, Sendable {
         dcrEnabled = j["dcr_enabled"].bool
         mcpUrl = mcpText(j["mcp_url"])
         clients = j["clients"].objectElements.map(McpClient.init(json:)).filter { !$0.clientId.isEmpty }
-        clientPresets = j["client_presets"].objectElements.map(McpClientPreset.init(json:)).filter { !$0.clientId.isEmpty }
+        clientPresets = j["client_presets"].objectElements.map(McpClientPreset.init(json:)).filter { !$0.key.isEmpty }
+        registryMigrated = j["registry_migrated"].bool
     }
 
     func source(_ key: String) -> McpValueSource? { sources[key] }
 
-    /// The server has the client registry (it always lists Jarvis).
-    var supportsClients: Bool { !clients.isEmpty }
+    /// The server has the client registry.
+    var supportsClients: Bool { !clients.isEmpty || !clientPresets.isEmpty }
+
+    /// The registered app with this id.
+    func client(_ clientId: String) -> McpClient? { clients.first { $0.clientId == clientId } }
+
+    /// The platform card with this key.
+    func preset(_ key: String) -> McpClientPreset? { clientPresets.first { $0.key == key } }
+
+    /// The card an app was added from, by its preset key, else by its client id.
+    func preset(for client: McpClient) -> McpClientPreset? {
+        if let key = client.preset, let card = preset(key) { return card }
+        return clientPresets.first { $0.connectedClientId == client.clientId }
+    }
+
+    /// Apps waiting for approval.
+    var pendingClients: [McpClient] { clients.filter(\.isPending) }
+
+    /// The sessions of one app.
+    func sessions(of clientId: String) -> [McpSession] { status.sessions.filter { $0.clientId == clientId } }
 
     /// The app set this field (`sources[field] == "app"`), so the server's
     /// own value can be put back with `McpSignInField.useServerValue`.
     func isAppValue(_ field: McpSignInField) -> Bool { source(field.rawValue) == .app }
 }
 
-/// The sign-in settings the server can also take from its environment.
-/// Changing any of them needs the password and restarts the MCP server.
+/// The address settings the server can also take from its environment.
+/// Changing either needs the password and restarts the MCP server.
 nonisolated enum McpSignInField: String, CaseIterable, Hashable, Sendable {
     case publicBase = "public_base"
-    case clientId = "jarvis_client_id"
-    case callbackPort = "jarvis_callback_port"
     case extraHosts = "extra_allowed_hosts"
 
     /// Drops the app's value (`null`), so the server uses its environment's.
     var useServerValue: McpSettingsChange {
         switch self {
         case .publicBase: McpSettingsChange(publicBase: .some(nil))
-        case .clientId: McpSettingsChange(jarvisClientId: .some(nil))
-        case .callbackPort: McpSettingsChange(jarvisCallbackPort: .some(nil))
         case .extraHosts: McpSettingsChange(extraAllowedHosts: .some(nil))
         }
     }
@@ -345,11 +454,10 @@ nonisolated struct McpEnrollmentLink: Hashable, Sendable {
 /// nil is not sent; `.some(nil)` sends `null`, which clears the app's value
 /// (the server falls back to its environment) or, for the approval expiry,
 /// means never expire.
+/// Never carries the deprecated Jarvis keys: the server answers 400 to them.
 nonisolated struct McpSettingsChange: Hashable, Sendable {
     var enabled: Bool?
     var publicBase: String??
-    var jarvisClientId: String??
-    var jarvisCallbackPort: Int??
     var extraAllowedHosts: [String]??
     var chatbotApprovalTtlMin: Int??
     /// Letting apps register themselves.
@@ -358,34 +466,29 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
     init(
         enabled: Bool? = nil,
         publicBase: String?? = nil,
-        jarvisClientId: String?? = nil,
-        jarvisCallbackPort: Int?? = nil,
         extraAllowedHosts: [String]?? = nil,
         chatbotApprovalTtlMin: Int?? = nil,
         dcrEnabled: Bool? = nil
     ) {
         self.enabled = enabled
         self.publicBase = publicBase
-        self.jarvisClientId = jarvisClientId
-        self.jarvisCallbackPort = jarvisCallbackPort
         self.extraAllowedHosts = extraAllowedHosts
         self.chatbotApprovalTtlMin = chatbotApprovalTtlMin
         self.dcrEnabled = dcrEnabled
     }
 
     var isEmpty: Bool {
-        enabled == nil && publicBase == nil && jarvisClientId == nil && jarvisCallbackPort == nil
-            && extraAllowedHosts == nil && chatbotApprovalTtlMin == nil && dcrEnabled == nil
+        enabled == nil && publicBase == nil && extraAllowedHosts == nil && chatbotApprovalTtlMin == nil && dcrEnabled == nil
     }
 
-    /// Touches the address, port, client id or hosts: the MCP server restarts to apply it.
+    /// Touches the address or hosts: the MCP server restarts to apply it, and apps sign in again.
     var restartsServer: Bool {
-        publicBase != nil || jarvisClientId != nil || jarvisCallbackPort != nil || extraAllowedHosts != nil
+        publicBase != nil || extraAllowedHosts != nil
     }
 
     /// The server wants the operator's password when the change turns MCP or
-    /// app registration on, or touches the address, port, client id or hosts.
-    /// Turning either off and the approval expiry need none.
+    /// app registration on, or touches the address or hosts. Turning either
+    /// off and the approval expiry need none.
     func requiresPassword(current: McpSettings?) -> Bool {
         if enabled == true, current?.enabled != true { return true }
         if dcrEnabled == true, current?.dcrEnabled != true { return true }
@@ -398,8 +501,6 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
         var pairs: [(String, JSON)] = []
         if let enabled { pairs.append(("enabled", .bool(enabled))) }
         if let publicBase { pairs.append(("public_base", JSON(publicBase))) }
-        if let jarvisClientId { pairs.append(("jarvis_client_id", JSON(jarvisClientId))) }
-        if let jarvisCallbackPort { pairs.append(("jarvis_callback_port", JSON(jarvisCallbackPort))) }
         if let extraAllowedHosts {
             pairs.append(("extra_allowed_hosts", extraAllowedHosts.map { .array($0.map(JSON.string)) } ?? .null))
         }
@@ -410,12 +511,10 @@ nonisolated struct McpSettingsChange: Hashable, Sendable {
     }
 }
 
-/// The settings form as typed. Each field is text; `change(from:)` turns it
-/// into the fields that differ from the server's values.
+/// The Advanced form and the approval expiry as typed. Each field is text;
+/// `change(from:)` turns it into the fields that differ from the server's values.
 nonisolated struct McpSettingsDraft: Hashable, Sendable {
     var publicBase = ""
-    var callbackPort = ""
-    var clientId = ""
     /// Comma-separated `host[:port]` entries.
     var extraHosts = ""
     /// Minutes; empty or 0 = never expire.
@@ -425,8 +524,6 @@ nonisolated struct McpSettingsDraft: Hashable, Sendable {
 
     init(_ s: McpSettings) {
         publicBase = s.publicBase ?? ""
-        callbackPort = s.jarvisCallbackPort.map(String.init) ?? ""
-        clientId = s.jarvisClientId ?? ""
         extraHosts = s.extraAllowedHosts.joined(separator: ", ")
         approvalTtl = s.chatbotApprovalTtlMin.map(String.init) ?? ""
     }
@@ -436,18 +533,10 @@ nonisolated struct McpSettingsDraft: Hashable, Sendable {
         text.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init)
     }
 
-    /// A port typed in a field: nil when empty, `.failure` when not a whole number.
-    static func port(_ text: String) -> Result<Int?, McpFailure> {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty { return .success(nil) }
-        guard let port = Int(t) else { return .failure(McpFailure(message: "Callback port must be a whole number.")) }
-        return .success(port)
-    }
-
     /// What saving this draft changes against `current`: only the fields that
-    /// differ. An emptied address, port or client id is sent as `null` (the
-    /// server falls back to its environment) only when the app set it; one
-    /// from the environment or a default is no change. An emptied host list
+    /// differ. An emptied address is sent as `null` (the server falls back to
+    /// its environment) only when the app set it; one from the environment or
+    /// a default is no change. An emptied host list
     /// is sent as `[]` (explicitly none); an empty or 0 expiry as `null`
     /// (never expire).
     func change(from current: McpSettings) -> Result<McpSettingsChange, McpFailure> {
@@ -456,19 +545,6 @@ nonisolated struct McpSettingsDraft: Hashable, Sendable {
         let base = Self.trimmed(publicBase)
         if base != current.publicBase, base != nil || current.isAppValue(.publicBase) {
             change.publicBase = .some(base)
-        }
-
-        switch Self.port(callbackPort) {
-        case .failure(let failure): return .failure(failure)
-        case .success(let port):
-            if port != current.jarvisCallbackPort, port != nil || current.isAppValue(.callbackPort) {
-                change.jarvisCallbackPort = .some(port)
-            }
-        }
-
-        let client = Self.trimmed(clientId)
-        if client != current.jarvisClientId, client != nil || current.isAppValue(.clientId) {
-            change.jarvisClientId = .some(client)
         }
 
         let hosts = Self.hosts(extraHosts)
@@ -499,8 +575,6 @@ nonisolated struct McpSettingsDraft: Hashable, Sendable {
     func resetting(_ change: McpSettingsChange, to fresh: McpSettingsDraft) -> McpSettingsDraft {
         var out = self
         if change.publicBase != nil { out.publicBase = fresh.publicBase }
-        if change.jarvisCallbackPort != nil { out.callbackPort = fresh.callbackPort }
-        if change.jarvisClientId != nil { out.clientId = fresh.clientId }
         if change.extraAllowedHosts != nil { out.extraHosts = fresh.extraHosts }
         if change.chatbotApprovalTtlMin != nil { out.approvalTtl = fresh.approvalTtl }
         return out
@@ -511,8 +585,6 @@ nonisolated struct McpSettingsDraft: Hashable, Sendable {
     func rebased(from old: McpSettingsDraft, to new: McpSettingsDraft) -> McpSettingsDraft {
         var out = self
         if publicBase == old.publicBase { out.publicBase = new.publicBase }
-        if callbackPort == old.callbackPort { out.callbackPort = new.callbackPort }
-        if clientId == old.clientId { out.clientId = new.clientId }
         if extraHosts == old.extraHosts { out.extraHosts = new.extraHosts }
         if approvalTtl == old.approvalTtl { out.approvalTtl = new.approvalTtl }
         return out
@@ -556,6 +628,20 @@ nonisolated struct McpClientChange: Hashable, Sendable {
     }
 }
 
+/// A `POST /mcp/settings/clients` body for a platform card: the server fills
+/// in the name, client id and redirect URIs. Approved and on at once.
+nonisolated struct McpPresetClient: Hashable, Sendable {
+    let key: String
+
+    /// Never log it: it carries the password.
+    func body(password: String) -> JSON {
+        .object(JSONObject([
+            ("preset", .string(key)),
+            ("password", .string(password)),
+        ]))
+    }
+}
+
 /// A `POST /mcp/settings/clients` body: approved and on at once.
 nonisolated struct McpNewClient: Hashable, Sendable {
     let name: String
@@ -587,12 +673,6 @@ nonisolated struct McpClientDraft: Hashable, Sendable {
     static let maxRedirectUriLength = 512
 
     init() {}
-
-    init(preset: McpClientPreset) {
-        name = preset.name
-        clientId = preset.clientId
-        redirectUris = preset.redirectUris.joined(separator: "\n")
-    }
 
     init(client: McpClient) {
         name = client.name
@@ -658,18 +738,15 @@ nonisolated struct McpClientDraft: Hashable, Sendable {
     }
 
     /// 1–64 of A-Z a-z 0-9 . _ -, starting with a letter or digit, and not
-    /// taken (Jarvis's id included).
+    /// taken by another app.
     static func clientIdProblem(_ id: String, in current: McpSettings?) -> String? {
-        if id.isEmpty { return "Enter a client id." }
-        if id.count > maxClientIdLength { return "Client id must be at most \(maxClientIdLength) characters." }
+        if id.isEmpty { return "Enter a client ID." }
+        if id.count > maxClientIdLength { return "Client ID must be at most \(maxClientIdLength) characters." }
         if id.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9._\-]*/#) == nil {
-            return "Client id can use letters, digits, dots, dashes and underscores, and must start with a letter or digit."
+            return "Client ID can use letters, digits, dots, dashes and underscores, and must start with a letter or digit."
         }
         guard let current else { return nil }
-        if id == current.jarvisClientId || current.clients.contains(where: { $0.builtin && $0.clientId == id }) {
-            return "Jarvis already uses that client id."
-        }
-        if current.clients.contains(where: { $0.clientId == id }) { return "Another client already uses that client id." }
+        if let other = current.client(id) { return "\(other.name) already uses that client ID." }
         return nil
     }
 
@@ -696,4 +773,19 @@ nonisolated struct McpClientDraft: Hashable, Sendable {
 nonisolated func mcpText(_ v: JSON) -> String? {
     guard let s = v.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
     return s
+}
+
+/// Up to two letters for a tile: the initials of the first two words ("Claude
+/// Code" → "CC"), or the first letter of one word ("Raycast" → "R").
+nonisolated func mcpMonogram(_ name: String) -> String {
+    let words = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+    let letters = words.prefix(2).compactMap(\.first).map { String($0).uppercased() }
+    return letters.isEmpty ? "?" : letters.joined()
+}
+
+/// An http(s) link the app may open; anything else is dropped.
+nonisolated func mcpWebURL(_ text: String) -> URL? {
+    guard let url = URL(string: text), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+          url.host?.isEmpty == false else { return nil }
+    return url
 }

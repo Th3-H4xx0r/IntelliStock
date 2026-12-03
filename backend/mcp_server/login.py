@@ -1,4 +1,4 @@
-"""Sign-in: the IntelliStock password, then a passkey or a TOTP code, then an authorization code for Jarvis.
+"""Sign-in: the IntelliStock password, then a passkey or a TOTP code, then an authorization code for the client.
 
 /authorize stores a login transaction and sends the browser to GET /login?txn=.
 That first visit binds the transaction to the browser with the mcp_login
@@ -85,15 +85,15 @@ TAILNET_USER_HEADER = "Tailscale-User-Login"
 SIGN_IN_TITLE = "Sign in"
 SECOND_FACTOR_TITLE = "Confirm it's you"
 
-EXPIRED = "This sign-in request expired. Start again from Jarvis."
-OTHER_BROWSER = "This sign-in link was opened in another browser. Start again from Jarvis."
+EXPIRED = "This sign-in request expired. Start again from your app."
+OTHER_BROWSER = "This sign-in link was opened in another browser. Start again from your app."
 FAILED = "Sign-in failed."
 LOCKED = "Too many attempts. Try again in {minutes} min."
 UNAVAILABLE = "IntelliStock is unavailable. Try again shortly."
 # The API refused this server itself (api_client logs which settings to check), so no password was checked.
 MISCONFIGURED = ("Sign-in is unavailable because this server is misconfigured: IntelliStock refused its "
                  "credentials. Your password was not checked.")
-WRONG_STEP = "This sign-in step is not available now. Start again from Jarvis."
+WRONG_STEP = "This sign-in step is not available now. Start again from your app."
 FOREIGN_ORIGIN = "This request did not come from the sign-in page."
 BAD_REQUEST = "The request was not understood."
 
@@ -215,7 +215,7 @@ class _LoginPages:
                         headers=security_headers(self._settings, redirect_origin=redirect_origin_of(txn.redirect_uri)))
 
     async def passkey(self, request: Request) -> Response:
-        """POST /login/passkey {txn, credential}: {"redirect": Jarvis's callback with the code} on success."""
+        """POST /login/passkey {txn, credential}: {"redirect": the client's callback with the code} on success."""
         try:
             body = await self._json_body(request)
             txn_id = body.get("txn")
@@ -236,7 +236,7 @@ class _LoginPages:
         return self._json({"error": FAILED}, 401, txn=txn)
 
     async def totp(self, request: Request) -> Response:
-        """POST /login/totp (txn, code): a 303 to Jarvis's callback with the code on success."""
+        """POST /login/totp (txn, code): a 303 to the client's callback with the code on success."""
         if not origin_allowed(request, self._settings):
             return self._error_page(403, FOREIGN_ORIGIN)
         form = await request.form()

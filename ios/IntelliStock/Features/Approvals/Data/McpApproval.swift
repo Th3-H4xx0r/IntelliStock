@@ -5,11 +5,11 @@ import Foundation
 // with the API branch (feat/mcp-api-gate). The plan is
 // docs/superpowers/plans/2026-11-19-mcp-ios-approvals.md.
 //
-// Jarvis asks the API to perform a live-money or irreversible action; the API
+// An AI agent asks the API to perform a live-money or irreversible action; the API
 // holds it as an approval until the operator approves or denies it from this
 // app with a Secure Enclave signature, or it expires (15 minutes).
 
-/// One action Jarvis asked to take, held for the operator's decision.
+/// One action an AI agent asked to take, held for the operator's decision.
 nonisolated struct McpApproval: Hashable, Sendable, Identifiable {
     let id: String
     /// pending | approved | denied | expired | executed | failed.

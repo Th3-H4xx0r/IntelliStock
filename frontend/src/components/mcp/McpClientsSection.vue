@@ -1,106 +1,125 @@
 <!-- frontend/src/components/mcp/McpClientsSection.vue
-     The "Clients" part of the MCP settings row: the apps that can sign in to
-     the MCP server, and the "Let apps register themselves" switch. Jarvis comes
-     first, read-only here: its fields are the sign-in settings above. Adding,
-     editing, approving or turning on a client, and turning the switch on, ask
-     for the password (McpPasswordDialog); turning a client off and removing it
-     ask the card to confirm (emit 'confirm'). Every change answers with the
-     whole settings view, handed to the card as 'changed'; a 409 or 404 asks it
-     to re-read ('reload'). Pure logic: utils/mcpSettings.js. -->
+     "Connected apps": every app that can sign in to the MCP server, one row
+     each (mark, name, state, last use and sessions), with a switch and a ⋯
+     menu (Show setup steps, Edit, End sessions, Remove). The client id, the
+     redirect URIs and the setup steps live in the app's sheet. "Add app" adds
+     one by hand. Adding, editing, approving or turning an app on ask for the
+     password (McpPasswordDialog); turning one off, ending its sessions and
+     removing it ask the page to confirm (emit 'confirm'). Every change answers
+     with the whole settings view, handed up as 'changed'; a 409 or 404 asks
+     for a re-read ('reload'). Pure logic: utils/mcpSettings.js. -->
 <template>
-  <div class="border-t border-white/[0.06] px-5 py-5">
-    <div class="flex items-center justify-between gap-3 mb-3">
+  <section aria-labelledby="mcp-apps-title">
+    <div class="mb-4 flex items-end justify-between gap-3">
       <div class="min-w-0">
-        <h3 class="text-sm text-slate-200">Clients</h3>
-        <p class="text-xs text-slate-500 mt-0.5">Apps that can sign in to the MCP server</p>
+        <h2 id="mcp-apps-title" class="ui-section-title">Connected apps</h2>
+        <p class="ui-section-sub">Apps that can sign in to this server</p>
       </div>
-      <button type="button" class="ui-btn shrink-0" :disabled="busy" @click="openAdd">Add client</button>
+      <button type="button" class="ui-btn shrink-0" :disabled="busy" @click="openAdd">
+        <span class="material-symbols-outlined text-[16px]" aria-hidden="true">add</span>Add app
+      </button>
     </div>
-    <p v-if="settings.mcp_url" class="mb-3 text-xs text-slate-500 truncate">
-      MCP address: <span class="text-slate-400 font-mono">{{ settings.mcp_url }}</span>
-    </p>
 
-    <p v-if="!clients.length" class="text-sm text-slate-500">No clients</p>
-    <ul v-else class="rounded-lg border border-white/[0.06] divide-y divide-white/[0.06]">
-      <li v-for="(c, i) in clients" :key="(c.builtin ? 'builtin:' : 'client:') + (c.client_id || i)" class="px-4 py-3">
-        <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
-          <div class="min-w-0 grow basis-60">
-            <p class="text-sm text-slate-100 truncate">
-              {{ clientName(c) }}<span v-if="c.client_id" class="text-slate-500"> · <span class="font-mono">{{ c.client_id }}</span></span>
-            </p>
-            <p class="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500 min-w-0">
-              <span class="ui-dot" :class="clientDot(c)"></span>
-              <span class="truncate"><span :class="c.status === 'pending' ? 'text-amber-400' : ''">{{ clientStatusLabel(c) }}</span> · {{ clientMeta(c, now) }}</span>
-            </p>
-            <p class="text-xs text-slate-500 mt-0.5 truncate" :title="uris(c).join(', ')">
-              Redirect: <span class="text-slate-400 font-mono">{{ uris(c).join(', ') || '—' }}</span>
-            </p>
-          </div>
+    <div class="ui-card">
+      <p v-if="!clients.length" class="px-5 py-8 text-sm text-slate-500 text-center">No apps yet. Connect one above</p>
+      <ul v-else class="ui-rows">
+        <li v-for="c in clients" :key="(c.builtin ? 'builtin:' : 'client:') + c.client_id" class="min-h-16 pl-3 pr-3 sm:pl-4 py-2 flex items-center gap-2 sm:gap-3">
+          <button
+            type="button"
+            class="min-w-0 flex-1 flex items-center gap-3 rounded-lg px-1 py-1.5 text-left transition-colors duration-150 ease-out hover:bg-white/[0.02] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
+            :aria-label="clientName(c) + ', ' + clientStatusLabel(c) + '. Show details'"
+            @click="openDetail(c)"
+          >
+            <McpAppLogo :logo="c.logo || ''" :monogram="c.monogram || ''" :name="clientName(c)" />
+            <span class="min-w-0 flex-1">
+              <span class="block text-sm text-slate-100 truncate">{{ clientName(c) }}</span>
+              <span class="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500 min-w-0">
+                <span class="ui-dot" :class="clientDot(c)"></span>
+                <span class="truncate"><span :class="c.status === 'pending' ? 'text-amber-400' : ''">{{ clientStatusLabel(c) }}</span> · {{ clientMeta(c, now) }}</span>
+              </span>
+            </span>
+          </button>
 
-          <p v-if="c.builtin" class="shrink-0 text-xs text-slate-500">Change it in Settings above</p>
-          <div v-else class="shrink-0 flex flex-wrap items-center justify-end gap-2">
-            <button
-              v-if="clientActions(c).includes('approve')"
-              type="button"
-              class="ui-btn"
-              :disabled="busy"
-              @click="openOn(c)"
-            >{{ clientOnLabel(c) }}</button>
-            <button
-              v-else
-              type="button"
-              role="switch"
-              class="ui-switch disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
-              :aria-checked="c.enabled ? 'true' : 'false'"
-              :aria-label="clientName(c)"
-              :disabled="busy"
-              @click="onSwitch(c)"
-            ><span class="ui-switch-knob"></span></button>
-            <button type="button" class="ui-btn" :disabled="busy" @click="openEdit(c)">Edit</button>
-            <button type="button" class="ui-btn text-loss" :disabled="busy" @click="askRemove(c)">Remove</button>
-          </div>
-        </div>
+          <button
+            v-if="c.status === 'pending'"
+            type="button"
+            class="ui-btn shrink-0"
+            :disabled="busy"
+            @click="openOn(c)"
+          >Approve</button>
+          <span v-else-if="c.builtin" class="text-xs text-slate-500 shrink-0 px-1">Server</span>
+          <button
+            v-else
+            type="button"
+            role="switch"
+            class="ui-switch shrink-0 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
+            :aria-checked="c.enabled !== false ? 'true' : 'false'"
+            :aria-label="'Let ' + clientName(c) + ' sign in'"
+            :disabled="busy"
+            @click="onSwitch(c)"
+          ><span class="ui-switch-knob"></span></button>
 
-        <div v-if="c.add_command" class="mt-3">
-          <p class="text-xs text-slate-500">Add it to Claude Code:</p>
-          <div class="mt-1.5 flex items-start gap-2 rounded-lg border border-white/[0.08] bg-background-dark px-3 py-1">
-            <code class="flex-1 min-w-0 py-1.5 text-xs text-slate-200 font-mono break-all select-all">{{ c.add_command }}</code>
+          <div class="relative shrink-0" :data-mcp-menu="c.client_id">
             <button
               type="button"
-              class="ui-icon-btn shrink-0"
-              :title="copiedId === c.client_id ? 'Copied' : 'Copy command'"
-              :aria-label="copiedId === c.client_id ? 'Copied' : 'Copy command'"
-              @click="copyCommand(c)"
+              class="ui-icon-btn"
+              :class="menuFor === c.client_id ? 'bg-raised text-slate-200' : ''"
+              aria-haspopup="menu"
+              :aria-expanded="menuFor === c.client_id ? 'true' : 'false'"
+              :aria-label="'More actions for ' + clientName(c)"
+              @click.stop="toggleMenu(c.client_id)"
             >
-              <span class="material-symbols-outlined text-[16px]">{{ copiedId === c.client_id ? 'check' : 'content_copy' }}</span>
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">more_horiz</span>
             </button>
+            <div v-if="menuFor === c.client_id" class="ui-menu" role="menu" @keydown="onMenuKey($event, c.client_id)">
+              <button type="button" role="menuitem" class="ui-menu-item" @click="closeMenu(); openDetail(c)">Show setup steps</button>
+              <button v-if="!c.builtin" type="button" role="menuitem" class="ui-menu-item" :disabled="busy" @click="closeMenu(); openEdit(c)">Edit</button>
+              <button type="button" role="menuitem" class="ui-menu-item" :disabled="busy || !hasSessions(c)" @click="closeMenu(); askEndSessions(c)">End sessions</button>
+              <template v-if="!c.builtin">
+                <div class="ui-menu-sep" role="separator"></div>
+                <button type="button" role="menuitem" class="ui-menu-item text-loss" :disabled="busy" @click="closeMenu(); askRemove(c)">Remove</button>
+              </template>
+            </div>
           </div>
-          <p v-if="copyFailedId === c.client_id" class="ui-help text-loss">Couldn't copy. Select the command and copy it</p>
-        </div>
-      </li>
-    </ul>
-
-    <!-- Dynamic client registration -->
-    <div class="mt-4 flex items-start justify-between gap-3">
-      <div class="min-w-0">
-        <p class="text-sm text-slate-200">
-          Let apps register themselves<span v-if="sourceLabel(sources.dcr_enabled)" class="text-slate-500"> · {{ sourceLabel(sources.dcr_enabled) }}</span>
-        </p>
-        <p class="text-xs text-slate-500 mt-0.5">New apps stay off until you approve them here.</p>
-        <p v-if="dcrFailure" class="ui-help text-loss" role="alert">{{ failureText(dcrFailure) }}</p>
-      </div>
-      <button
-        type="button"
-        role="switch"
-        class="ui-switch disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
-        :aria-checked="dcrOn ? 'true' : 'false'"
-        aria-label="Let apps register themselves"
-        :disabled="busy"
-        @click="onDcrToggle"
-      ><span class="ui-switch-knob"></span></button>
+        </li>
+      </ul>
     </div>
 
-    <!-- Password step -->
+    <!-- One app's details and setup steps -->
+    <McpSheet v-if="detail" :title="clientName(detail)" :subtitle="clientStatusLabel(detail) + ' · ' + clientMeta(detail, now)" wide @close="detailId = ''">
+      <template #icon>
+        <McpAppLogo :logo="detail.logo || ''" :monogram="detail.monogram || ''" :name="clientName(detail)" size="lg" />
+      </template>
+
+      <template v-if="detailSteps.length">
+        <h3 class="text-sm text-slate-200 mb-4">Setup</h3>
+        <McpSetupSteps :steps="detailSteps" />
+      </template>
+
+      <h3 class="text-sm text-slate-200" :class="detailSteps.length ? 'mt-8 pt-6 border-t border-white/[0.06]' : ''">Details</h3>
+      <dl class="mt-3 space-y-3 text-sm">
+        <div>
+          <dt class="ui-label">Client ID</dt>
+          <dd class="mt-0.5 font-mono text-slate-200 break-all select-all">{{ detail.client_id }}</dd>
+        </div>
+        <div>
+          <dt class="ui-label">Redirect URIs</dt>
+          <dd v-for="u in uris(detail)" :key="u" class="mt-0.5 font-mono text-xs text-slate-300 break-all">{{ u }}</dd>
+          <dd v-if="detail.loopback_any_port" class="mt-1 text-xs text-slate-500">Local addresses match on any port</dd>
+        </div>
+        <div>
+          <dt class="ui-label">Added</dt>
+          <dd class="mt-0.5 text-slate-300">{{ addedLine(detail) }}</dd>
+        </div>
+      </dl>
+
+      <template #footer>
+        <button v-if="!detail.builtin" type="button" class="ui-btn mr-auto" :disabled="busy" @click="editFromDetail">Edit</button>
+        <button type="button" class="ui-btn-primary" @click="detailId = ''">Done</button>
+      </template>
+    </McpSheet>
+
+    <!-- Password step: add, edit, approve or turn on an app -->
     <McpPasswordDialog
       v-if="dialog"
       :title="dialog.title"
@@ -114,17 +133,6 @@
       @cancel="closeDialog"
     >
       <template v-if="dialog.kind === 'add' || dialog.kind === 'edit'">
-        <div v-if="dialog.kind === 'add' && presets.length" class="flex flex-wrap items-center gap-2">
-          <span class="text-xs text-slate-500">Preset:</span>
-          <button
-            v-for="p in presets"
-            :key="p.key || p.client_id"
-            type="button"
-            class="ui-btn"
-            :disabled="dialogBusy"
-            @click="usePreset(p)"
-          >{{ p.name || p.client_id }}</button>
-        </div>
         <div>
           <label :for="uid + '-name'" class="ui-field-label">Name</label>
           <input
@@ -132,6 +140,7 @@
             v-model="form.name"
             type="text"
             autocomplete="off"
+            placeholder="My MCP app"
             class="ui-input"
             :class="showIssue('name') ? 'border-loss/50' : ''"
             :aria-invalid="showIssue('name')"
@@ -141,22 +150,22 @@
           <p v-if="showIssue('name')" class="ui-help text-loss">{{ formIssues.name }}</p>
         </div>
         <div v-if="dialog.kind === 'add'">
-          <label :for="uid + '-id'" class="ui-field-label">Client id</label>
+          <label :for="uid + '-id'" class="ui-field-label">Client ID</label>
           <input
             :id="uid + '-id'"
             v-model="form.client_id"
             type="text"
             autocomplete="off"
             spellcheck="false"
-            placeholder="claude-code"
-            class="ui-input"
+            placeholder="my-app"
+            class="ui-input font-mono"
             :class="showIssue('client_id') ? 'border-loss/50' : ''"
             :aria-invalid="showIssue('client_id')"
             :disabled="dialogBusy"
             @blur="form.touched = true"
           />
           <p v-if="showIssue('client_id')" class="ui-help text-loss">{{ formIssues.client_id }}</p>
-          <p v-else class="ui-help">Can't be changed later</p>
+          <p v-else class="ui-help">Enter the same ID in the app</p>
         </div>
         <div>
           <label :for="uid + '-uris'" class="ui-field-label">Redirect URIs</label>
@@ -164,53 +173,50 @@
             :id="uid + '-uris'"
             v-model="form.redirect_uris"
             rows="3"
-            autocomplete="off"
             spellcheck="false"
-            placeholder="http://localhost/callback"
-            class="ui-input block h-auto py-2 font-mono text-xs resize-y"
+            placeholder="http://127.0.0.1:8765/callback"
+            class="ui-input font-mono text-xs"
             :class="showIssue('redirect_uris') ? 'border-loss/50' : ''"
             :aria-invalid="showIssue('redirect_uris')"
             :disabled="dialogBusy"
             @blur="form.touched = true"
           ></textarea>
-          <p v-if="showIssue('redirect_uris')" class="ui-help text-loss break-all">{{ formIssues.redirect_uris }}</p>
-          <p v-else class="ui-help">One per line, up to {{ REDIRECT_URIS_MAX }}. A localhost address matches any port at sign-in</p>
+          <p v-if="showIssue('redirect_uris')" class="ui-help text-loss">{{ formIssues.redirect_uris }}</p>
+          <p v-else class="ui-help">One per line, up to {{ REDIRECT_URIS_MAX }}. Local addresses match on any port</p>
         </div>
       </template>
     </McpPasswordDialog>
-  </div>
+  </section>
 </template>
 
 <script setup>
-import { computed, ref, useId } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
+import { createMcpClient, deleteMcpClient, revokeMcpSessions, updateMcpClient } from '../../composables/useMcpSettingsApi.js'
 import {
-  createMcpClient, deleteMcpClient, putMcpSettings, updateMcpClient,
-} from '../../composables/useMcpSettingsApi.js'
-import {
-  REDIRECT_URIS_MAX, apiFailure, clientActions, clientChanges, clientDot, clientDraft, clientIssues, clientList,
-  clientMeta, clientName, clientNeedsPassword, clientOffBody, clientOnBody, clientOnLabel, clientStatusLabel,
-  dcrBody, failureText, hasIssues, isConflict, needsPassword, newClientBody, sourceLabel,
+  REDIRECT_URIS_MAX, apiFailure, clientChanges, clientDot, clientDraft, clientIssues, clientList, clientMeta,
+  clientName, clientNeedsPassword, clientOffBody, clientOnBody, clientOnLabel, clientRevokeBody,
+  clientStatusLabel, failureText, fmtWhen, hasIssues, isConflict, newClientBody, presetForClient, presetList, setupSteps,
 } from '../../utils/mcpSettings.js'
+import McpAppLogo from './McpAppLogo.vue'
 import McpPasswordDialog from './McpPasswordDialog.vue'
+import McpSetupSteps from './McpSetupSteps.vue'
+import McpSheet from './McpSheet.vue'
 
 const props = defineProps({
   // The last GET /mcp/settings body (or a mutating route's answer).
   settings: { type: Object, required: true },
-  // The card's clock, for "used 3 min ago".
+  // The page's clock, for "Used 3 min ago".
   now: { type: Number, default: () => Date.now() },
 })
 // changed: a route answered with the whole settings view; reload: re-read it;
-// confirm: { title, body, actionLabel, destructive, run } for the card's confirm box.
-const emit = defineEmits(['changed', 'reload', 'confirm'])
+// confirm: { title, body, actionLabel, destructive, run } for the page's confirm box;
+// command: a queued command to watch (ending sessions).
+const emit = defineEmits(['changed', 'reload', 'confirm', 'command'])
 
 const uid = 'mcp-clients-' + useId()
 
 const clients = computed(() => clientList(props.settings))
-const presets = computed(() => (Array.isArray(props.settings.client_presets) ? props.settings.client_presets.filter(p => p && typeof p === 'object') : []))
-const sources = computed(() => props.settings.sources || {})
-const dcrOn = computed(() => props.settings.dcr_enabled === true)
-const dcrBusy = ref(false)
-const dcrFailure = ref(null)
+const presets = computed(() => presetList(props.settings))
 
 function uris(client) {
   return Array.isArray(client?.redirect_uris) ? client.redirect_uris.map(String) : []
@@ -220,7 +226,20 @@ function clientById(id) {
   return clients.value.find(c => c.client_id === id) || null
 }
 
-// A route's answer: hand the settings to the card, or the failure as one line.
+// "Dec 2, 5:18 PM by pwuser", "Dec 2, 5:18 PM · registered itself", or "Set by the server".
+function addedLine(client) {
+  if (client.builtin || client.origin === 'builtin') return 'Set by the server environment'
+  const when = fmtWhen(client.created_at)
+  if (client.origin === 'dcr') return [when, 'registered itself'].filter(Boolean).join(' · ')
+  if (client.origin === 'migrated') return [when, 'moved from the old server settings'].filter(Boolean).join(' · ')
+  return [when, client.created_by ? 'by ' + client.created_by : ''].filter(Boolean).join(' ') || '—'
+}
+
+function hasSessions(client) {
+  return Number(client?.active_sessions) > 0
+}
+
+// A route's answer: hand the settings up, or the failure as one line.
 // A 409 (changed elsewhere) or 404 (removed elsewhere) also re-reads.
 function finish(res, fallback) {
   if (res.ok) {
@@ -232,12 +251,34 @@ function finish(res, fallback) {
   return failureText(apiFailure(res, fallback))
 }
 
+// ── Details sheet ────────────────────────────────────────────────────────────
+// Kept by client id, so it follows the latest read.
+const detailId = ref('')
+const detail = computed(() => (detailId.value ? clientById(detailId.value) : null))
+// The steps the server rendered for this app, else its preset's.
+const detailSteps = computed(() => {
+  if (!detail.value) return []
+  const own = setupSteps(detail.value)
+  if (own.length) return own
+  return setupSteps(presetForClient(detail.value, presets.value))
+})
+
+function openDetail(client) {
+  detailId.value = client.client_id
+}
+
+function editFromDetail() {
+  const c = detail.value
+  detailId.value = ''
+  if (c) openEdit(c)
+}
+
 // ── Password dialog ──────────────────────────────────────────────────────────
-// { kind: 'add' | 'edit' | 'on' | 'dcr', clientId?, title, description, submitLabel, busyLabel }
+// { kind: 'add' | 'edit' | 'on', clientId?, title, description, submitLabel, busyLabel }
 const dialog = ref(null)
 const dialogBusy = ref(false)
 const dialogFailure = ref(null)
-const busy = computed(() => dialogBusy.value || dcrBusy.value)
+const busy = computed(() => dialogBusy.value)
 const form = ref({ ...clientDraft(null), touched: false })
 
 const formIssues = computed(() => clientIssues(form.value, clients.value, { isNew: dialog.value?.kind !== 'edit' }))
@@ -287,8 +328,6 @@ async function submitDialog(password) {
     res = await updateMcpClient(d.clientId, { ...changes, password })
   } else if (d.kind === 'on') {
     res = await updateMcpClient(d.clientId, clientOnBody(password))
-  } else if (d.kind === 'dcr') {
-    res = await putMcpSettings(dcrBody(true, password))
   }
   dialogBusy.value = false
   if (res?.ok) {
@@ -305,16 +344,11 @@ function openAdd() {
   form.value = { ...clientDraft(null), touched: false }
   openDialog({
     kind: 'add',
-    title: 'Add client',
-    description: 'The app can sign in as soon as it is added',
+    title: 'Add app',
+    description: 'For an app without a card above. It can sign in as soon as it is added',
     submitLabel: 'Add',
     busyLabel: 'Adding…',
   })
-}
-
-// A preset only fills the form.
-function usePreset(preset) {
-  form.value = { ...clientDraft(preset), touched: false }
 }
 
 function openEdit(client) {
@@ -323,13 +357,13 @@ function openEdit(client) {
     kind: 'edit',
     clientId: client.client_id,
     title: 'Edit ' + clientName(client),
-    description: 'Client id ' + client.client_id + ". It can't be changed",
+    description: 'Client ID ' + client.client_id + ". It can't be changed",
     submitLabel: 'Save',
     busyLabel: 'Saving…',
   })
 }
 
-// Approve a waiting client, or turn one back on.
+// Approve a waiting app, or turn one back on.
 function openOn(client) {
   const approve = client.status === 'pending'
   openDialog({
@@ -342,10 +376,10 @@ function openOn(client) {
   })
 }
 
-// ── On / off and remove ──────────────────────────────────────────────────────
+// ── On / off, sessions and remove ────────────────────────────────────────────
 function onSwitch(client) {
   if (busy.value) return
-  const changes = client.enabled ? clientOffBody() : { enabled: true }
+  const changes = client.enabled !== false ? clientOffBody() : { enabled: true }
   if (clientNeedsPassword(changes)) {
     openOn(client)
     return
@@ -355,7 +389,26 @@ function onSwitch(client) {
     body: 'Its sessions end and it can no longer sign in. Turning it back on needs your password',
     actionLabel: 'Turn off',
     destructive: true,
-    run: async () => finish(await updateMcpClient(client.client_id, changes), "Couldn't turn the client off"),
+    run: async () => finish(await updateMcpClient(client.client_id, changes), "Couldn't turn the app off"),
+  })
+}
+
+function askEndSessions(client) {
+  if (busy.value) return
+  emit('confirm', {
+    title: 'End ' + clientName(client) + "'s sessions?",
+    body: 'It stays connected, but has to sign in again',
+    actionLabel: 'End sessions',
+    destructive: true,
+    run: async () => {
+      const res = await revokeMcpSessions(clientRevokeBody(client))
+      if (!res.ok) {
+        if (res.status === 404) emit('reload')
+        return failureText(apiFailure(res, "Couldn't end the sessions"))
+      }
+      emit('command', res.body?.command)
+      return ''
+    },
   })
 }
 
@@ -366,50 +419,54 @@ function askRemove(client) {
     body: 'Its sessions end and it can no longer sign in. Adding it again needs your password',
     actionLabel: 'Remove',
     destructive: true,
-    run: async () => finish(await deleteMcpClient(client.client_id), "Couldn't remove the client"),
+    run: async () => finish(await deleteMcpClient(client.client_id), "Couldn't remove the app"),
   })
 }
 
-// ── Let apps register themselves ─────────────────────────────────────────────
+// ── Row menu ─────────────────────────────────────────────────────────────────
+// One menu open at a time, as on Instances: opening focuses the first item,
+// arrows move, Escape closes and returns focus to the ⋯ button, and a
+// pointerdown outside closes it.
+const menuFor = ref('')
 
-async function onDcrToggle() {
-  if (busy.value) return
-  dcrFailure.value = null
-  const next = !dcrOn.value
-  if (needsPassword({ dcr_enabled: next })) {
-    openDialog({
-      kind: 'dcr',
-      title: 'Let apps register themselves',
-      description: 'New apps stay off until you approve them here.',
-      submitLabel: 'Turn on',
-      busyLabel: 'Turning on…',
-    })
-    return
-  }
-  dcrBusy.value = true
-  const res = await putMcpSettings(dcrBody(false))
-  dcrBusy.value = false
-  if (res.ok && res.body) {
-    emit('changed', res.body)
-  } else {
-    dcrFailure.value = apiFailure(res, "Couldn't turn it off")
-    if (isConflict(res)) emit('reload')
-  }
+function menuRoot(id) {
+  return document.querySelector('[data-mcp-menu="' + CSS.escape(String(id)) + '"]')
 }
-
-// ── Copying a command ────────────────────────────────────────────────────────
-const copiedId = ref('')
-const copyFailedId = ref('')
-
-async function copyCommand(client) {
-  if (!client?.add_command) return
-  try {
-    await navigator.clipboard.writeText(client.add_command)
-    copiedId.value = client.client_id
-    copyFailedId.value = ''
-  } catch {
-    copiedId.value = ''
-    copyFailedId.value = client.client_id
-  }
+function menuItems(id) {
+  return [...(menuRoot(id)?.querySelectorAll('[role="menuitem"]:not(:disabled)') || [])]
 }
+function toggleMenu(id) {
+  menuFor.value = menuFor.value === id ? '' : id
+  if (menuFor.value) nextTick(() => menuItems(id)[0]?.focus())
+}
+function closeMenu(returnFocus = false) {
+  const id = menuFor.value
+  menuFor.value = ''
+  if (returnFocus && id) menuRoot(id)?.querySelector('[aria-haspopup]')?.focus()
+}
+function onMenuKey(e, id) {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+  e.preventDefault()
+  const items = menuItems(id)
+  if (!items.length) return
+  const i = items.indexOf(document.activeElement)
+  const next = e.key === 'ArrowDown' ? (i + 1) % items.length : (i - 1 + items.length) % items.length
+  items[next].focus()
+}
+function onDocPointer(e) {
+  if (menuFor.value && !e.target.closest?.('[data-mcp-menu]')) closeMenu()
+}
+function onDocKey(e) {
+  if (e.key === 'Escape' && menuFor.value) closeMenu(true)
+}
+onMounted(() => {
+  document.addEventListener('pointerdown', onDocPointer)
+  document.addEventListener('keydown', onDocKey)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onDocPointer)
+  document.removeEventListener('keydown', onDocKey)
+})
+
+defineExpose({ openAdd })
 </script>

@@ -488,3 +488,67 @@ async def test_the_sync_delivers_the_registry_and_takes_registrations_back(http,
     # An answer without a registry (an api from before it) leaves Jarvis alone.
     sync._accept({"enabled": True}, run_commands=False)
     assert registry.lookup("claude-code") is None and registry.is_active(settings.jarvis_client_id)
+
+
+# --- the registry taking over the legacy built-in client (registry_only) ----------------------------------------
+
+JARVIS_SEEDED = {"client_id": "jarvis", "name": "Jarvis", "redirect_uris": ["http://127.0.0.1:33418/callback"],
+                 "enabled": True, "status": "approved"}
+
+
+def test_registry_only_makes_the_built_in_client_an_ordinary_registry_client(settings, db, clock):
+    registry = ClientRegistry(settings, db, clock=clock)
+    assert registry.is_builtin("jarvis") and registry.registry_only is False
+    registry.update([JARVIS_SEEDED, CLAUDE], False, True)
+    assert registry.registry_only is True and not registry.is_builtin("jarvis")
+    jarvis = registry.lookup("jarvis")
+    # The seeded entry, matched as any registry client: the same loopback host and path on any port.
+    assert jarvis.client_name == "Jarvis" and jarvis.redirect_allowed("http://127.0.0.1:40000/callback")
+    assert not jarvis.redirect_allowed("http://localhost:33418/callback")
+    assert registry.name("jarvis") == "Jarvis"
+    # Turned off in the app: it can no longer sign in.
+    registry.update([{**JARVIS_SEEDED, "enabled": False}, CLAUDE], False, True)
+    assert registry.lookup("jarvis") is None and registry.inactive_reason("jarvis") == "disabled"
+    # Removed in the app: the environment's built-in client does not come back.
+    registry.update([CLAUDE], False, True)
+    assert registry.lookup("jarvis") is None and registry.name("jarvis") is None
+    # An api that predates the seed never says registry_only: the built-in client, as before.
+    registry.update([{**JARVIS_SEEDED, "redirect_uris": ["http://localhost/x"]}, CLAUDE], False)
+    assert registry.is_builtin("jarvis")
+    assert [str(uri) for uri in registry.lookup("jarvis").redirect_uris] == [settings.jarvis_redirect_uri]
+
+
+async def test_a_session_of_the_built_in_client_carries_on_once_the_registry_takes_it_over(http, deps, registry,
+                                                                                         settings, secret, clock):
+    redirect = settings.jarvis_redirect_uri
+    code, verifier, _, _ = await _sign_in(http, settings, secret, clock, "jarvis", redirect)
+    pair = await _exchange(http, settings, "jarvis", code, verifier, redirect)
+    assert pair.status_code == 200, pair.text
+    access, refresh = pair.json()["access_token"], pair.json()["refresh_token"]
+    # The api moves the client into the registry with the same id and redirect URI.
+    registry.update([JARVIS_SEEDED, CLAUDE], False, True)
+    assert (await deps.provider.load_access_token(access)).client_id == "jarvis"
+    renewed = await _refresh(http, settings, "jarvis", refresh)
+    assert renewed.status_code == 200, renewed.text
+    assert jwt.decode(renewed.json()["access_token"], options={"verify_signature": False})["client_id"] == "jarvis"
+    # And it signs in again on another port now, as a registry loopback client.
+    clock.advance(31)
+    other = "http://127.0.0.1:40001/callback"
+    code, verifier, _, _ = await _sign_in(http, settings, secret, clock, "jarvis", other)
+    assert (await _exchange(http, settings, "jarvis", code, verifier, other)).status_code == 200
+    # Turned off: its tokens stop working at once.
+    registry.update([{**JARVIS_SEEDED, "enabled": False}, CLAUDE], False, True)
+    assert await deps.provider.load_access_token(renewed.json()["access_token"]) is None
+    refused = await _refresh(http, settings, "jarvis", renewed.json()["refresh_token"])
+    assert refused.status_code in (400, 401)
+
+
+def test_the_sync_answer_says_when_the_registry_holds_every_client(deps, registry, settings, clock):
+    sync = SettingsSync(api=None, base_env=None, settings=settings, clock=clock, on_restart=lambda reason: None,
+                        db=deps.db, sessions=deps.sessions, throttle=deps.throttle, audit=deps.audit,
+                        registry=registry)
+    sync._accept({"enabled": True, "clients": [JARVIS_SEEDED, CLAUDE], "dcr_enabled": False, "registry_only": True},
+                 run_commands=False)
+    assert registry.registry_only is True and not registry.is_builtin("jarvis")
+    sync._accept({"enabled": True, "clients": [CLAUDE], "dcr_enabled": False}, run_commands=False)
+    assert registry.registry_only is False and registry.is_builtin("jarvis")

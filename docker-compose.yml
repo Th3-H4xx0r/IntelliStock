@@ -240,7 +240,7 @@ services:
       - mcp_net
 
   mcp:
-    # MCP server for the operator's Jarvis agent (backend/mcp_server): its own
+    # MCP server for AI apps (Claude Code, Codex, Jarvis, ...; backend/mcp_server): its own
     # OAuth sign-in in front of the api's private MCP port. Reachable only on
     # 127.0.0.1:8090, which tailscale serve on the host fronts: no Traefik labels.
     # No env_file either, so none of the stack's other secrets reach it, and no

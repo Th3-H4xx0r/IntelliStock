@@ -31,6 +31,8 @@ struct RouteTests {
         ("/token-usage", .tokenUsage),
         ("/settings", .settings),
         ("/settings/notifications", .notificationSettings),
+        ("/settings/approval-devices", .approvalDevices),
+        ("/settings/mcp", .mcpServer),
         ("/connect", .connect),
         ("/onboarding", .onboarding),
     ])

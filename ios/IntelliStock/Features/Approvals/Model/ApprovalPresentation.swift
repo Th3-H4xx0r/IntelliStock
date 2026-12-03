@@ -80,7 +80,7 @@ nonisolated func approvalParametersText(_ json: JSON) -> String {
     return approvalVisibleText((try? json.dartEncoded(indent: "  ")) ?? json.dartDescription)
 }
 
-/// Text Jarvis chose, as the operator has to read it before signing: every
+/// Text the agent chose, as the operator has to read it before signing: every
 /// character that draws nothing, moves the text around it or breaks the line
 /// (zero-width and bidi controls, U+2028, no-break and other odd spaces,
 /// fillers, control and unassigned code points) is written as `\u202e`, or

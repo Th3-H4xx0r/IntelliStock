@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings › Jarvis approvals. Jarvis asks before it moves live money or
+/// Settings › Agent approvals. An AI agent asks before it moves live money or
 /// does something it can't undo; a registered iPhone approves or denies with
 /// a Face ID-protected Secure Enclave signature. Here the operator registers
 /// this iPhone, watches it become an approver (the server waits 10 minutes),
@@ -13,7 +13,7 @@ struct ApprovalDeviceSettingsView: View {
     @State private var confirmRunning = false
     @State private var toast: Toast?
 
-    static let intro = "Jarvis asks before it moves live money or does something it can't undo. Approve or deny those requests here, with Face ID."
+    static let intro = "AI agents ask before they move live money or do something that can't be undone. Approve or deny those requests here, with Face ID."
     static let registerHelp = "The server sends a Discord alert, and this iPhone can approve 10 minutes after it registers."
     static let registeredMessage = "Registered. This iPhone can approve in 10 minutes."
 
@@ -25,7 +25,7 @@ struct ApprovalDeviceSettingsView: View {
                 Color.clear
             }
         }
-        .navigationTitle("Jarvis approvals")
+        .navigationTitle("Agent approvals")
         .navigationBarTitleDisplayMode(.inline)
         .confirmAlert($confirm, isRunning: $confirmRunning)
         .toast($toast)
@@ -204,7 +204,7 @@ struct ApprovalDeviceSettingsView: View {
     private func confirmRemoveThisIPhone(_ model: ApprovalDevicesModel, _ record: ApprovalDeviceRecord) {
         confirm = ConfirmRequest(
             title: "Remove this iPhone",
-            body: "This iPhone stops approving Jarvis's requests until you register it again.",
+            body: "This iPhone stops approving AI agents' requests until you register it again.",
             confirmLabel: "Remove",
             role: .destructive,
             onConfirm: { showRemoveResult(await model.remove(record.deviceId)) }
@@ -215,7 +215,7 @@ struct ApprovalDeviceSettingsView: View {
         let who = device.name.isEmpty ? "This device" : device.name
         confirm = ConfirmRequest(
             title: "Remove approver",
-            body: "\(who) stops approving Jarvis's requests.",
+            body: "\(who) stops approving AI agents' requests.",
             confirmLabel: "Remove",
             role: .destructive,
             onConfirm: { showRemoveResult(await model.remove(device.id)) }
@@ -249,7 +249,7 @@ private struct ApprovalDeviceStatusRow: View {
             }
         case .active(let record):
             VStack(alignment: .leading, spacing: 4) {
-                StatusDot("Approves Jarvis's requests", tone: .live)
+                StatusDot("Approves AI agents' requests", tone: .live)
                 deviceName(record)
             }
         case .missingOnServer:

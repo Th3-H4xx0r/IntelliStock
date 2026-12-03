@@ -1,10 +1,14 @@
 """The OAuth clients this server signs in, and dynamic client registration held for the operator's approval.
 
-Jarvis is the client the sign-in settings build (MCP_JARVIS_CLIENT_ID and
-MCP_JARVIS_REDIRECT_URI): one exact loopback redirect URI, as it always was.
-Every other client is an entry of the registry the operator keeps in the app
+Every client is an entry of the registry the operator keeps in the app
 (backend/mcp_settings.py), which each settings sync delivers (settings_sync)
-and which applies at once, without a restart. All of them are public clients:
+and which applies at once, without a restart. The api seeds that registry once
+with the legacy built-in client (MCP_JARVIS_CLIENT_ID and
+MCP_JARVIS_REDIRECT_URI, same id and redirect URI, so its sessions carry on)
+and from then on says "registry_only" in every sync answer. Until a sync says
+so (an api that predates the registry seed, or before the first sync), the
+built-in client works exactly as it always did: one exact loopback redirect
+URI, and a registry entry with its id is left out. All of them are public clients:
 no secret, PKCE S256, scope mcp. A registry client's redirect URIs follow
 RFC 8252: a loopback URI (http on 127.0.0.1, [::1] or localhost) matches the
 same scheme, host and path on any port (section 7.3); an https URI matches only
@@ -60,8 +64,10 @@ MAX_REGISTRY_ENTRIES = 100
 STATUSES = ("approved", "pending")
 
 
-def jarvis_client(settings: Settings) -> OAuthClientInformationFull:
-    """Jarvis: public, PKCE only, one exact redirect URI, scope mcp."""
+def jarvis_client(settings: Settings) -> Optional[OAuthClientInformationFull]:
+    """The legacy built-in client: public, PKCE only, one exact redirect URI, scope mcp; None without a redirect URI."""
+    if not settings.jarvis_redirect_uri:
+        return None
     return OAuthClientInformationFull(
         client_id=settings.jarvis_client_id,
         redirect_uris=[AnyUrl(settings.jarvis_redirect_uri)],
@@ -146,7 +152,8 @@ def _registration_problem(info: OAuthClientInformationFull) -> Optional[str]:
 
 
 class ClientRegistry:
-    """Jarvis, the registry the last sync delivered, and the registrations waiting to reach the api."""
+    """The registry the last sync delivered (and, until it says registry_only, the legacy built-in client),
+    and the registrations waiting to reach the api."""
 
     def __init__(self, settings: Settings, db: Optional[AuthDB] = None, *, clock: Callable[[], float] = time.time,
                  monotonic: Callable[[], float] = time.monotonic) -> None:
@@ -159,22 +166,31 @@ class ClientRegistry:
         self._entries: Dict[str, ClientEntry] = {}
         self._clients: Dict[str, RegistryClient] = {}
         self._dcr_enabled = False
+        self._registry_only = False
         self._taken: Deque[float] = deque()
 
     # --- what a sync delivers ---------------------------------------------------------------------
 
-    def update(self, entries: Any, dcr_enabled: Any) -> None:
-        """Replace the registry with a sync's; an invalid entry, or one naming Jarvis's id, is left out."""
+    def update(self, entries: Any, dcr_enabled: Any, registry_only: Any = False) -> None:
+        """Replace the registry with a sync's; an invalid entry is left out.
+
+        registry_only True: the registry lists every client, the built-in one too
+        (seeded with its id and redirect URI), and the built-in client is not used.
+        Otherwise the built-in client is in force and an entry naming its id is left out.
+        """
+        only = registry_only is True
+        builtin_id = None if only or self._jarvis is None else self._settings.jarvis_client_id
         parsed: Dict[str, ClientEntry] = {}
         for item in (entries if isinstance(entries, list) else [])[:MAX_REGISTRY_ENTRIES]:
             entry = parse_entry(item)
-            if entry is None or entry.client_id == self._settings.jarvis_client_id or entry.client_id in parsed:
+            if entry is None or entry.client_id == builtin_id or entry.client_id in parsed:
                 continue
             parsed[entry.client_id] = entry
         clients = {client_id: _sdk_client(entry) for client_id, entry in parsed.items() if entry.active}
         with self._lock:
             self._entries, self._clients = parsed, clients
             self._dcr_enabled = dcr_enabled is True
+            self._registry_only = only
         self.forget(parsed)
 
     @property
@@ -183,21 +199,28 @@ class ClientRegistry:
 
     # --- lookups ------------------------------------------------------------------------------------
 
+    @property
+    def registry_only(self) -> bool:
+        return self._registry_only
+
     def lookup(self, client_id: Any) -> Optional[OAuthClientInformationFull]:
-        """The client if it may sign in now (Jarvis, or an approved and enabled registry client), else None."""
-        if client_id == self._settings.jarvis_client_id:
+        """The client if it may sign in now (an approved and enabled registry client, or the built-in one while it
+        is in force), else None."""
+        if self.is_builtin(client_id):
             return self._jarvis
         return self._clients.get(client_id) if isinstance(client_id, str) else None
 
     def is_active(self, client_id: Any) -> bool:
         return self.lookup(client_id) is not None
 
-    def is_jarvis(self, client_id: Any) -> bool:
-        return client_id == self._settings.jarvis_client_id
+    def is_builtin(self, client_id: Any) -> bool:
+        """True for the legacy built-in client's id while that client is in force (exact redirect URI)."""
+        return (self._jarvis is not None and not self._registry_only
+                and client_id == self._settings.jarvis_client_id)
 
     def name(self, client_id: Any) -> Optional[str]:
         """The name the sign-in page shows for a client, or None for one it does not know."""
-        if client_id == self._settings.jarvis_client_id:
+        if self.is_builtin(client_id):
             return JARVIS_NAME
         entry = self._entries.get(client_id) if isinstance(client_id, str) else None
         if entry is not None:

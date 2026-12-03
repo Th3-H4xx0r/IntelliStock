@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import IntelliStock
 
-/// The GET /mcp/settings body read field by field, the collapsed row's line,
-/// and the presentation helpers.
+/// The GET /mcp/settings body read field by field, the status line, the
+/// problems the header shows, and the presentation helpers.
 struct McpSettingsWireTests {
     private func date(_ s: String) -> Date? { DartDateTime.tryParse(s) }
 
@@ -11,10 +11,8 @@ struct McpSettingsWireTests {
         let s = McpFixtures.settings()
         #expect(s.enabled)
         #expect(s.publicBase == "https://server7.tail1234.ts.net:8443")
+        #expect(s.publicReach == .private && s.registryMigrated)
         #expect(s.rpId == "server7.tail1234.ts.net")
-        #expect(s.jarvisClientId == "jarvis")
-        #expect(s.jarvisCallbackPort == 8765)
-        #expect(s.jarvisRedirectUri == "http://127.0.0.1:8765/callback")
         #expect(s.extraAllowedHosts == ["server7:8443"])
         #expect(s.chatbotApprovalTtlMin == 30)
         #expect(s.source("public_base") == .app)
@@ -53,12 +51,11 @@ struct McpSettingsWireTests {
 
     @Test func nullsAndMissingKeysReadAsNoValue() {
         let s = McpSettings(json: [
-            "enabled": false, "public_base": nil, "rp_id": "", "jarvis_callback_port": nil,
+            "enabled": false, "public_base": nil, "public_reach": nil, "rp_id": "",
             "extra_allowed_hosts": nil, "chatbot_approval_ttl_min": nil, "updated_at": nil,
         ])
         #expect(!s.enabled)
-        #expect(s.publicBase == nil && s.rpId == nil && s.jarvisClientId == nil)
-        #expect(s.jarvisCallbackPort == nil && s.jarvisRedirectUri == nil)
+        #expect(s.publicBase == nil && s.rpId == nil && s.publicReach == nil && !s.registryMigrated)
         #expect(s.extraAllowedHosts.isEmpty && s.chatbotApprovalTtlMin == nil)
         #expect(s.sources.isEmpty && s.serviceToken == nil && s.totpEncKey == nil)
         #expect(!s.status.listenerRunning && !s.status.mcpReachable)
@@ -88,15 +85,56 @@ struct McpSettingsWireTests {
         #expect(s.serviceToken == .missing && s.totpEncKey == nil)
     }
 
-    @Test func theCollapsedRowSaysOnOrOff() {
-        #expect(mcpStatusLine(McpFixtures.settings()) == "On · 1 session · MCP server reachable")
+    @Test func theStatusLineSaysOnOrOffInOneLine() {
+        #expect(mcpStatusLine(McpFixtures.settings()) == "On · reachable · 1 app signed in")
         #expect(mcpStatusLine(McpFixtures.settings(["enabled": false])) == "Off")
         #expect(mcpStatusLine(McpFixtures.blank) == "Off")
-        #expect(mcpStatusLine(McpFixtures.settings(status: ["mcp_reachable": false])) == "On · 1 session · MCP server not reachable")
-        #expect(mcpStatusLine(McpFixtures.settings(status: ["settings_applied": false])) == "On · 1 session · restarting to apply")
-        #expect(mcpStatusLine(McpFixtures.settings(status: ["active_sessions": 3])) == "On · 3 sessions · MCP server reachable")
-        #expect(mcpStatusLine(McpFixtures.settings(status: ["active_sessions": nil])) == "On · MCP server reachable")
-        #expect(mcpStatusLine(McpFixtures.settings(status: ["kill_switch": true])) == "On · kill switch set · 1 session · MCP server reachable")
+        #expect(mcpStatusLine(McpFixtures.settings(status: ["mcp_reachable": false])) == "On · not reachable · 1 app signed in")
+        #expect(mcpStatusLine(McpFixtures.settings(status: ["settings_applied": false])) == "On · restarting · 1 app signed in")
+        #expect(mcpStatusLine(McpBackendFixtures.on) == "On · reachable · 2 apps signed in")
+        #expect(mcpStatusLine(McpFixtures.jarvisOnly) == "On · reachable · 1 app signed in")
+        // An app with no session is not "signed in".
+        let idle = McpFixtures.settings(["clients": .array([McpFixtures.full["clients"][1]])])
+        #expect(mcpStatusLine(idle) == "On · reachable")
+        // A server without the client registry counts sessions.
+        #expect(mcpStatusLine(McpFixtures.settings(["clients": [], "status": ["mcp_reachable": true, "active_sessions": 3]])) == "On · reachable · 3 sessions")
+        #expect(mcpStatusLine(McpFixtures.settings(["clients": [], "status": ["mcp_reachable": true, "active_sessions": nil]])) == "On · reachable")
+        // The kill switch is a problem, not part of the line.
+        #expect(mcpStatusLine(McpFixtures.settings(status: ["kill_switch": true])) == "On · reachable · 1 app signed in")
+    }
+
+    @Test func theStatusDotFollowsTheLine() {
+        #expect(mcpStatusTone(McpFixtures.settings(["enabled": false])) == .off)
+        #expect(mcpStatusTone(McpFixtures.settings(status: ["mcp_reachable": false])) == .error)
+        #expect(mcpStatusTone(McpFixtures.settings(status: ["settings_applied": false])) == .warn)
+        #expect(mcpStatusTone(McpFixtures.jarvisOnly) == .live)
+        // An app waiting for approval is something to act on.
+        #expect(mcpStatusTone(McpFixtures.settings()) == .warn)
+    }
+
+    @Test func problemsShowOnlyWhenSomethingIsWrong() {
+        #expect(mcpProblems(McpFixtures.jarvisOnly).isEmpty)
+        #expect(mcpProblems(McpBackendFixtures.off).isEmpty)
+        #expect(mcpProblems(McpFixtures.settings()).map(\.title) == ["Raycast is waiting for your approval."])
+        let down = McpFixtures.settings(["clients": .array([McpFixtures.full["clients"][0]]), "status": [
+            "mcp_reachable": false, "kill_switch": true, "configured": false, "problems": ["public_base is not set"],
+            "schema_hash": "a", "mcp_schema_hash": "b",
+        ]])
+        let problems = mcpProblems(down)
+        #expect(problems.map(\.title) == [
+            "The MCP server isn't reachable. It hasn't reported in for over 30 seconds.",
+            "The MCP server isn't fully configured.",
+            "The kill switch is on. Apps can't use IntelliStock.",
+            "The MCP server runs a different API schema. Redeploy it to match.",
+        ])
+        #expect(problems[1].details == ["public_base is not set"])
+        let restarting = McpFixtures.settings(["clients": .array([McpFixtures.full["clients"][0]]), "status": ["mcp_reachable": true, "settings_applied": false]])
+        #expect(mcpProblems(restarting).map(\.title) == ["Restarting to apply your changes."])
+        // While MCP is off nothing about the container shows; a waiting app still does.
+        let offDown = McpFixtures.settings(["enabled": false, "status": ["mcp_reachable": false, "kill_switch": true]])
+        #expect(mcpProblems(offDown).map(\.title) == ["Raycast is waiting for your approval."])
+        let two = McpFixtures.settings(["clients": .array([McpFixtures.full["clients"][2], ["client_id": "x", "name": "X", "status": "pending"]])])
+        #expect(mcpProblems(two).map(\.title).last == "2 apps are waiting for your approval.")
     }
 
     @Test func anUnconfiguredServerListsUpToTenProblems() {
@@ -218,41 +256,56 @@ struct McpSettingsChangeTests {
     @Test(arguments: [
         McpSettingsChange(publicBase: .some("https://new.example:8443")),
         McpSettingsChange(publicBase: .some(nil)),
-        McpSettingsChange(jarvisClientId: .some("jarvis2")),
-        McpSettingsChange(jarvisCallbackPort: .some(9000)),
         McpSettingsChange(extraAllowedHosts: .some(["a:1"])),
         McpSettingsChange(extraAllowedHosts: .some([])),
-        McpSettingsChange(jarvisCallbackPort: .some(9000), chatbotApprovalTtlMin: .some(5)),
+        McpSettingsChange(extraAllowedHosts: .some(["a:1"]), chatbotApprovalTtlMin: .some(5)),
     ])
-    func addressPortClientAndHostsNeedThePassword(change: McpSettingsChange) {
+    func addressAndHostsNeedThePassword(change: McpSettingsChange) {
         #expect(change.requiresPassword(current: McpFixtures.settings()))
         #expect(change.restartsServer)
     }
 
     @Test func theBodyCarriesOnlyTheChangedFieldsInContractOrder() {
-        let change = McpSettingsChange(enabled: true, publicBase: .some("https://h.example:8443"), jarvisClientId: .some("jarvis"),
-                                       jarvisCallbackPort: .some(8765), extraAllowedHosts: .some(["a:1", "b"]),
-                                       chatbotApprovalTtlMin: .some(30))
-        #expect(bytes(change.body(password: "s3cret")) == #"{"enabled":true,"public_base":"https://h.example:8443","jarvis_client_id":"jarvis","jarvis_callback_port":8765,"extra_allowed_hosts":["a:1","b"],"chatbot_approval_ttl_min":30,"password":"s3cret"}"#)
+        let change = McpSettingsChange(enabled: true, publicBase: .some("https://h.example:8443"),
+                                       extraAllowedHosts: .some(["a:1", "b"]), chatbotApprovalTtlMin: .some(30), dcrEnabled: true)
+        #expect(bytes(change.body(password: "s3cret")) == #"{"enabled":true,"public_base":"https://h.example:8443","extra_allowed_hosts":["a:1","b"],"chatbot_approval_ttl_min":30,"dcr_enabled":true,"password":"s3cret"}"#)
         #expect(bytes(McpSettingsChange(enabled: false).body(password: nil)) == #"{"enabled":false}"#)
         #expect(bytes(McpSettingsChange(chatbotApprovalTtlMin: .some(15)).body(password: "")) == #"{"chatbot_approval_ttl_min":15}"#)
     }
 
     @Test func clearingAFieldSendsNull() {
-        let change = McpSettingsChange(publicBase: .some(nil), jarvisClientId: .some(nil), jarvisCallbackPort: .some(nil),
-                                       extraAllowedHosts: .some(nil), chatbotApprovalTtlMin: .some(nil))
-        #expect(bytes(change.body(password: "pw")) == #"{"public_base":null,"jarvis_client_id":null,"jarvis_callback_port":null,"extra_allowed_hosts":null,"chatbot_approval_ttl_min":null,"password":"pw"}"#)
+        let change = McpSettingsChange(publicBase: .some(nil), extraAllowedHosts: .some(nil), chatbotApprovalTtlMin: .some(nil))
+        #expect(bytes(change.body(password: "pw")) == #"{"public_base":null,"extra_allowed_hosts":null,"chatbot_approval_ttl_min":null,"password":"pw"}"#)
         #expect(!change.isEmpty && McpSettingsChange().isEmpty)
+    }
+
+    /// The server answers 400 to the deprecated Jarvis keys: nothing the app
+    /// sends carries them, even from a body that still lists them.
+    @Test func noChangeCarriesTheDeprecatedJarvisKeys() throws {
+        let s = McpBackendFixtures.on
+        var draft = McpSettingsDraft(s)
+        draft.publicBase = "https://new.example:8443"
+        draft.extraHosts = "a:1"
+        draft.approvalTtl = "15"
+        let changes = [
+            try draft.change(from: s).get(),
+            McpSettingsChange(enabled: true, publicBase: .some("https://h"), extraAllowedHosts: .some(["x"]), chatbotApprovalTtlMin: .some(5), dcrEnabled: true),
+            McpSignInField.publicBase.useServerValue,
+            McpSignInField.extraHosts.useServerValue,
+        ]
+        for change in changes {
+            #expect(!bytes(change.body(password: "pw")).contains("jarvis"))
+        }
+        #expect(McpSignInField.allCases == [.publicBase, .extraHosts])
     }
 
     @Test func anUntouchedDraftChangesNothing() throws {
         let s = McpFixtures.settings()
         let draft = McpSettingsDraft(s)
         #expect(draft.publicBase == "https://server7.tail1234.ts.net:8443")
-        #expect(draft.callbackPort == "8765" && draft.clientId == "jarvis")
         #expect(draft.extraHosts == "server7:8443" && draft.approvalTtl == "30")
         #expect(try draft.change(from: s).get().isEmpty)
-        #expect(McpSettingsDraft(McpFixtures.blank).approvalTtl == "" && McpSettingsDraft(McpFixtures.blank).callbackPort == "")
+        #expect(McpSettingsDraft(McpFixtures.blank).approvalTtl == "" && McpSettingsDraft(McpFixtures.blank).publicBase == "")
     }
 
     @Test func aDraftSendsOnlyWhatDiffers() throws {
@@ -265,17 +318,14 @@ struct McpSettingsChangeTests {
         draft.publicBase = "  https://new.example:8443 "
         #expect(try draft.change(from: s).get() == McpSettingsChange(publicBase: .some("https://new.example:8443")))
 
-        // The address was set in the app, so emptying it sends null; the
-        // client id is the server's default, so emptying it changes nothing.
+        // The address was set in the app, so emptying it sends null.
         draft = McpSettingsDraft(s)
         draft.publicBase = "   "
-        draft.clientId = ""
         #expect(try draft.change(from: s).get() == McpSettingsChange(publicBase: .some(nil)))
 
         draft = McpSettingsDraft(s)
-        draft.callbackPort = "9000"
         draft.extraHosts = "a:1, b\nc,,"
-        #expect(try draft.change(from: s).get() == McpSettingsChange(jarvisCallbackPort: .some(9000), extraAllowedHosts: .some(["a:1", "b", "c"])))
+        #expect(try draft.change(from: s).get() == McpSettingsChange(extraAllowedHosts: .some(["a:1", "b", "c"])))
 
         draft = McpSettingsDraft(s)
         draft.extraHosts = " server7:8443 , "
@@ -285,13 +335,10 @@ struct McpSettingsChangeTests {
     }
 
     @Test func emptyingAServerValueIsNoChange() throws {
-        // The fixture's port comes from the environment and its client id is a default.
-        let s = McpFixtures.settings(["sources": ["public_base": "env", "jarvis_client_id": "default",
-                                                   "jarvis_callback_port": "env", "extra_allowed_hosts": "env"]])
+        // The address and hosts come from the environment.
+        let s = McpFixtures.settings(["sources": ["public_base": "env", "extra_allowed_hosts": "env"]])
         var draft = McpSettingsDraft(s)
         draft.publicBase = ""
-        draft.callbackPort = " "
-        draft.clientId = ""
         let change = try draft.change(from: s).get()
         #expect(change.isEmpty)
         #expect(!change.requiresPassword(current: s) && !change.restartsServer)
@@ -310,10 +357,8 @@ struct McpSettingsChangeTests {
     @Test func useServerValueSendsNullForAppValuesWithThePassword() {
         let s = McpFixtures.settings()                                          // public_base and hosts set in the app
         #expect(s.isAppValue(.publicBase) && s.isAppValue(.extraHosts))
-        #expect(!s.isAppValue(.clientId) && !s.isAppValue(.callbackPort))
+        #expect(!McpFixtures.settings(["sources": ["public_base": "env"]]).isAppValue(.publicBase))
         #expect(McpFixtures.encode(McpSignInField.publicBase.useServerValue.body(password: "pw")) == #"{"public_base":null,"password":"pw"}"#)
-        #expect(McpFixtures.encode(McpSignInField.clientId.useServerValue.body(password: nil)) == #"{"jarvis_client_id":null}"#)
-        #expect(McpFixtures.encode(McpSignInField.callbackPort.useServerValue.body(password: nil)) == #"{"jarvis_callback_port":null}"#)
         #expect(McpFixtures.encode(McpSignInField.extraHosts.useServerValue.body(password: nil)) == #"{"extra_allowed_hosts":null}"#)
         for field in McpSignInField.allCases {
             #expect(field.useServerValue.requiresPassword(current: s))
@@ -337,9 +382,6 @@ struct McpSettingsChangeTests {
     @Test func numbersThatArentWholeAreRefusedBeforeTheNetwork() {
         let s = McpFixtures.settings()
         var draft = McpSettingsDraft(s)
-        draft.callbackPort = "87a5"
-        #expect(throws: McpFailure(message: "Callback port must be a whole number.")) { try draft.change(from: s).get() }
-        draft = McpSettingsDraft(s)
         draft.approvalTtl = "1.5"
         #expect(throws: McpFailure(message: "Approval expiry must be a whole number of minutes.")) { try draft.change(from: s).get() }
     }
@@ -347,14 +389,14 @@ struct McpSettingsChangeTests {
     @Test func aRebaseKeepsEditsAndTakesNewServerValues() {
         let old = McpSettingsDraft(McpFixtures.settings())
         var edited = old
-        edited.clientId = "jarvis-dev"
+        edited.publicBase = "https://typed.example:8443"
         var newer = old
         newer.approvalTtl = "60"
-        newer.clientId = "jarvis-server"
+        newer.publicBase = "https://server.example:8443"
         let rebased = edited.rebased(from: old, to: newer)
-        #expect(rebased.clientId == "jarvis-dev")
+        #expect(rebased.publicBase == "https://typed.example:8443")
         #expect(rebased.approvalTtl == "60")
-        #expect(rebased.publicBase == old.publicBase)
+        #expect(rebased.extraHosts == old.extraHosts)
     }
 }
 
@@ -372,11 +414,16 @@ struct McpClientWireTests {
         #expect(s.supportsClients)
         #expect(s.clients.map(\.clientId) == ["jarvis", "claude-code", "dcr_7f3a9c"])
 
+        // Jarvis is an ordinary client: moved from the old sign-in settings, not built in.
         let jarvis = s.clients[0]
-        #expect(jarvis.builtin && jarvis.origin == .builtin && jarvis.name == "Jarvis")
-        #expect(jarvis.enabled && !jarvis.isPending && jarvis.activeSessions == 1 && !jarvis.loopbackAnyPort)
+        #expect(!jarvis.builtin && jarvis.origin == .migrated && jarvis.name == "Jarvis")
+        #expect(jarvis.enabled && !jarvis.isPending && jarvis.activeSessions == 1 && jarvis.loopbackAnyPort)
         #expect(jarvis.redirectUris == ["http://127.0.0.1:8765/callback"] && jarvis.addCommand == nil)
-        #expect(jarvis.lastUsedAt == date("2026-12-02T16:55:00Z") && jarvis.createdAt == nil && jarvis.createdBy == nil)
+        #expect(jarvis.lastUsedAt == date("2026-12-02T16:55:00Z") && jarvis.createdBy == nil)
+        #expect(jarvis.preset == "jarvis" && jarvis.logo == nil && jarvis.monogram == "J")
+        #expect(jarvis.setupSteps.count == 3)
+        #expect(jarvis.setupSteps[1] == McpSetupStep(text: "Set Access to Sign in. Under Advanced, enter the client ID:", code: "jarvis"))
+        #expect(jarvis.setupSteps[2].code == nil)
 
         let claude = s.clients[1]
         #expect(!claude.builtin && claude.origin == .operator && claude.loopbackAnyPort && claude.enabled)
@@ -384,29 +431,132 @@ struct McpClientWireTests {
         #expect(claude.createdBy == "pranav" && claude.approvedBy == "pranav")
         #expect(claude.createdAt == date("2026-12-01T10:00:00Z") && claude.approvedAt == date("2026-12-01T10:00:00Z"))
         #expect(claude.lastUsedAt == nil && claude.activeSessions == 0)
+        #expect(claude.preset == "claude-code" && claude.logo == "claudecode" && claude.monogram == "CC")
+        #expect(claude.setupSteps.map(\.code) == [
+            "claude mcp add --transport http --client-id claude-code --callback-port 8766 intellistock https://server7.tail1234.ts.net:8443/mcp",
+            "claude mcp login intellistock",
+        ])
 
         let pending = s.clients[2]
         #expect(pending.isPending && !pending.enabled && pending.origin == .dcr && !pending.builtin)
-        #expect(pending.approvedAt == nil && pending.approvedBy == nil && pending.name == "Cursor")
+        #expect(pending.approvedAt == nil && pending.approvedBy == nil && pending.name == "Raycast")
+        #expect(pending.preset == nil && pending.logo == nil && pending.monogram == "R" && pending.setupSteps.isEmpty)
+        #expect(s.pendingClients.map(\.clientId) == ["dcr_7f3a9c"])
+        #expect(s.client("claude-code")?.name == "Claude Code" && s.client("nope") == nil)
+        #expect(s.sessions(of: "jarvis").map(\.id) == ["a1b2c3d4e5f6"] && s.sessions(of: "claude-code").isEmpty)
+    }
 
-        let preset = try #require(s.clientPresets.first)
-        #expect(preset.key == "claude-code" && preset.id == "claude-code" && preset.name == "Claude Code")
-        #expect(preset.clientId == "claude-code" && preset.redirectUris == ["http://localhost/callback"])
+    /// The nine platform cards, in the server's order, with what each one can do here.
+    @Test func decodesThePlatformCards() throws {
+        let s = McpFixtures.settings()
+        #expect(s.clientPresets.map(\.key) == ["claude-code", "codex", "claude-ai", "chatgpt", "cursor", "vscode", "gemini-cli", "jarvis", "other"])
+
+        let claude = McpFixtures.preset("claude-code")
+        #expect(claude.name == "Claude Code" && claude.summary == "Anthropic's coding agent in your terminal")
+        #expect(claude.clientId == "claude-code" && claude.redirectUris == ["http://localhost/callback", "http://127.0.0.1/callback"])
+        #expect(claude.registration == "client_id" && claude.registerable && claude.loopback && !claude.needsDcr && !claude.needsPublic)
+        #expect(claude.docsUrl == URL(string: "https://code.claude.com/docs/en/mcp"))
+        #expect(claude.logo == "claudecode" && claude.monogram == "CC")
+        #expect(claude.connected && claude.connectedClientId == "claude-code" && claude.available && claude.unavailableReason == nil)
+        #expect(claude.steps.count == 2 && !claude.canConnect && !claude.isOther)
+
+        let codex = McpFixtures.preset("codex")
+        #expect(!codex.connected && codex.available && codex.canConnect && codex.logo == nil && codex.monogram == "Cx")
+        #expect(codex.steps.count == 4)
+        // A config block keeps its new lines.
+        #expect(codex.steps[1].code?.contains("\n[mcp_servers.intellistock.oauth]\n") == true)
+
+        let cloud = McpFixtures.preset("claude-ai")
+        #expect(cloud.name == "Claude Desktop & claude.ai" && cloud.needsPublic && !cloud.loopback)
+        #expect(!cloud.available && !cloud.canConnect)
+        #expect(cloud.unavailableReason == "Needs a public address. This app connects from the cloud, which can't reach a private address like this one.")
+
+        let jarvis = McpFixtures.preset("jarvis")
+        #expect(jarvis.connected && jarvis.docsUrl == nil && jarvis.logo == nil && jarvis.monogram == "J")
+
+        let other = McpFixtures.preset("other")
+        #expect(other.isOther && !other.registerable && other.clientId.isEmpty && other.registration == "manual")
+        #expect(!other.canConnect && other.logo == "modelcontextprotocol" && other.monogram == "+")
+        #expect(other.steps.first == McpSetupStep(text: "Point the app at this server:", code: "https://server7.tail1234.ts.net:8443/mcp"))
+
+        // Each app finds the card it came from.
+        #expect(s.preset(for: s.clients[0])?.key == "jarvis")
+        #expect(s.preset(for: s.clients[1])?.key == "claude-code")
+        #expect(s.preset(for: s.clients[2]) == nil)
+    }
+
+    @Test func platformCardsSayWhereTheyStand() {
+        #expect(mcpPresetStatus(McpFixtures.preset("claude-code")) == ("Connected", .positive))
+        #expect(mcpPresetStatus(McpFixtures.preset("codex")) == ("Set up", nil))
+        #expect(mcpPresetStatus(McpFixtures.preset("claude-ai")) == ("Needs a public address", nil))
+        #expect(mcpPresetStatus(McpFixtures.preset("other")) == ("Set up", nil))
+        // No address at all: even a local app can't be set up yet.
+        let off = McpBackendFixtures.off
+        #expect(mcpPresetStatus(off.preset("codex")!) == ("Needs an address", nil))
+        #expect(off.preset("codex")?.unavailableReason == "Set this server's public address first (Advanced).")
+        #expect(mcpPresetStatus(off.preset("jarvis")!) == ("Connected", .positive))
+    }
+
+    /// The bodies the backend produced decode whole: on with a private
+    /// address, off, and a public address.
+    @Test func decodesTheBackendsOwnBodies() throws {
+        let on = McpBackendFixtures.on
+        #expect(on.enabled && on.publicReach == .private && on.registryMigrated && on.dcrEnabled)
+        #expect(on.clients.map(\.clientId) == ["jarvis", "claude-code", "0b6f1f9e-3c1a-4a55-9d1e-6d4f1f3f2a10"])
+        #expect(on.clients.map(\.origin) == [.migrated, .operator, .dcr])
+        #expect(on.clients.allSatisfy { !$0.builtin })
+        #expect(on.clientPresets.count == 9 && on.clientPresets.filter { $0.connected }.map(\.key) == ["claude-code", "jarvis"])
+        #expect(on.clientPresets.filter { !$0.available }.map(\.key) == ["claude-ai", "chatgpt"])
+        #expect(on.status.sessions.map(\.clientLabel) == ["Jarvis", "Claude Code"])
+        #expect(on.source("jarvis_callback_port") == .env)                    // read, never shown or sent
+
+        let off = McpBackendFixtures.off
+        #expect(!off.enabled && off.publicBase == nil && off.publicReach == nil && off.mcpUrl == nil)
+        #expect(off.clients.map(\.clientId) == ["jarvis"] && off.clientPresets.allSatisfy { !$0.available })
+        #expect(off.totpEncKey == .missing && off.status.settingsApplied == nil)
+
+        let pub = McpBackendFixtures.publicAddress
+        #expect(pub.publicReach == .public && pub.publicBase == "https://mcp.example.com" && pub.rpId == "mcp.example.com")
+        #expect(pub.clientPresets.allSatisfy { $0.available })
+        #expect(pub.preset("claude-ai")?.canConnect == true && pub.preset("claude-ai")?.unavailableReason == nil)
+        #expect(pub.preset("claude-ai")?.steps.first?.code == "https://mcp.example.com/mcp")
     }
 
     @Test func clientsReadTolerantly() {
         let s = McpFixtures.settings(["clients": [["name": "No id"], "junk", ["client_id": "bare"]],
-                                      "client_presets": [["key": "x"], ["client_id": "y"]],
-                                      "dcr_enabled": true, "mcp_url": " "])
+                                      "client_presets": [["key": "x"], ["client_id": "y"], "junk"],
+                                      "dcr_enabled": true, "mcp_url": " ", "public_reach": "somewhere"])
         #expect(s.clients.map(\.clientId) == ["bare"])
         let bare = s.clients[0]
         #expect(bare.name == "bare" && bare.redirectUris.isEmpty && !bare.enabled && !bare.isPending)
         #expect(bare.origin == nil && !bare.builtin && bare.activeSessions == 0 && bare.addCommand == nil)
-        #expect(s.clientPresets.map(\.id) == ["y"])
-        #expect(s.dcrEnabled && s.mcpUrl == nil)
-        // A builtin origin alone marks Jarvis.
+        #expect(bare.preset == nil && bare.logo == nil && bare.monogram == "B" && bare.setupSteps.isEmpty)
+        #expect(s.dcrEnabled && s.mcpUrl == nil && s.publicReach == nil)
+        // A card needs a key; a bare one is assumed to work, with nothing to show.
+        #expect(s.clientPresets.map(\.id) == ["x"])
+        let card = s.clientPresets[0]
+        #expect(card.name == "x" && card.available && !card.registerable && card.isOther && !card.canConnect)
+        #expect(card.steps.isEmpty && card.docsUrl == nil && card.monogram == "X")
+        // An older server's builtin flag still reads, and is treated like any client.
         #expect(McpClient(json: ["client_id": "jarvis", "origin": "builtin"]).builtin)
         #expect(McpClient(json: ["client_id": "x", "origin": "somewhere"]).origin == nil)
+        // Steps with neither text nor code are dropped; blank code is no code.
+        let steps = McpSetupStep.list([["text": "Run:", "code": "  "], ["text": " "], "junk", ["code": "x"]])
+        #expect(steps == [McpSetupStep(text: "Run:"), McpSetupStep(text: "", code: "x")])
+        // Only web links open.
+        #expect(McpClientPreset(json: ["key": "k", "docs_url": "javascript:alert(1)"]).docsUrl == nil)
+        #expect(McpClientPreset(json: ["key": "k", "docs_url": "https://h.example/docs"]).docsUrl?.host == "h.example")
+        // The server's reason shows only when the card is unavailable.
+        #expect(McpClientPreset(json: ["key": "k", "available": true, "unavailable_reason": "x"]).unavailableReason == nil)
+    }
+
+    @Test func monogramsAreOneOrTwoInitials() {
+        #expect(mcpMonogram("Claude Code") == "CC")
+        #expect(mcpMonogram("Raycast") == "R")
+        #expect(mcpMonogram("my app for work") == "MA")
+        #expect(mcpMonogram("") == "?")
+        #expect(McpClient(json: ["client_id": "x", "name": "Zed"]).monogram == "Z")
+        #expect(McpClient(json: ["client_id": "x", "name": "Zed", "monogram": "Zd"]).monogram == "Zd")
     }
 
     @Test func sessionsShowTheClientNameElseItsId() throws {
@@ -419,19 +569,40 @@ struct McpClientWireTests {
         #expect(bare.clientLabel == nil && mcpSessionSubtitle(bare, now: now) == "never used")
     }
 
-    @Test func clientStatusAndLine() throws {
+    @Test func clientRowsSayHowEachAppStands() throws {
         let now = try #require(date("2026-12-02T17:00:00Z"))
         let jarvis = McpFixtures.client("jarvis")
         #expect(mcpClientStatus(jarvis) == ("On", .positive))
-        #expect(mcpClientSubtitle(jarvis, now: now) == "Built in · jarvis · 1 session · used 5m ago")
+        #expect(mcpClientSubtitle(jarvis, now: now) == "Last used 5m ago · 1 session")
         let claude = McpFixtures.client("claude-code")
-        #expect(mcpClientSubtitle(claude, now: now) == "claude-code")
+        #expect(mcpClientSubtitle(claude, now: now) == "Never used")
         let pending = McpFixtures.client("dcr_7f3a9c")
         #expect(mcpClientStatus(pending) == ("Waiting for approval", .warn))
-        #expect(mcpClientSubtitle(pending, now: now) == "Registered itself · dcr_7f3a9c")
+        #expect(mcpClientSubtitle(pending, now: now) == "Waiting for approval")
         let off = McpClient(json: ["client_id": "x", "status": "approved", "enabled": false, "active_sessions": 2])
         #expect(mcpClientStatus(off) == ("Off", .off))
-        #expect(mcpClientSubtitle(off, now: now) == "x · 2 sessions")
+        #expect(mcpClientSubtitle(off, now: now) == "Off")
+        let offUsed = McpClient(json: ["client_id": "x", "status": "approved", "enabled": false, "last_used_at": "2026-12-01T17:00:00Z"])
+        #expect(mcpClientSubtitle(offUsed, now: now) == "Off · Last used 1d ago")
+        let busy = McpClient(json: ["client_id": "x", "status": "approved", "enabled": true, "active_sessions": 3,
+                                    "last_used_at": "2026-12-02T15:00:00Z"])
+        #expect(mcpClientSubtitle(busy, now: now) == "Last used 2h ago · 3 sessions")
+        // No client id or "Built in" in the row: those live in the detail sheet.
+        #expect(!mcpClientSubtitle(jarvis, now: now).contains("jarvis"))
+        #expect(mcpClientOriginLabel(jarvis) == "Moved from the old sign-in settings")
+        #expect(mcpClientOriginLabel(claude) == "Added by pranav")
+        #expect(mcpClientOriginLabel(pending) == "Registered itself")
+        #expect(mcpClientOriginLabel(McpClient(json: ["client_id": "j", "origin": "builtin"])) == nil)
+    }
+
+    @Test func approvalExpiryReadsInWords() {
+        #expect(mcpExpiryLabel(nil) == "Never" && mcpExpiryLabel(0) == "Never")
+        #expect(mcpExpiryLabel(15) == "15 min" && mcpExpiryLabel(90) == "90 min")
+        #expect(mcpExpiryLabel(60) == "1 h" && mcpExpiryLabel(240) == "4 h")
+        #expect(mcpExpiryLabel(1440) == "1 day" && mcpExpiryLabel(2880) == "2 days")
+        #expect(mcpExpiryOptions(current: 30) == [nil, 5, 15, 30, 60, 240, 1440])
+        #expect(mcpExpiryOptions(current: 45) == [nil, 5, 15, 30, 45, 60, 240, 1440])
+        #expect(mcpExpiryOptions(current: nil).count == 7)
     }
 
     @Test func registrationOnNeedsThePasswordOffDoesNot() {
@@ -464,14 +635,8 @@ struct McpClientWireTests {
         #expect(bytes(new.body(password: "pw")) == #"{"name":"Claude Code","client_id":"claude-code","redirect_uris":["http://localhost/callback"],"password":"pw"}"#)
     }
 
-    @Test func aPresetFillsTheForm() throws {
-        let preset = try #require(McpFixtures.settings().clientPresets.first)
-        let draft = McpClientDraft(preset: preset)
-        #expect(draft.name == "Claude Code" && draft.clientId == "claude-code" && draft.redirectUris == "http://localhost/callback")
-        #expect(try draft.newClient(in: McpFixtures.jarvisOnly).get()
-            == McpNewClient(name: "Claude Code", clientId: "claude-code", redirectUris: ["http://localhost/callback"]))
-        // Once Claude Code is registered, its id is taken.
-        #expect(draft.problems(in: McpFixtures.settings()) == ["Another client already uses that client id."])
+    @Test func aPlatformCardPostsOnlyItsKeyAndThePassword() {
+        #expect(bytes(McpPresetClient(key: "codex").body(password: "pw")) == #"{"preset":"codex","password":"pw"}"#)
     }
 
     @Test(arguments: [
@@ -496,14 +661,14 @@ struct McpClientWireTests {
 
     @Test func theFormListsEveryProblem() {
         var draft = McpClientDraft()
-        #expect(draft.problems(in: McpFixtures.settings()) == ["Enter a name.", "Enter a client id.", "Enter at least one redirect URI."])
+        #expect(draft.problems(in: McpFixtures.settings()) == ["Enter a name.", "Enter a client ID.", "Enter at least one redirect URI."])
 
         draft.name = String(repeating: "n", count: 81)
         draft.clientId = "-bad"
         draft.redirectUris = "http://example.com/cb\nhttp://localhost/ok"
         #expect(draft.problems(in: nil) == [
             "Name must be at most 80 characters.",
-            "Client id can use letters, digits, dots, dashes and underscores, and must start with a letter or digit.",
+            "Client ID can use letters, digits, dots, dashes and underscores, and must start with a letter or digit.",
             "http://example.com/cb is not a valid redirect URI. Use http://localhost/callback or https://host/path.",
         ])
 
@@ -511,13 +676,17 @@ struct McpClientWireTests {
         draft.name = "x"
         draft.clientId = String(repeating: "a", count: 65)
         draft.redirectUris = (1...6).map { "http://localhost/cb\($0)" }.joined(separator: ", ")
-        #expect(draft.problems(in: nil) == ["Client id must be at most 64 characters.", "Use at most 5 redirect URIs."])
+        #expect(draft.problems(in: nil) == ["Client ID must be at most 64 characters.", "Use at most 5 redirect URIs."])
 
+        // An id another app uses is taken, whichever app it is.
         draft.clientId = "jarvis"
         draft.redirectUris = "http://localhost/cb"
-        #expect(draft.problems(in: McpFixtures.settings()) == ["Jarvis already uses that client id."])
-        // Jarvis's id from the sign-in settings counts even without the registry.
-        #expect(draft.problems(in: McpFixtures.settings(["clients": []])) == ["Jarvis already uses that client id."])
+        #expect(draft.problems(in: McpFixtures.settings()) == ["Jarvis already uses that client ID."])
+        draft.clientId = "claude-code"
+        #expect(draft.problems(in: McpFixtures.settings()) == ["Claude Code already uses that client ID."])
+        // The deprecated jarvis_client_id key no longer reserves an id.
+        draft.clientId = "jarvis"
+        #expect(draft.problems(in: McpFixtures.settings(["clients": []])).isEmpty)
 
         draft.clientId = "ok"
         draft.redirectUris = "https://h.example/" + String(repeating: "a", count: 520)
@@ -532,7 +701,7 @@ struct McpClientWireTests {
         #expect(try draft.newClient(in: McpFixtures.settings()).get()
             == McpNewClient(name: "Cursor", clientId: "cursor.app_1", redirectUris: ["http://127.0.0.1/cb", "https://h.example/cb"]))
         draft.clientId = ""
-        #expect(draft.newClient(in: nil) == .failure(McpFailure(message: "Enter a client id.", problems: ["Enter a client id."])))
+        #expect(draft.newClient(in: nil) == .failure(McpFailure(message: "Enter a client ID.", problems: ["Enter a client ID."])))
     }
 
     @Test func anEditSendsOnlyWhatChanged() throws {

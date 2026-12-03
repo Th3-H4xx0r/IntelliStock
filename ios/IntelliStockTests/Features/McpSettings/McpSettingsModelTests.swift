@@ -39,10 +39,10 @@ struct McpSettingsModelTests {
         let m = make(FakeMcpSource(reads: [McpFixtures.blank]))
         #expect(m.turnOnPrompt() == nil)                                   // nothing loaded yet
         await m.load()
-        #expect(m.turnOnPrompt() == .turnOn(needsAddress: true, needsPort: true))
+        #expect(m.turnOnPrompt() == .turnOn(needsAddress: true))
         let configured = make(FakeMcpSource(reads: [McpFixtures.settings(["enabled": false])]))
         await configured.load()
-        #expect(configured.turnOnPrompt() == .turnOn(needsAddress: false, needsPort: false))
+        #expect(configured.turnOnPrompt() == .turnOn(needsAddress: false))
     }
 
     @Test func turnOnSendsTheSheetFieldsWithThePassword() async throws {
@@ -50,10 +50,9 @@ struct McpSettingsModelTests {
         source.updateResult = McpFixtures.settings()
         let m = make(source)
         await m.load()
-        #expect(await m.turnOn(password: "pw", publicBase: " https://server7.tail1234.ts.net:8443 ", callbackPort: "8765") == nil)
+        #expect(await m.turnOn(password: "pw", publicBase: " https://server7.tail1234.ts.net:8443 ") == nil)
         let call = try #require(source.updates.first)
-        #expect(call.change == McpSettingsChange(enabled: true, publicBase: .some("https://server7.tail1234.ts.net:8443"),
-                                                 jarvisCallbackPort: .some(8765)))
+        #expect(call.change == McpSettingsChange(enabled: true, publicBase: .some("https://server7.tail1234.ts.net:8443")))
         #expect(call.password == "pw")
         #expect(m.settings.value?.enabled == true)
         #expect(!m.saving)
@@ -63,7 +62,7 @@ struct McpSettingsModelTests {
         let source = FakeMcpSource(reads: [McpFixtures.settings(["enabled": false])])
         let m = make(source)
         await m.load()
-        #expect(await m.turnOn(password: "pw", publicBase: nil, callbackPort: nil) == nil)
+        #expect(await m.turnOn(password: "pw", publicBase: nil) == nil)
         #expect(source.updates.first?.change == McpSettingsChange(enabled: true))
         #expect(source.updates.first?.password == "pw")
     }
@@ -72,9 +71,7 @@ struct McpSettingsModelTests {
         let source = FakeMcpSource(reads: [McpFixtures.blank])
         let m = make(source)
         await m.load()
-        #expect(await m.turnOn(password: "pw", publicBase: "  ", callbackPort: "8765") == McpFailure(message: "Enter the public address."))
-        #expect(await m.turnOn(password: "pw", publicBase: "https://h", callbackPort: "") == McpFailure(message: "Enter the Jarvis callback port."))
-        #expect(await m.turnOn(password: "pw", publicBase: "https://h", callbackPort: "port") == McpFailure(message: "Callback port must be a whole number."))
+        #expect(await m.turnOn(password: "pw", publicBase: "  ") == McpFailure(message: "Enter the public address."))
         #expect(source.updates.isEmpty)
     }
 
@@ -83,7 +80,7 @@ struct McpSettingsModelTests {
         source.updateError = ApiError(message: "Incorrect password", statusCode: 403, code: "password_incorrect")
         let m = make(source)
         await m.load()
-        let failure = await m.turnOn(password: "nope", publicBase: nil, callbackPort: nil)
+        let failure = await m.turnOn(password: "nope", publicBase: nil)
         #expect(failure?.passwordMessage == "Incorrect password")
         #expect(m.settings.value?.enabled == false)
         #expect(!m.saving)
@@ -138,15 +135,15 @@ struct McpSettingsModelTests {
     }
 
     @Test func aRefreshKeepsUnsavedEdits() async {
-        let source = FakeMcpSource(reads: [McpFixtures.settings(), McpFixtures.settings(["chatbot_approval_ttl_min": 60, "jarvis_client_id": "server"])])
+        let source = FakeMcpSource(reads: [McpFixtures.settings(), McpFixtures.settings(["chatbot_approval_ttl_min": 60, "public_base": "https://server.example:8443"])])
         let m = make(source)
         await m.load()
-        m.draft.clientId = "jarvis-dev"
+        m.draft.publicBase = "https://typed.example:8443"
         await m.refresh()
-        #expect(m.draft.clientId == "jarvis-dev")
+        #expect(m.draft.publicBase == "https://typed.example:8443")
         #expect(m.draft.approvalTtl == "60")
         m.revertDraft()
-        #expect(m.draft.clientId == "server" && m.pendingChange == nil)
+        #expect(m.draft.publicBase == "https://server.example:8443" && m.pendingChange == nil)
     }
 
     @Test func aFailedRefreshKeepsWhatIsShown() async {
@@ -163,8 +160,8 @@ struct McpSettingsModelTests {
         let m = make(source)
         #expect(m.pendingChange == nil)                                    // nothing loaded
         await m.load()
-        m.draft.callbackPort = "87 65"
-        #expect(m.pendingChange == .failure(McpFailure(message: "Callback port must be a whole number.")))
+        m.draft.approvalTtl = "3 0"
+        #expect(m.pendingChange == .failure(McpFailure(message: "Approval expiry must be a whole number of minutes.")))
         #expect(source.updates.isEmpty)
     }
 
@@ -241,13 +238,13 @@ struct McpSettingsModelTests {
         source.updateError = ApiError(message: "Settings changed elsewhere. Review and save again.", statusCode: 409, code: "conflict")
         let m = make(source, sleep: McpSleepLog())
         await m.load()
-        m.draft.clientId = "jarvis-dev"
+        m.draft.extraHosts = "edited:1"
         let change = try #require(try m.pendingChange?.get())
         let failure = await m.save(change, password: "pw")
         #expect(failure?.lines == ["Settings changed elsewhere. Review and save again."])
         #expect(source.readCount == 2)
         #expect(m.settings.value == elsewhere)
-        #expect(m.draft.clientId == "jarvis-dev" && m.draft.approvalTtl == "90")
+        #expect(m.draft.extraHosts == "edited:1" && m.draft.approvalTtl == "90")
         #expect(!m.saving)
     }
 
@@ -329,29 +326,70 @@ struct McpSettingsModelTests {
 
     // MARK: Clients
 
-    @Test func addingAClientSendsTheFormWithThePassword() async throws {
+    @Test func connectingAPlatformCardSendsItsKeyWithThePassword() async throws {
         let source = FakeMcpSource(reads: [McpFixtures.jarvisOnly, McpFixtures.settings()])
         source.clientResult = McpFixtures.settings()
         let sleeps = McpSleepLog()
         let m = make(source, sleep: sleeps)
         await m.load()
-        let preset = try #require(m.settings.value?.clientPresets.first)
-        #expect(await m.addClient(McpClientDraft(preset: preset), password: "pw") == nil)
-        let call = try #require(source.clientAdds.first)
-        #expect(call.client == McpNewClient(name: "Claude Code", clientId: "claude-code", redirectUris: ["http://localhost/callback"]))
-        #expect(call.password == "pw")
+        let card = try #require(m.settings.value?.preset("claude-code"))
+        #expect(card.canConnect)
+        #expect(await m.connectPreset(card, password: "pw") == nil)
+        let call = try #require(source.presetAdds.first)
+        #expect(call.preset == McpPresetClient(key: "claude-code") && call.password == "pw")
+        #expect(source.clientAdds.isEmpty)
         #expect(m.settings.value?.clients.map(\.clientId) == ["jarvis", "claude-code", "dcr_7f3a9c"])
+        #expect(m.settings.value?.preset("claude-code")?.connected == true)
         #expect(m.clientsBusy.isEmpty)
         await m.followUpFinished()
         #expect(sleeps.waits.count == 1 && source.readCount == 2)            // applied: one follow-up read
+    }
+
+    @Test func aCardThatCantConnectIsRefusedBeforeTheNetwork() async {
+        let source = FakeMcpSource()
+        let m = make(source)
+        await m.load()
+        #expect(await m.connectPreset(McpFixtures.preset("claude-code"), password: "pw") == McpFailure(message: "Claude Code is already connected."))
+        #expect(await m.connectPreset(McpFixtures.preset("other"), password: "pw") == McpFailure(message: "Add this app with its own client ID."))
+        #expect(source.presetAdds.isEmpty)
+    }
+
+    @Test func aWrongPasswordOnConnectComesBackForThePasswordField() async {
+        let source = FakeMcpSource()
+        source.clientError = ApiError(message: "Incorrect password", statusCode: 403, code: "password_incorrect")
+        let m = make(source)
+        await m.load()
+        let failure = await m.connectPreset(McpFixtures.preset("codex"), password: "nope")
+        #expect(failure?.passwordMessage == "Incorrect password")
+        #expect(source.presetAdds.map(\.preset.key) == ["codex"])
+        #expect(m.clientsBusy.isEmpty && m.settings.value == McpFixtures.settings())
+    }
+
+    @Test func addingAnAppByHandSendsTheFormWithThePassword() async throws {
+        let source = FakeMcpSource(reads: [McpFixtures.jarvisOnly])
+        source.clientResult = McpFixtures.settings()
+        let m = make(source, sleep: McpSleepLog())
+        await m.load()
+        var draft = McpClientDraft()
+        draft.name = "My app"
+        draft.clientId = "my-app"
+        draft.redirectUris = "http://localhost/callback"
+        #expect(await m.addClient(draft, password: "pw") == nil)
+        let call = try #require(source.clientAdds.first)
+        #expect(call.client == McpNewClient(name: "My app", clientId: "my-app", redirectUris: ["http://localhost/callback"]))
+        #expect(call.password == "pw" && source.presetAdds.isEmpty)
+        await m.followUpFinished()
     }
 
     @Test func aBadClientFormIsRefusedBeforeTheNetwork() async {
         let source = FakeMcpSource()
         let m = make(source)
         await m.load()
-        var draft = McpClientDraft(preset: McpFixtures.settings().clientPresets[0])      // claude-code is taken
-        #expect(await m.addClient(draft, password: "pw")?.lines == ["Another client already uses that client id."])
+        var draft = McpClientDraft()
+        draft.name = "Claude Code"
+        draft.clientId = "claude-code"                                     // taken
+        draft.redirectUris = "http://localhost/callback"
+        #expect(await m.addClient(draft, password: "pw")?.lines == ["Claude Code already uses that client ID."])
         draft.clientId = "claude-code-2"
         draft.redirectUris = "http://example.com/cb"
         #expect(await m.addClient(draft, password: "pw")?.lines
@@ -383,13 +421,45 @@ struct McpSettingsModelTests {
         await m.followUpFinished()
     }
 
+    @Test func endingAnAppsSessionsSendsItsClientIdWithoutAPassword() async throws {
+        let source = FakeMcpSource()
+        source.command = McpCommand(json: McpFixtures.command("c7", status: "pending"))
+        let m = make(source, sleep: McpSleepLog())
+        await m.load()
+        try await m.endSessions(of: "jarvis")
+        #expect(source.clientRevokes == ["jarvis"])
+        #expect(m.settings.value?.commands.first?.id == "c7")
+        #expect(m.revoking.isEmpty)
+        source.commandError = ApiError(message: "Unknown client", statusCode: 404)
+        await #expect(throws: McpFailure(message: "Unknown client")) { try await m.endSessions(of: "gone") }
+        #expect(m.revoking.isEmpty)
+        await m.followUpFinished()
+    }
+
+    @Test func theApprovalExpiryMenuSavesWithoutAPassword() async throws {
+        let source = FakeMcpSource()
+        source.updateResult = McpFixtures.settings(["chatbot_approval_ttl_min": 60])
+        let m = make(source, sleep: McpSleepLog())
+        await m.load()
+        #expect(await m.setApprovalExpiry(30) == nil)                        // unchanged: nothing sent
+        #expect(source.updates.isEmpty)
+        #expect(await m.setApprovalExpiry(60) == nil)
+        #expect(source.updates.first?.change == McpSettingsChange(chatbotApprovalTtlMin: .some(60)))
+        #expect(source.updates.first?.password == nil)
+        #expect(m.settings.value?.chatbotApprovalTtlMin == 60)
+        // "Never" clears it.
+        #expect(await m.setApprovalExpiry(nil) == nil)
+        #expect(source.updates.last?.change == McpSettingsChange(chatbotApprovalTtlMin: .some(nil)))
+        await m.followUpFinished()
+    }
+
     @Test func aFailedClientChangeSaysWhatToShow() async {
         let source = FakeMcpSource()
-        source.clientError = ApiError(message: "Jarvis is changed under MCP settings", statusCode: 400)
+        source.clientError = ApiError(message: "Unknown client", statusCode: 404)
         let m = make(source)
         await m.load()
-        await #expect(throws: McpFailure(message: "Jarvis is changed under MCP settings")) { try await m.removeClient("jarvis") }
-        await #expect(throws: McpFailure(message: "Jarvis is changed under MCP settings")) { try await m.turnOffClient("jarvis") }
+        await #expect(throws: McpFailure(message: "Unknown client")) { try await m.removeClient("gone") }
+        await #expect(throws: McpFailure(message: "Unknown client")) { try await m.turnOffClient("gone") }
         #expect(m.clientsBusy.isEmpty)
         source.clientError = ApiError(message: "Incorrect password", statusCode: 403, code: "password_incorrect")
         #expect(await m.enableClient("dcr_7f3a9c", password: "nope")?.passwordMessage == "Incorrect password")

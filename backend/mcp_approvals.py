@@ -71,7 +71,7 @@ LIST_STATUSES = ("pending", "all")
 
 SUMMARY_MAX_CHARS = 200
 STALE_EXECUTION_DETAIL = "mcp: execution outcome unknown (the API restarted mid-execution); check orders"
-PUSH_TITLE = "Jarvis wants to act"
+PUSH_TITLE = "An AI agent wants to act"
 PUSH_CATEGORY = "MCP_APPROVAL"
 
 # Per-value cuts for the push. With every value at its cut, each summary shape

@@ -100,12 +100,26 @@ def test_defaults_apply_when_unset_or_blank(env):
 
 def test_collects_every_error():
     errors = _errors({})
-    for name in ("MCP_PUBLIC_BASE", "MCP_RP_ID", "MCP_SERVICE_TOKEN", "MCP_JARVIS_REDIRECT_URI",
-                 "MCP_TOTP_ENC_KEY"):
+    for name in ("MCP_PUBLIC_BASE", "MCP_RP_ID", "MCP_SERVICE_TOKEN", "MCP_TOTP_ENC_KEY"):
         assert _names(errors, name), name
-    # the variables with defaults are not reported
-    for name in ("MCP_API_BASE", "MCP_DATA_DIR", "MCP_JARVIS_CLIENT_ID", "MCP_LOG_LEVEL"):
+    # the variables with defaults, and the optional legacy client's callback, are not reported
+    for name in ("MCP_API_BASE", "MCP_DATA_DIR", "MCP_JARVIS_CLIENT_ID", "MCP_JARVIS_REDIRECT_URI", "MCP_LOG_LEVEL"):
         assert not _names(errors, name), name
+
+
+def test_the_legacy_client_callback_is_optional(env):
+    from mcp_server.clients import ClientRegistry
+    from mcp_server.pages import security_headers
+
+    del env["MCP_JARVIS_REDIRECT_URI"]
+    s = load_settings(env)
+    assert (s.jarvis_redirect_uri, s.redirect_origin) == (None, None)
+    registry = ClientRegistry(s)
+    assert registry.lookup(s.jarvis_client_id) is None and not registry.is_builtin(s.jarvis_client_id)
+    csp = security_headers(s)["Content-Security-Policy"]
+    assert "form-action 'self';" in csp
+    assert "form-action 'self' https://claude.ai;" in security_headers(
+        s, redirect_origin="https://claude.ai")["Content-Security-Policy"]
 
 
 def test_collects_errors_across_variables(env):

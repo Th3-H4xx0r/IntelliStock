@@ -72,12 +72,14 @@ nonisolated enum Route: Hashable, Sendable {
     case tokenUsage
     case settings
     case notificationSettings
-    /// Settings › Jarvis approvals.
+    /// Settings › Agent approvals.
     case approvalDevices
-    /// More › Approvals: Jarvis's requests that wait for the operator, and
+    /// Settings › MCP server: AI apps that use IntelliStock.
+    case mcpServer
+    /// More › Approvals: AI agents' requests that wait for the operator, and
     /// the recent ones.
     case approvals
-    /// One of Jarvis's requests, by approval id: `/approvals/ap_7f3c`.
+    /// One of an AI agent's requests, by approval id: `/approvals/ap_7f3c`.
     case approval(String)
     /// `/connect` pushed from Settings to change the server URL.
     case connect
@@ -121,6 +123,7 @@ nonisolated enum Route: Hashable, Sendable {
             case "approvals" where ApprovalIds.isValid(id): self = .approval(id)
             case "settings" where id == "notifications": self = .notificationSettings
             case "settings" where id == "approval-devices": self = .approvalDevices
+            case "settings" where id == "mcp": self = .mcpServer
             default: return nil
             }
         case 3:

@@ -1,7 +1,7 @@
 import Foundation
 
-/// The push the API sends when Jarvis asks to act (contract §5): category
-/// "MCP_APPROVAL", title "Jarvis wants to act", body = the summary, data
+/// The push the API sends when an AI agent asks to act (contract §5): category
+/// "MCP_APPROVAL", title "An AI agent wants to act", body = the summary, data
 /// `{"approval_id": id}`. `apns_sender` puts `category` and every data key at
 /// the top level of the payload, beside `aps`.
 nonisolated enum ApprovalPush {

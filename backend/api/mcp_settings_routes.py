@@ -5,8 +5,8 @@ listener, the gate's DENIED_PATH_PREFIXES refuses /mcp/settings* there whatever
 the annotation says, and each handler refuses an MCP principal again. No route
 returns a secret: mcp_settings.view reports only where each one comes from.
 
-Turning MCP on, changing a sign-in setting (public address, callback port,
-client id, extra hosts), turning dynamic client registration on, adding,
+Turning MCP on, changing a sign-in setting (public address, extra hosts),
+turning dynamic client registration on, adding (from a platform preset or by hand),
 changing or approving an OAuth client, creating an enrolment link and clearing a
 lockout each need the operator's password in the same request. The attempt is charged to the
 login limiter keyed (username, "mcp-settings") before bcrypt runs and cleared on
@@ -64,7 +64,7 @@ NOT_ON_DETAIL = "Turn MCP on and set its public address first."
 UNKNOWN_USER_DETAIL = "No IntelliStock user has that name."
 CONFLICT_DETAIL = "The MCP settings were changed elsewhere meanwhile; reload them and try again."
 NO_CLIENT_DETAIL = "No MCP client has that id."
-BUILTIN_CLIENT_DETAIL = "Jarvis is set through the sign-in settings."
+BUILTIN_CLIENT_DETAIL = "This client is set by the server's environment (MCP_JARVIS_CLIENT_ID)."
 
 _ACTIONS: dict = {}
 _ACTIONS_LOCK = threading.Lock()
@@ -212,6 +212,21 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         _refuse_mcp_principal(current_user)
         return _view(request)
 
+    @router.get("/mcp/settings/client-presets", operation_id="get_mcp_client_presets",
+                openapi_extra=mcp_policy("never"))
+    def api_get_mcp_client_presets(request: Request, current_user: dict = authed):
+        """The AI apps that can connect, each with this server's setup steps, and whether it can connect as set up."""
+        _refuse_mcp_principal(current_user)
+        try:
+            eff = mcp_settings.effective(mcp_settings.read_stored())
+            clients, _rev, _migrated = mcp_settings.read_registry(eff)
+        except mcp_settings.SettingsUnavailable:
+            raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
+        mcp_url = f"{eff.public_base}/mcp" if eff.public_base else None
+        return {"presets": mcp_settings.presets.views(clients, public_base=eff.public_base, mcp_url=mcp_url,
+                                                      dcr_enabled=eff.dcr_enabled),
+                "public_reach": mcp_settings.presets.address_reach(eff.public_base), "mcp_url": mcp_url}
+
     @router.put("/mcp/settings", operation_id="update_mcp_settings", openapi_extra=mcp_policy("never"))
     def api_update_mcp_settings(request: Request, payload: dict = Body(...), current_user: dict = authed):
         """Change the MCP switch or settings; turning MCP on or changing sign-in needs the password."""
@@ -220,11 +235,12 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         body = {key: value for key, value in payload.items() if key != "password"}
         try:
             stored = mcp_settings.read_stored()
-            registry_ids = [item.get("client_id") for item in mcp_settings.read_clients()[0]]
+            registry, _rev, migrated = mcp_settings.read_registry(mcp_settings.effective(stored))
+            registry_ids = [item.get("client_id") for item in registry]
         except mcp_settings.SettingsUnavailable:
             raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
         try:
-            plan = mcp_settings.plan_update(stored, body, registry_ids=registry_ids)
+            plan = mcp_settings.plan_update(stored, body, registry_ids=registry_ids, migrated=migrated)
         except mcp_settings.SettingsInvalid as exc:
             _audit(request, current_user, outcome="settings_refused", status=400, operation_id=operation_id,
                    summary=body)
@@ -297,11 +313,21 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
     @router.post("/mcp/settings/sessions/revoke", operation_id="revoke_mcp_sessions", status_code=202,
                  openapi_extra=mcp_policy("never"))
     def api_revoke_mcp_sessions(request: Request, payload: dict = Body(...), current_user: dict = authed):
-        """Revoke one MCP sign-in session, or all of them (optionally one user's); no password needed."""
+        """Revoke one MCP sign-in session, every session of one client, or all of them (optionally one
+        user's); no password needed."""
         _refuse_mcp_principal(current_user)
         operation_id = "revoke_mcp_sessions"
         session_id, revoke_all, username = payload.get("session_id"), payload.get("all"), payload.get("username")
-        if revoke_all is True and session_id is None:
+        client_id = payload.get("client_id")
+        if client_id is not None:
+            if session_id is not None or revoke_all not in (None, False) or not isinstance(client_id, str):
+                detail = "Send client_id on its own"
+                return _error(400, detail, errors=[detail])
+            clients, _rev, _migrated = mcp_settings.read_registry()
+            if client_id not in [item.get("client_id") for item in clients]:
+                return _error(404, "No client with that id")
+            row = mcp_settings.queue_command("revoke_client", {"client_id": client_id}, user=current_user)
+        elif revoke_all is True and session_id is None:
             if username is not None and (not isinstance(username, str) or not username.strip()
                                          or len(username) > USERNAME_MAX_CHARS):
                 return _error(400, "username must be a name", errors=["username must be a name"])
@@ -341,16 +367,16 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
 
     def _client_state(request: Request) -> tuple:
         try:
-            stored = mcp_settings.read_stored()
-            clients, rev = mcp_settings.read_clients()
+            eff = mcp_settings.effective(mcp_settings.read_stored())
+            clients, rev, migrated = mcp_settings.read_registry(eff)
         except mcp_settings.SettingsUnavailable:
             raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
-        return mcp_settings.effective(stored), clients, rev
+        return eff, clients, rev, migrated
 
     def _save_clients(request: Request, current_user: dict, clients: list, rev: str | None, operation_id: str,
-                      summary: dict) -> JSONResponse | None:
+                      summary: dict, migrated: bool) -> JSONResponse | None:
         try:
-            mcp_settings.save_clients(clients, rev, user=current_user)
+            mcp_settings.save_clients(clients, rev, user=current_user, migrated=migrated)
         except mcp_settings.SettingsConflict:
             _audit(request, current_user, outcome="settings_refused", status=409, operation_id=operation_id,
                    summary={**summary, "reason": "conflict"})
@@ -370,13 +396,14 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
     @router.post("/mcp/settings/clients", operation_id="create_mcp_client", status_code=201,
                  openapi_extra=mcp_policy("never"))
     def api_create_mcp_client(request: Request, payload: dict = Body(...), current_user: dict = authed):
-        """Add an OAuth client (pre-registration): approved and enabled at once; needs the password."""
+        """Add an OAuth client (pre-registration), by hand or from a platform preset ({"preset": key}): approved and
+        enabled at once; needs the password."""
         _refuse_mcp_principal(current_user)
         operation_id = "create_mcp_client"
         body = {key: value for key, value in payload.items() if key != "password"}
-        eff, clients, rev = _client_state(request)
+        eff, clients, rev, migrated = _client_state(request)
         try:
-            entry = mcp_settings.plan_client_create(body, clients, eff, user=current_user)
+            entry = mcp_settings.plan_client_create(body, clients, eff, user=current_user, migrated=migrated)
         except mcp_settings.SettingsInvalid as exc:
             _audit(request, current_user, outcome="settings_refused", status=400, operation_id=operation_id,
                    summary=body)
@@ -385,8 +412,9 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
                                  action="add an MCP client")
         if refused is not None:
             return refused
-        summary = {"client_id": entry["client_id"], "name": entry["name"], "redirect_uris": entry["redirect_uris"]}
-        failed = _save_clients(request, current_user, [*clients, entry], rev, operation_id, summary)
+        summary = {"client_id": entry["client_id"], "name": entry["name"], "redirect_uris": entry["redirect_uris"],
+                   **({"preset": entry["preset"]} if entry.get("preset") else {})}
+        failed = _save_clients(request, current_user, [*clients, entry], rev, operation_id, summary, migrated)
         if failed is not None:
             return failed
         _audit(request, current_user, outcome="client_created", status=201, operation_id=operation_id,
@@ -403,8 +431,8 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         _refuse_mcp_principal(current_user)
         operation_id = "update_mcp_client"
         body = {key: value for key, value in payload.items() if key != "password"}
-        eff, clients, rev = _client_state(request)
-        if client_id == eff.jarvis_client_id:
+        eff, clients, rev, migrated = _client_state(request)
+        if not migrated and client_id == eff.jarvis_client_id:
             return _error(400, BUILTIN_CLIENT_DETAIL, errors=[BUILTIN_CLIENT_DETAIL])
         try:
             plan = mcp_settings.plan_client_update(client_id, body, clients, user=current_user)
@@ -422,7 +450,7 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         if not plan.changed:
             return _view(request)
         summary = {"client_id": client_id, **{name: plan.after.get(name) for name in plan.changed}}
-        failed = _save_clients(request, current_user, plan.clients, rev, operation_id, summary)
+        failed = _save_clients(request, current_user, plan.clients, rev, operation_id, summary, migrated)
         if failed is not None:
             return failed
         if plan.revokes_sessions:
@@ -441,15 +469,15 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         """Remove an OAuth client and revoke its sessions; no password needed."""
         _refuse_mcp_principal(current_user)
         operation_id = "delete_mcp_client"
-        eff, clients, rev = _client_state(request)
-        if client_id == eff.jarvis_client_id:
+        eff, clients, rev, migrated = _client_state(request)
+        if not migrated and client_id == eff.jarvis_client_id:
             return _error(400, BUILTIN_CLIENT_DETAIL, errors=[BUILTIN_CLIENT_DETAIL])
         try:
             remaining, removed = mcp_settings.plan_client_remove(client_id, clients)
         except mcp_settings.ClientNotFound:
             return _error(404, NO_CLIENT_DETAIL)
         summary = {"client_id": client_id, "name": removed.get("name")}
-        failed = _save_clients(request, current_user, remaining, rev, operation_id, summary)
+        failed = _save_clients(request, current_user, remaining, rev, operation_id, summary, migrated)
         if failed is not None:
             return failed
         _revoke_client_sessions(current_user, client_id)
@@ -486,6 +514,8 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
         try:
             eff = mcp_settings.effective(mcp_settings.read_stored())
             commands = mcp_settings.pending_commands()
+            # Moves the legacy built-in client into the registry the first time (same id and redirect URI).
+            mcp_settings.read_registry(eff)
         except Exception:
             # Fail closed: the container reads a failed sync as "off".
             raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
@@ -507,11 +537,13 @@ def build_router(current_user_dependency: Callable) -> APIRouter:
                                         f"redirect {', '.join(entry['redirect_uris'])}; it stays off until "
                                         "you approve it in the app")
         try:
-            clients = mcp_settings.read_clients()[0]
+            clients, _rev, migrated = mcp_settings.read_registry(eff)
         except Exception:
             raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from None
+        # registry_only: the registry lists every client, the legacy built-in one too, so the container stops
+        # using its built-in client. The sign-in settings keep the legacy fields so its fingerprint is unchanged.
         return {"enabled": eff.enabled, "settings": eff.signin_payload(), "commands": commands,
                 "poll_s": mcp_settings.SYNC_POLL_S, "clients": mcp_settings.registry_payload(clients),
-                "dcr_enabled": eff.dcr_enabled, "registrations_received": received}
+                "dcr_enabled": eff.dcr_enabled, "registrations_received": received, "registry_only": migrated}
 
     return router

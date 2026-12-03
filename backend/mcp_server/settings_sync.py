@@ -23,7 +23,8 @@ sessions, clear lockouts), which it runs on its own auth store.
   CLI's enroll does. revoke_client revokes every session of one client (the
   operator turned it off or removed it).
 - The client registry (mcp_server.clients) and the dynamic registration switch
-  come with every answer and apply at once, without a restart. The report
+  come with every answer and apply at once, without a restart. registry_only
+  says the registry lists every client, so the legacy built-in one is not used. The report
   carries the registrations waiting for the api to take them, and each client's
   last use; the answer's registrations_received (or the registry itself) says
   which ones the api took, and they are dropped here.
@@ -290,7 +291,7 @@ class SettingsSync:
             for command in (body.get("commands") if isinstance(body.get("commands"), list) else [])[:MAX_COMMANDS]:
                 self._run(command)
         if self._registry is not None:
-            self._registry.update(body.get("clients"), body.get("dcr_enabled"))
+            self._registry.update(body.get("clients"), body.get("dcr_enabled"), body.get("registry_only"))
             received = body.get("registrations_received")
             self._registry.forget(received[:MAX_COMMANDS] if isinstance(received, list) else [])
         poll = body.get("poll_s")
