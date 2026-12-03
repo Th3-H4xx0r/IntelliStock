@@ -381,7 +381,7 @@ registry client (§9), added from the app's "Connect an app" presets or by hand.
 - client_presets (backend/mcp_client_presets.py, which cites each platform's docs): claude-code,
   codex, claude-ai, chatgpt, cursor, vscode, gemini-cli, jarvis, other. Each: key, name,
   summary, client_id, redirect_uris, registration (client_id | manual), registerable,
-  loopback, needs_dcr, needs_public, docs_url, logo (a bundled simple-icons slug or null),
+  loopback, needs_dcr, needs_public, docs_url, logo (a bundled logo key or null),
   monogram, connected, connected_client_id, available, unavailable_reason and steps rendered
   with this server's MCP URL and client id. A preset that connects from the cloud
   (claude-ai, chatgpt) is unavailable while public_reach is "private".

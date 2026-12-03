@@ -48,6 +48,10 @@ Each entry was checked against the app's own documentation on 2026-12-02
 - Any other client: the MCP authorization spec's registration options,
   https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration.
 
+Each preset's logo names a mark the web and iOS apps bundle (frontend/src/assets/mcp-logos,
+ios/IntelliStock/Resources/Assets.xcassets/McpLogos; sources in their ATTRIBUTIONS.md). A
+client with no preset shows its monogram.
+
 Steps are templates: {url} (this server's /mcp address), {client_id}, {name}
 (the server's name in the app's config), {port} and {port_flag} (a fixed
 callback port, when the client has one), {private_flag} (Gemini's private
@@ -81,7 +85,7 @@ PRESETS: tuple[dict, ...] = (
     {"key": "codex", "name": "Codex CLI", "client_id": "codex",
      "redirect_uris": ["http://127.0.0.1/callback"],
      "registration": "client_id", "needs_public": False, "callback_port": None,
-     "logo": None, "monogram": "Cx", "docs_url": "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
+     "logo": "codex", "monogram": "Cx", "docs_url": "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
      "summary": "OpenAI's coding agent in your terminal",
      "steps": [
          {"text": "In a terminal, add the server:", "code": "codex mcp add {name} --url {url} --oauth-client-id {client_id}"},
@@ -106,7 +110,7 @@ PRESETS: tuple[dict, ...] = (
     {"key": "chatgpt", "name": "ChatGPT", "client_id": "chatgpt",
      "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
      "registration": "client_id", "needs_public": True, "callback_port": None,
-     "logo": None, "monogram": "GP", "docs_url": "https://developers.openai.com/api/docs/guides/custom-mcp-server",
+     "logo": "openai", "monogram": "GP", "docs_url": "https://developers.openai.com/api/docs/guides/custom-mcp-server",
      "summary": "Custom MCP server in ChatGPT",
      "steps": [
          {"text": "In ChatGPT, open Plugins, then + › Add custom MCP server, and enter:", "code": "{url}"},
@@ -128,7 +132,7 @@ PRESETS: tuple[dict, ...] = (
     {"key": "vscode", "name": "VS Code", "client_id": "vscode",
      "redirect_uris": ["http://127.0.0.1/", "https://vscode.dev/redirect"],
      "registration": "client_id", "needs_public": False, "callback_port": None,
-     "logo": "githubcopilot", "monogram": "VS",
+     "logo": "visualstudiocode", "monogram": "VS",
      "docs_url": "https://code.visualstudio.com/docs/agents/reference/mcp-configuration",
      "summary": "GitHub Copilot in VS Code",
      "steps": [
@@ -152,7 +156,7 @@ PRESETS: tuple[dict, ...] = (
     {"key": "jarvis", "name": "Jarvis", "client_id": "jarvis",
      "redirect_uris": ["http://127.0.0.1/callback"],
      "registration": "client_id", "needs_public": False, "callback_port": 8765,
-     "logo": None, "monogram": "J", "docs_url": None,
+     "logo": "jarvis", "monogram": "J", "docs_url": None,
      "summary": "Your Jarvis assistant",
      "steps": [
          {"text": "In Jarvis, open Integrations › MCP servers › Add server. Name it {name} and enter the address:",

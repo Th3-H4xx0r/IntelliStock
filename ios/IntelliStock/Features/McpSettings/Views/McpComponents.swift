@@ -5,10 +5,14 @@ import UIKit
 // setup steps with copyable code, and the sheet frame the app and platform
 // sheets use (`FormSheet`'s metrics, with a logo in the header).
 
-/// The bundled platform logos (simple-icons SVGs in Assets.xcassets/McpLogos,
-/// template-rendered so they tint like every other glyph).
+/// The bundled platform logos (one-colour SVGs in Assets.xcassets/McpLogos,
+/// sources in its ATTRIBUTIONS.md), template-rendered so they tint like every
+/// other glyph. A logo the server names that isn't here draws the monogram.
 nonisolated enum McpLogo {
-    static let known: Set<String> = ["claudecode", "claude", "cursor", "githubcopilot", "googlegemini", "modelcontextprotocol"]
+    static let known: Set<String> = [
+        "claudecode", "codex", "claude", "openai", "cursor", "visualstudiocode", "googlegemini", "jarvis",
+        "modelcontextprotocol",
+    ]
 
     /// The asset for a server `logo` name; nil for an unknown or missing one.
     static func assetName(_ logo: String?) -> String? {

@@ -961,6 +961,22 @@ def test_the_presets_say_which_apps_can_connect_and_how(api, human):
     assert mcp_client(main.app).get(PRESETS).status_code in (401, 403, 404)
 
 
+def test_every_preset_logo_is_bundled_with_the_web_and_ios_apps():
+    """Each card has its own mark and both apps ship it; a missing file would quietly fall back to letters."""
+    import mcp_client_presets as presets
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    web = os.path.join(root, "frontend", "src", "assets", "mcp-logos")
+    ios = os.path.join(root, "ios", "IntelliStock", "Resources", "Assets.xcassets", "McpLogos")
+    if not (os.path.isdir(web) and os.path.isdir(ios)):
+        pytest.skip("frontend/ and ios/ are not checked out here")
+    logos = [preset["logo"] for preset in presets.PRESETS]
+    assert all(logos) and len(set(logos)) == len(logos)
+    for logo in logos:
+        assert os.path.isfile(os.path.join(web, logo + ".svg")), logo
+        assert os.path.isfile(os.path.join(ios, f"McpLogo-{logo}.imageset", logo + ".svg")), logo
+    assert os.path.isfile(os.path.join(web, "ATTRIBUTIONS.md")) and os.path.isfile(os.path.join(ios, "ATTRIBUTIONS.md"))
+
+
 def test_a_preset_card_adds_its_app_once_with_the_password(api, human, store, notify_mock):
     _turn_on(api, human)
     refused = api.post(CLIENTS, json={"preset": "codex"}, headers=human)

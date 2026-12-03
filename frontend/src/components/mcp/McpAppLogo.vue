@@ -1,9 +1,9 @@
 <!-- frontend/src/components/mcp/McpAppLogo.vue
-     An app's mark on a small graphite tile: a bundled monochrome SVG from
-     assets/mcp-logos (simple-icons, CC0; GitHub Copilot under MIT; sources and
-     licences sit at the top of each file), or a monogram where no licensed mark
-     exists. Nothing is fetched from the network. Decorative: the app's name is
-     always written next to it. -->
+     An app's mark on a small graphite tile: a bundled one-colour SVG from
+     assets/mcp-logos (each file's source is in its leading comment and in
+     assets/mcp-logos/ATTRIBUTIONS.md), or a monogram for an app without one.
+     Nothing is fetched from the network. Decorative: the app's name is always
+     written next to it. -->
 <template>
   <span
     class="shrink-0 inline-flex items-center justify-center rounded-lg bg-raised border border-white/[0.06] text-slate-200"
