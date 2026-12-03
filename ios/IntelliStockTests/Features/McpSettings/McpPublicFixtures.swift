@@ -21,23 +21,30 @@ nonisolated enum McpPublicFixtures {
         ["id": .string(id), "level": .string(level), "ok": ok.map(JSON.bool) ?? .null, "text": .string(text)]
     }
 
-    /// The backend's checks, with `failing` ids set to false.
+    /// The backend's checks, with `failing` ids set to false. Each one's text is
+    /// what the backend says in that state: its pass or its fail sentence (a
+    /// manual check has one).
     static func checks(failing: Set<String> = []) -> [JSON] {
-        let rows: [(String, String, String)] = [
-            ("address", "blocker", "An https public address is set."),
-            ("container", "blocker", "The MCP container is reachable and has taken these settings (it reports its exposure)."),
-            ("client_ip", "blocker", "The client address is set: the trusted proxies and the header they write (x-forwarded-for for cloudflared, Caddy and Traefik; x-real-ip for the nginx example)."),
-            ("container_client_ip", "blocker", "The container applies the same trusted proxies and header."),
-            ("passkey", "warning", "A passkey is registered for intellistock-mcp.example.com. Without one nobody can sign in on the public address: right after confirming, create an enrolment link and enrol on the new address (re-enrolment asks for your existing factor or a phone approval)."),
-            ("totp_fallback", "warning", "The authenticator-code fallback is off: on a public address only a passkey signs in."),
-            ("dcr", "warning", "Dynamic client registration is off (a registration waits for your approval either way)."),
-            ("client_tiers", "warning", "No client besides Jarvis has the full tier."),
-            ("approval_device", "warning", "The iPhone app is registered as an approval device (real money and re-enrolment approvals)."),
-            ("egress", "manual", "The mcp container can reach only the api's MCP port (scripts/mcp_egress_firewall.sh)."),
-            ("edge", "manual", "The proxy terminates TLS, rate-limits /login*, /enroll* and /token, and (Cloudflare) Access covers /login* and /enroll* only."),
+        let rows: [(String, String, String, String)] = [
+            ("address", "blocker", "An https public address is set", "No https public address is set"),
+            ("container", "blocker", "The MCP server has taken these settings", "The MCP server hasn't confirmed these settings yet"),
+            ("client_ip", "blocker", "Trusted proxies and the client address header are set",
+             "Trusted proxies and the client address header are not set"),
+            ("container_client_ip", "blocker", "The MCP server uses the saved trusted proxies and header",
+             "The MCP server isn't using the saved trusted proxies and header yet"),
+            ("passkey", "warning", "A passkey is enrolled for intellistock-mcp.example.com",
+             "No passkey is enrolled for intellistock-mcp.example.com yet"),
+            ("totp_fallback", "warning", "Only passkeys can sign in on the public address",
+             "Authenticator codes are allowed on the public address"),
+            ("dcr", "warning", "Apps can't register themselves", "Apps can register themselves, with your approval"),
+            ("client_tiers", "warning", "No app besides Jarvis has full access", "Claude Code has full access"),
+            ("approval_device", "warning", "An iPhone is registered for approvals", "No iPhone is registered for approvals"),
+            ("egress", "manual", "", "Check that the MCP server can reach only the API's MCP port"),
+            ("edge", "manual", "", "Check that your proxy terminates TLS and rate-limits sign-in"),
         ]
-        return rows.map { id, level, text in
-            check(id, level, level == "manual" ? nil : !failing.contains(id), text)
+        return rows.map { id, level, passed, failed in
+            let ok: Bool? = level == "manual" ? nil : !failing.contains(id)
+            return check(id, level, ok, ok == true ? passed : failed)
         }
     }
 
