@@ -414,10 +414,20 @@ Runbook and threat model: docs/runbooks/mcp-public-exposure.md.
   the address in force (with at and by) -> view. POST .../withdraw: clears it, no password.
   Neither can be set through PUT /mcp/settings.
 - GET /mcp/settings adds `exposure` (in_force, declared, the saved values, public_confirmed,
-  the container's own block), `public_readiness` {exposure, confirmed, ready, checks:
+  the container's own block, and `withdrawn`: null while confirmed, else why public sign-in
+  last stopped, {at, reason settings_changed|stopped, fields} — fields name the changed
+  settings that withdrew the confirmation), `public_readiness` {exposure, confirmed, ready, checks:
   [{id, level blocker|warning|manual, ok, text}]}, each client's `tier`, and in status:
   rp_id, passkeys_by_rp_id, failures_last_hour, recent_auth (the sign-in feed), lockouts
   with scope user|global|ip|net (`address` for ip and net).
+- GET /mcp/settings/proxy-guides?public_base=<https address> (class "never"; the saved address
+  when left out, 400 for an address that is not https://host[:port]) -> {public_base, host,
+  guides: [{key cloudflare|caddy|nginx|traefik|tailscale_funnel, name, summary, recommended,
+  exposure auto|public, client_ip_header, trusted_proxies, trusted_proxies_hint, steps [{text,
+  code}], notes}]}: deploy/mcp-public/ with the host filled in, for the apps' "Make this server
+  public" steps. No secret.
+- public_reach (and so a cloud preset's availability) is "public" for an address declared
+  public, as a Tailscale Funnel .ts.net name is.
 - The sync answer adds `policy`: only the app-saved values above plus public_confirmed_for.
   The container clears every app value and the confirmation when the object is missing.
   On a public address the container answers 503 {"error": "temporarily_unavailable"} on

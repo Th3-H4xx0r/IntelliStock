@@ -131,8 +131,10 @@ Do every step in order. Nothing here changes until step 6.
      every request with `Tailscale-Funnel-Request` as public.
 5. **Check the proxy reaches the server**: `curl -sI https://mcp.example.com/.well-known/oauth-authorization-server`
    answers 200 or 421 (the Host is not allowed yet), never a proxy error.
-6. **The app's MCP settings.** Until the settings screens gain these fields (a follow-up), send
-   them with your app session (`Authorization: Bearer <session JWT>` from the web app):
+6. **The app's MCP settings.** In the web or iOS app: MCP server, Public access, **Make public**.
+   Its Address and Proxy steps save these (the proxy you pick fills in the trusted proxies and the
+   header, and shows its config from `deploy/mcp-public/` with your host filled in). The same call by
+   hand, with your app session (`Authorization: Bearer <session JWT>` from the web app):
    ```
    curl -X PUT https://<api>/mcp/settings -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{
      "public_base": "https://mcp.example.com",
@@ -142,12 +144,14 @@ Do every step in order. Nothing here changes until step 6.
      "password": "<your password>"}'
    ```
    The container restarts on its own with the new address (exit 75) and takes the rest within 5 s.
-7. **Readiness.** `GET /mcp/settings` → `public_readiness`. Every `blocker` must be `ok: true`;
+7. **Readiness.** The stepper's Readiness step (each failing check says how to fix it and links to
+   the setting), or `GET /mcp/settings` → `public_readiness`. Every `blocker` must be `ok: true`;
    read each `warning`; do the two `manual` items (egress firewall, proxy limits and Access).
-8. **Confirm** public sign-in:
+8. **Confirm** public sign-in: the stepper's Confirm step (your password), or
    `curl -X POST https://<api>/mcp/settings/public-exposure/confirm -H "Authorization: Bearer $TOKEN" -d '{"password": "<your password>"}'`.
    Changing the address, exposure, proxies, header or the TOTP fallback later withdraws it.
-9. **Enrol on the new host.** `POST /mcp/settings/enrollment-link {"username", "password"}`, for
+9. **Enrol on the new host.** Public access, Passkeys, **Create link** in the app, or
+   `POST /mcp/settings/enrollment-link {"username", "password"}`, for
    your own username (on a public address the app refuses anyone else's). The
    phone gets an approval ("Allow a new MCP sign-in…"): approve it with Face ID. Open the link
    on the new host, enter your password, press **I approved it on my iPhone**, then register the
@@ -156,7 +160,8 @@ Do every step in order. Nothing here changes until step 6.
     sign-in" push: check it names your client and **your** address. If every sign-in shows
     `172.31.250.1`, the proxy is not sending the header you chose: fix step 4 or 6.
 11. **Client tiers.** Jarvis is `full`; give each other client the lowest tier it needs
-    (`PUT /mcp/settings/clients/<id> {"tier": "read"|"paper"|"full"}`; raising needs the password).
+    (in the app: Connected apps, the app, Access; or `PUT /mcp/settings/clients/<id> {"tier": "read"|"paper"|"full"}`;
+    raising needs the password).
 12. **Smoke tests from outside**:
     - `curl -s -o /dev/null -w '%{http_code}' -X POST https://mcp.example.com/mcp -H 'Origin: https://evil.example'` → 403
     - `curl -s https://mcp.example.com/robots.txt` → `Disallow: /`

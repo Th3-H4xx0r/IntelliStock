@@ -38,6 +38,9 @@ struct McpPasswordSheet: View {
     @State private var busy = false
     @State private var link: McpEnrollmentLink?
     @State private var copied = false
+    /// The session lifetime pickers.
+    @State private var idleDays: Int
+    @State private var maxDays: Int
 
     init(prompt: McpPrompt, model: McpSettingsModel, username: String, onDone: @escaping (String) -> Void) {
         self.prompt = prompt
@@ -51,6 +54,25 @@ struct McpPasswordSheet: View {
         default: McpClientDraft()
         }
         _clientForm = State(initialValue: form)
+        let exposure = model.settings.value?.exposure
+        _idleDays = State(initialValue: exposure?.idleDays ?? McpExposure.defaultIdleDays)
+        _maxDays = State(initialValue: exposure?.maxDays ?? McpExposure.defaultMaxDays)
+    }
+
+    /// Public sign-in is open: a change to what it depends on pauses it.
+    private var isLive: Bool {
+        model.settings.value.map { mcpPublicMode($0) == .live } ?? false
+    }
+
+    /// The session lifetime pickers disagree.
+    private var lifetimeInvalid: Bool {
+        if case .sessionLifetime = prompt { return idleDays > maxDays }
+        return false
+    }
+
+    /// On a public address the link can only be for the signed-in user.
+    private var enrollsOnlySelf: Bool {
+        model.settings.value?.isPublic == true
     }
 
     var body: some View {
@@ -69,7 +91,7 @@ struct McpPasswordSheet: View {
                     primary: primaryLabel,
                     busyLabel: busyLabel,
                     busy: busy,
-                    primaryDisabled: password.isEmpty,
+                    primaryDisabled: password.isEmpty || lifetimeInvalid,
                     cancelDisabled: busy,
                     onPrimary: submit,
                     onCancel: close
@@ -97,6 +119,10 @@ struct McpPasswordSheet: View {
         case .editClient(let client): "Edit \(client.name)"
         case .enableClient(let client): client.isPending ? "Approve \(client.name)" : "Turn on \(client.name)"
         case .allowRegistration: "Let apps register themselves"
+        case .publicAccess: "Save public access settings"
+        case .setTier(let client, let tier): mcpTierPromptTitle(client.name, tier)
+        case .sessionLifetime: "Session lifetime"
+        case .totpFallback(let on, _): on ? "Turn on authenticator code fallback" : "Turn off authenticator code fallback"
         }
     }
 
@@ -128,7 +154,23 @@ struct McpPasswordSheet: View {
             client.isPending ? "\(client.name) can sign in once approved." : "\(client.name) can sign in again."
         case .allowRegistration:
             "New apps stay off until you approve them here."
+        case .publicAccess(let change):
+            Self.pausing(change.publicBase != nil
+                ? "The MCP server restarts with the new address (about 10 s)"
+                : "The MCP server takes the new settings within a few seconds", when: isLive && change.withdrawsConfirmation)
+        case .setTier(_, let tier):
+            tier.summary
+        case .sessionLifetime:
+            "How long an app stays signed in"
+        case .totpFallback(let on, let live):
+            Self.pausing(on ? "A 6-digit code can then stand in for a passkey on the public address" : "Only a passkey signs in",
+                         when: live)
         }
+    }
+
+    /// `text`, then that public sign-in pauses when it does.
+    private static func pausing(_ text: String, when pauses: Bool) -> String {
+        pauses ? "\(text). Public sign-in pauses until you confirm again" : text
     }
 
     private var primaryLabel: String {
@@ -142,6 +184,8 @@ struct McpPasswordSheet: View {
         case .editClient: "Save"
         case .enableClient(let client): client.isPending ? "Approve" : "Turn on"
         case .allowRegistration: "Turn on"
+        case .publicAccess, .setTier, .sessionLifetime: "Save"
+        case .totpFallback(let on, _): on ? "Turn on" : "Turn off"
         }
     }
 
@@ -156,6 +200,8 @@ struct McpPasswordSheet: View {
         case .editClient: "Saving…"
         case .enableClient(let client): client.isPending ? "Approving…" : "Turning on…"
         case .allowRegistration: "Turning on…"
+        case .publicAccess, .setTier, .sessionLifetime: "Saving…"
+        case .totpFallback(let on, _): on ? "Turning on…" : "Turning off…"
         }
     }
 
@@ -169,8 +215,34 @@ struct McpPasswordSheet: View {
             }
         }
         if case .enroll = prompt {
-            DSField("Username", help: "The account the passkey signs in as") {
-                FormTextField("Username", text: $username)
+            if enrollsOnlySelf {
+                DSField("Username", help: "On a public address you can enrol only yourself. Enrol others with the admin CLI") {
+                    Text(verbatim: username)
+                        .font(DS.Font.body)
+                        .foregroundStyle(DS.Text.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .dsInput()
+                        .accessibilityLabel("Username, \(username)")
+                }
+            } else {
+                DSField("Username", help: "The account the passkey signs in as") {
+                    FormTextField("Username", text: $username)
+                }
+            }
+        }
+        if case .sessionLifetime = prompt {
+            DSField("Ends when unused for") {
+                FormSelect("Ends when unused for", display: mcpDays(idleDays), selection: $idleDays) {
+                    ForEach(mcpDayOptions(kMcpIdleDayOptions, current: idleDays), id: \.self) { Text(mcpDays($0)).tag($0) }
+                }
+            }
+            DSField("Ends after sign-in at most") {
+                FormSelect("Ends after sign-in at most", display: mcpDays(maxDays), selection: $maxDays) {
+                    ForEach(mcpDayOptions(kMcpMaxDayOptions, current: maxDays), id: \.self) { Text(mcpDays($0)).tag($0) }
+                }
+            }
+            if idleDays > maxDays {
+                FormNote("The unused limit can't be longer than the lifetime")
             }
         }
         switch prompt {
@@ -279,6 +351,10 @@ struct McpPasswordSheet: View {
     private func submit() {
         guard !busy, !password.isEmpty else { return }
         // A form problem shows before the request, so the password stays typed.
+        if case .sessionLifetime = prompt, idleDays > maxDays {
+            failure = McpFailure(message: "The unused limit can't be longer than the lifetime")
+            return
+        }
         if let problem = clientFormProblem() {
             failure = problem
             return
@@ -324,6 +400,18 @@ struct McpPasswordSheet: View {
             case .allowRegistration:
                 failure = await model.setRegistration(true, password: secret)
                 if failure == nil { finish("Apps can register themselves") }
+            case .publicAccess(let change):
+                failure = await model.savePublicAccess(change, password: secret)
+                if failure == nil { finish("Saved") }
+            case .setTier(let client, let tier):
+                failure = await model.setTier(client, tier, password: secret)
+                if failure == nil { finish("\(client.name): \(tier.label)") }
+            case .sessionLifetime:
+                failure = await model.saveSessionLifetime(idle: idleDays, max: maxDays, password: secret)
+                if failure == nil { finish("Saved") }
+            case .totpFallback(let on, _):
+                failure = await model.setTotpFallback(on, password: secret)
+                if failure == nil { finish(on ? "Authenticator code fallback is on" : "Authenticator code fallback is off") }
             }
         }
     }

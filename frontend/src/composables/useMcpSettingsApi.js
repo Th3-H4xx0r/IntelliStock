@@ -35,8 +35,9 @@ export function getMcpSettings() {
 
 /**
  * PUT /mcp/settings with only the fields being changed, plus `password` when
- * it turns MCP on, turns on dcr_enabled, or changes the address, port, client
- * id or extra hosts.
+ * it turns MCP on, turns on dcr_enabled, or changes the address, extra hosts,
+ * exposure, trusted proxies, client address header, authenticator code
+ * fallback, session limits or Jarvis's tier.
  */
 export function putMcpSettings(body) {
   return request('PUT', '/mcp/settings', body)
@@ -49,7 +50,8 @@ export function createMcpClient(body) {
 
 /**
  * PUT /mcp/settings/clients/{client_id} with any of { name, redirect_uris,
- * enabled }, plus `password` unless the only change is enabled: false → the settings.
+ * enabled, tier }, plus `password` unless the only change is enabled: false
+ * or a lower tier → the settings.
  */
 export function updateMcpClient(clientId, body) {
   return request('PUT', `/mcp/settings/clients/${encodeURIComponent(clientId)}`, body)
@@ -73,6 +75,30 @@ export function revokeMcpSessions(body) {
 /** POST /mcp/settings/lockouts/clear with { username | null, password } → 202 { command }. */
 export function clearMcpLockouts(body) {
   return request('POST', '/mcp/settings/lockouts/clear', body)
+}
+
+/**
+ * POST /mcp/settings/public-exposure/confirm { password } → the settings.
+ * 409 { detail, public_readiness } while the address is private or a blocker fails.
+ */
+export function confirmPublicExposure(password) {
+  return request('POST', '/mcp/settings/public-exposure/confirm', { password })
+}
+
+/** POST /mcp/settings/public-exposure/withdraw → the settings. Stops public sign-in. No password. */
+export function withdrawPublicExposure() {
+  return request('POST', '/mcp/settings/public-exposure/withdraw', {})
+}
+
+/**
+ * GET /mcp/settings/proxy-guides?public_base=… → { public_base, host, guides }:
+ * each supported reverse proxy's steps for that address, and the trusted
+ * proxies and client address header to save for it. The saved address when
+ * publicBase is empty; 400 when it is not an https address.
+ */
+export function getProxyGuides(publicBase) {
+  const q = publicBase ? '?public_base=' + encodeURIComponent(publicBase) : ''
+  return request('GET', '/mcp/settings/proxy-guides' + q)
 }
 
 /** GET /mcp/approval-devices → { devices: [{ device_id, name, created_at, active_at }] } */

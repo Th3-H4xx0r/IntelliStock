@@ -1,8 +1,9 @@
 // Pure logic for the MCP server page (components/mcp/McpSettingsCard.vue and the
 // sections it holds): the one-line status and the problem banner, the Advanced
 // form and the PUT body built from it, the "Connect an app" presets, the client
-// form and its bodies, which changes need the operator's password, and readable
-// error messages.
+// form and its bodies, which changes need the operator's password, public
+// access (mode, readiness and its fixes, the stepper's bodies), access tiers,
+// recent sign-ins, session lifetime, and readable error messages.
 // The API never returns a secret, and nothing here keeps a password or an
 // enrollment link. Requests live in composables/useMcpSettingsApi.js.
 
@@ -400,15 +401,22 @@ export function disableBody() {
 
 // ── Lockouts and devices ─────────────────────────────────────────────────────
 
-/** Who a lockout covers. */
+/** Who a lockout covers: a user, an address ("Address 203.0.113.9"), a network ("Network 203.0.113.0/24"), or everyone. */
 export function lockoutLabel(lockout) {
+  if (lockout?.scope === 'ip') return 'Address ' + (lockout.address || 'unknown')
+  if (lockout?.scope === 'net') return 'Network ' + (lockout.address || 'unknown')
   if (lockout?.scope === 'global' || lockout?.username == null) return 'Everyone (global)'
   return String(lockout.username)
 }
 
+/** True when clearing this lockout clears every lockout: the global one, an address or network one, or none given. */
+export function lockoutClearsAll(lockout) {
+  return !lockout || lockout.scope === 'global' || lockout.scope === 'ip' || lockout.scope === 'net' || lockout.username == null
+}
+
 /** The POST /mcp/settings/lockouts/clear body: one user's lockout, or every lockout (null). */
 export function clearLockoutBody(lockout, password) {
-  const username = lockout && lockout.scope !== 'global' && lockout.username != null ? String(lockout.username) : null
+  const username = lockoutClearsAll(lockout) ? null : String(lockout.username)
   return { username, password }
 }
 
@@ -657,10 +665,15 @@ export function presetAction(preset) {
   return 'steps'
 }
 
-/** The short state under a preset card's name: "Connected", "Needs a public address", or ''. */
-export function presetBadge(preset) {
+/**
+ * The short state under a preset card's name: "Connected", "Needs a public
+ * address", "Public sign-in not confirmed" (a cloud app, while the public
+ * address waits for the operator's confirmation), or ''.
+ */
+export function presetBadge(preset, settings = null) {
   if (preset?.connected) return 'Connected'
   if (preset?.available === false) return preset?.needs_public ? 'Needs a public address' : 'Not available yet'
+  if (preset?.needs_public && preset?.available && settings && publicMode(settings) === 'pending') return 'Public sign-in not confirmed'
   return ''
 }
 
@@ -683,9 +696,10 @@ export function dcrBody(on, password) {
 
 /**
  * Whether to stop re-reading after an action. The watch is { commandId } for a
- * command (stop once it is no longer pending) or { applied: true } for a
- * settings change (stop once the MCP server runs the settings shown). Always
- * stops after POLL_WINDOW_MS.
+ * command (stop once it is no longer pending), { applied: true } for a
+ * settings change (stop once the MCP server runs the settings shown), or
+ * { readiness: true } after saving public access settings (stop once they run
+ * and every readiness blocker passes). Always stops after POLL_WINDOW_MS.
  */
 export function pollFinished(settings, watch, elapsedMs) {
   if (elapsedMs >= POLL_WINDOW_MS) return true
@@ -698,6 +712,7 @@ export function pollFinished(settings, watch, elapsedMs) {
     return settings.enabled === false
   }
   if (watch?.applied) return settingsReported(settings)
+  if (watch?.readiness) return settingsReported(settings) && (publicMode(settings) === 'private' || settings.public_readiness?.ready === true)
   return true
 }
 
@@ -720,6 +735,637 @@ export function withCommand(settings, command) {
   if (!settings || !command?.id) return settings
   const rest = (settings.commands || []).filter(c => c?.id !== command.id)
   return { ...settings, commands: [command, ...rest].slice(0, 20) }
+}
+
+// ── Public access ────────────────────────────────────────────────────────────
+// The Public access section and its stepper (components/mcp/McpPublicAccessSection.vue,
+// McpPublicStepper.vue): settings.exposure and settings.public_readiness from
+// GET /mcp/settings, the proxy guides from GET /mcp/settings/proxy-guides.
+
+/** settings.exposure, or {} when the server doesn't send it. */
+export function exposureOf(settings) {
+  const ex = settings?.exposure
+  return ex && typeof ex === 'object' ? ex : {}
+}
+
+/**
+ * Where public access stands: 'private' while the address in force is private,
+ * 'live' once public sign-in is confirmed, else 'pending' (public, closed until
+ * the operator confirms).
+ */
+export function publicMode(settings) {
+  const ex = exposureOf(settings)
+  if (ex.in_force !== 'public') return 'private'
+  return ex.public_confirmed === true ? 'live' : 'pending'
+}
+
+const PUBLIC_MODES = {
+  private: { label: 'Private network', dot: 'ui-dot-off' },
+  pending: { label: 'Public, not confirmed', dot: 'ui-dot-warn' },
+  live: { label: 'Public, live', dot: 'ui-dot-live' },
+}
+
+/** The mode in words: "Private network", "Public, not confirmed" or "Public, live". */
+export function publicModeLabel(mode) {
+  return (PUBLIC_MODES[mode] || PUBLIC_MODES.private).label
+}
+
+/** The mode's status dot class. */
+export function publicModeDot(mode) {
+  return (PUBLIC_MODES[mode] || PUBLIC_MODES.private).dot
+}
+
+/** The host of an https address, with its port if any ("mcp.example.com", "host:8443"); '' when none. */
+export function addressHost(base) {
+  const m = /^https?:\/\/([^/?#\s]+)/i.exec(String(base ?? '').trim())
+  return m ? m[1].replace(/^[^@]*@/, '') : ''
+}
+
+/** The host name of an address without its port: the passkey host it would have. */
+export function addressHostname(base) {
+  const host = addressHost(base)
+  if (host.startsWith('[')) return host.slice(0, host.indexOf(']') + 1)
+  return host.replace(/:\d*$/, '')
+}
+
+function joinAnd(words) {
+  if (words.length <= 1) return words[0] || ''
+  return words.slice(0, -1).join(', ') + ' and ' + words[words.length - 1]
+}
+
+const WITHDRAWN_FIELD_WORDS = {
+  public_base: 'the public address',
+  exposure: 'the exposure',
+  trusted_proxies: 'the trusted proxies',
+  client_ip_header: 'the client address header',
+  totp_fallback: 'the authenticator code fallback',
+}
+
+/** The changed fields that withdrew a confirmation, in words: "the public address and the trusted proxies". */
+export function withdrawnFieldsText(fields) {
+  const words = []
+  for (const f of Array.isArray(fields) ? fields : []) {
+    const w = WITHDRAWN_FIELD_WORDS[f]
+    if (w && !words.includes(w)) words.push(w)
+  }
+  return joinAnd(words) || 'the public access settings'
+}
+
+// "3 min ago" or "just now"; a date older than a day reads "on Dec 2, 5:00 PM".
+function agoPhrase(iso, nowMs) {
+  const a = ago(iso, nowMs)
+  if (!a) return ''
+  return a === 'just now' || a.endsWith(' ago') ? a : 'on ' + a
+}
+
+/**
+ * The banner above the Public access rows when a settings change paused
+ * public sign-in: { title, line }, else null.
+ */
+export function withdrawnBanner(settings, nowMs = Date.now()) {
+  if (publicMode(settings) !== 'pending') return null
+  const w = exposureOf(settings).withdrawn
+  if (!w || w.reason !== 'settings_changed') return null
+  const when = agoPhrase(w.at, nowMs)
+  return {
+    title: 'Public sign-in paused',
+    line: 'You changed ' + withdrawnFieldsText(w.fields) + (when ? ' ' + when : '') + '. Check readiness and confirm again',
+  }
+}
+
+/** The mode row's helper line. */
+export function publicModeHelper(settings) {
+  const mode = publicMode(settings)
+  const host = addressHost(settings?.public_base)
+  if (mode === 'private') return host ? 'Only your private network reaches ' + host : 'Set a public address first'
+  const where = host || 'the public address'
+  if (mode === 'pending') return 'Sign-in on ' + where + ' stays closed until you confirm'
+  const since = fmtWhen(exposureOf(settings).public_confirmed_at)
+  return 'Open on ' + where + (since ? ' since ' + since : '')
+}
+
+/** The mode row's button: { label, destructive }. */
+export function publicModeAction(mode) {
+  if (mode === 'live') return { label: 'Stop', destructive: true }
+  if (mode === 'pending') return { label: 'Continue', destructive: false }
+  return { label: 'Make public', destructive: false }
+}
+
+/** The checks in settings.public_readiness, each { id, level, ok, text }. */
+export function readinessChecks(readiness) {
+  return Array.isArray(readiness?.checks) ? readiness.checks.filter(c => c && typeof c === 'object' && c.id) : []
+}
+
+/** One check by id, else null. */
+export function readinessCheck(readiness, id) {
+  return readinessChecks(readiness).find(c => c.id === id) || null
+}
+
+/** The blockers that fail. */
+export function failingBlockers(readiness) {
+  return readinessChecks(readiness).filter(c => c.level === 'blocker' && c.ok === false)
+}
+
+/** The warnings that fail. */
+export function failingWarnings(readiness) {
+  return readinessChecks(readiness).filter(c => c.level === 'warning' && c.ok === false)
+}
+
+/** Where "Continue" opens the stepper: the address, the proxy (client address unset), else readiness. */
+export function publicContinueStep(settings) {
+  const address = readinessCheck(settings?.public_readiness, 'address')
+  if (!settings?.public_base || address?.ok === false) return 'address'
+  if (readinessCheck(settings?.public_readiness, 'client_ip')?.ok === false) return 'proxy'
+  return 'readiness'
+}
+
+/** The Readiness row's helper: { text, tone }, tone 'warn' while a blocker fails. */
+export function readinessRowLine(readiness) {
+  const n = failingBlockers(readiness).length
+  if (n) return { text: plural(n, 'blocker', 'blockers') + ' to fix before you confirm', tone: 'warn' }
+  return { text: 'Ready to confirm', tone: '' }
+}
+
+/** The stepper's readiness summary: { text, tone }. */
+export function readinessSummary(readiness) {
+  const n = failingBlockers(readiness).length
+  if (n) return { text: plural(n, 'blocker', 'blockers') + ' left', tone: 'warn' }
+  return { text: 'Every blocker is fixed', tone: '' }
+}
+
+const READINESS_GROUPS = [['blocker', 'Blockers'], ['warning', 'Warnings'], ['manual', 'Check yourself']]
+
+/** The checks grouped for the checklist: [{ level, title, checks }], empty groups left out. */
+export function readinessGroups(readiness) {
+  const checks = readinessChecks(readiness)
+  return READINESS_GROUPS
+    .map(([level, title]) => ({ level, title, checks: checks.filter(c => c.level === level) }))
+    .filter(g => g.checks.length)
+}
+
+/** A check's state for its icon: 'ok', 'blocker' (failing), 'warning' (failing) or 'manual'. */
+export function checkState(check) {
+  if (check?.ok === true) return 'ok'
+  if (check?.level === 'manual' || check?.ok == null) return 'manual'
+  return check.level === 'blocker' ? 'blocker' : 'warning'
+}
+
+/** Ids of the rows a readiness fix can take the operator to (each row's DOM id). */
+export const MCP_ROW_IDS = {
+  apps: 'mcp-apps',
+  enroll: 'mcp-row-enroll',
+  devices: 'mcp-row-devices',
+  dcr: 'mcp-row-dcr',
+  totp: 'mcp-row-totp',
+  diagnostics: 'mcp-diagnostics',
+  publicAccess: 'mcp-public',
+}
+
+/**
+ * How to fix each readiness check: one line, and where "Fix" goes
+ * ({ step } in the stepper, or { row, advanced } on the page), or no target.
+ */
+export const READINESS_FIXES = {
+  address: { line: 'Choose an https public address in step 1', target: { step: 'address' } },
+  container: { line: 'Wait a few seconds after saving. If it stays, check the MCP server under Advanced, Diagnostics', target: { row: MCP_ROW_IDS.diagnostics, advanced: true } },
+  client_ip: { line: 'Pick your proxy in step 2; it fills in the trusted proxies and the header', target: { step: 'proxy' } },
+  container_client_ip: { line: 'The server takes saved values within 5 s. Re-check; if it stays, check Diagnostics', target: { row: MCP_ROW_IDS.diagnostics, advanced: true } },
+  passkey: { line: 'After confirming, create an enrolment link for yourself and enrol on the new address', target: { row: MCP_ROW_IDS.enroll } },
+  totp_fallback: { line: 'Turn off Authenticator code fallback', target: { row: MCP_ROW_IDS.totp } },
+  dcr: { line: 'Turn off Let apps register themselves unless you expect a new app', target: { row: MCP_ROW_IDS.dcr } },
+  client_tiers: { line: 'Give each app the lowest access it needs', target: { row: MCP_ROW_IDS.apps } },
+  approval_device: { line: 'Register your iPhone as an approval device in the iOS app', target: { row: MCP_ROW_IDS.devices } },
+  egress: { line: 'On the host run scripts/mcp_egress_firewall.sh --apply, then --check', target: null },
+  edge: { line: 'Rate-limit /login*, /enroll* and /token at the proxy. With Cloudflare, put Access on /login* and /enroll* only', target: null },
+}
+
+/** The fix for a check that fails or that the operator checks: { line, target }; null when it passes or is unknown. */
+export function readinessFix(check) {
+  if (!check || checkState(check) === 'ok') return null
+  return READINESS_FIXES[check.id] || null
+}
+
+/** The stepper's steps, in order. */
+export const PUBLIC_STEPS = [
+  { key: 'address', name: 'Address' },
+  { key: 'proxy', name: 'Proxy' },
+  { key: 'readiness', name: 'Readiness' },
+  { key: 'confirm', name: 'Confirm' },
+]
+
+/** A step's index (0-based), 0 for an unknown key. */
+export function stepIndex(key) {
+  return Math.max(0, PUBLIC_STEPS.findIndex(s => s.key === key))
+}
+
+/** The stepper's subtitle: "Step 2 of 4 · Proxy". */
+export function stepSubtitle(key) {
+  const i = stepIndex(key)
+  return 'Step ' + (i + 1) + ' of ' + PUBLIC_STEPS.length + ' · ' + PUBLIC_STEPS[i].name
+}
+
+/** The address step's first value: the saved address when it is public (or declared public), else ''. */
+export function initialPublicAddress(settings) {
+  const base = settings?.public_base
+  if (!base) return ''
+  if (settings.public_reach === 'public' || exposureOf(settings).declared === 'public') return String(base)
+  return ''
+}
+
+/** The problem with the stepper's address ('' when fine): required, then the Advanced form's rules. */
+export function publicAddressIssue(value) {
+  if (!String(value ?? '').trim()) return 'Enter the public address'
+  return publicBaseIssue(value)
+}
+
+const PRIVATE_SUFFIXES = ['.ts.net', '.local', '.lan', '.internal', '.home.arpa', '.localhost']
+
+/** True for a public DNS name: has a dot, is not an IP address, localhost or a private suffix. */
+export function isPublicDnsName(hostname) {
+  const h = String(hostname ?? '').trim().toLowerCase().replace(/\.$/, '')
+  if (!h || !h.includes('.') || h === 'localhost') return false
+  if (h.includes(':') || h.startsWith('[') || /^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return false
+  if (PRIVATE_SUFFIXES.some(s => h.endsWith(s))) return false
+  return /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(h)
+}
+
+/** The suggested public address for a host the app is served from ("https://intellistock-mcp.example.com"), else ''. */
+export function suggestedPublicBase(hostname) {
+  if (!isPublicDnsName(hostname)) return ''
+  const labels = String(hostname).trim().toLowerCase().replace(/\.$/, '').split('.')
+  return 'https://intellistock-mcp.' + labels.slice(-2).join('.')
+}
+
+/** True when the typed address replaces a saved one (passkeys and app sign-ins start over). */
+export function addressIsNew(value, settings) {
+  const v = String(value ?? '').trim()
+  const saved = settings?.public_base
+  return !!saved && !!v && v !== saved
+}
+
+/** The proxy guides in a GET /mcp/settings/proxy-guides body, in the server's order. */
+export function guideList(body) {
+  return Array.isArray(body?.guides) ? body.guides.filter(g => g && typeof g === 'object' && g.key) : []
+}
+
+/**
+ * The guide the proxy step starts on: nginx when x-real-ip is saved, Tailscale
+ * Funnel for an address declared public on a .ts.net host, else the
+ * recommended guide (else the first).
+ */
+export function initialGuideKey(settings, guides, base) {
+  const list = Array.isArray(guides) ? guides : []
+  const has = key => list.some(g => g.key === key)
+  const ex = exposureOf(settings)
+  if (ex.client_ip_header === 'x-real-ip' && has('nginx')) return 'nginx'
+  const host = addressHostname(base || settings?.public_base)
+  if (ex.declared === 'public' && host.endsWith('.ts.net') && has('tailscale_funnel')) return 'tailscale_funnel'
+  return (list.find(g => g.recommended) || list[0])?.key || ''
+}
+
+/** The client address headers the proxy step offers. */
+export const CLIENT_IP_HEADERS = ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip']
+
+/** At most this many trusted proxies. The server checks again. */
+export const TRUSTED_PROXIES_MAX = 20
+
+const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/
+
+function isIpv6(s) {
+  if (!/^[0-9a-f:.]+$/i.test(s) || !s.includes(':')) return false
+  const parts = s.split('::')
+  if (parts.length > 2) return false
+  const groups = parts.flatMap(p => (p ? p.split(':') : []))
+  const tail = groups[groups.length - 1] || ''
+  const v4 = tail.includes('.')
+  if (v4 && !IPV4_RE.test(tail)) return false
+  const hex = v4 ? groups.slice(0, -1) : groups
+  if (!hex.every(g => /^[0-9a-f]{1,4}$/i.test(g))) return false
+  const count = hex.length + (v4 ? 2 : 0)
+  return parts.length === 2 ? count < 8 : count === 8
+}
+
+/** True when an entry looks like an IPv4 or IPv6 address, or a range in CIDR form. */
+export function isProxyAddress(entry) {
+  const s = String(entry ?? '').trim()
+  const [addr, prefix, ...rest] = s.split('/')
+  if (rest.length || !addr) return false
+  const v4 = IPV4_RE.test(addr)
+  if (!v4 && !isIpv6(addr)) return false
+  if (prefix === undefined) return true
+  if (!/^\d{1,3}$/.test(prefix)) return false
+  return Number(prefix) <= (v4 ? 32 : 128)
+}
+
+/** The trusted proxies in a comma, space or newline separated field. */
+export function parseProxies(text) {
+  return parseHosts(text)
+}
+
+/** The problem with the trusted proxies field, '' when fine. */
+export function trustedProxiesIssue(text) {
+  const list = parseProxies(text)
+  if (!list.length) return 'Enter the address your proxy connects from'
+  if (list.length > TRUSTED_PROXIES_MAX) return 'At most ' + TRUSTED_PROXIES_MAX + ' addresses'
+  const bad = list.find(p => !isProxyAddress(p))
+  return bad ? bad + ': an IP address or range, like 172.31.250.1/32' : ''
+}
+
+// "172.31.250.1" and "172.31.250.1/32" name the same proxy.
+function proxyKey(p) {
+  const s = String(p).trim().toLowerCase()
+  if (s.includes('/')) return s
+  return s + (s.includes(':') ? '/128' : '/32')
+}
+
+/**
+ * The proxy step's PUT /mcp/settings body before the password: only the
+ * changed fields among public_base, trusted_proxies, client_ip_header and
+ * exposure (the guide's, sent when it differs from the declared one). An
+ * empty address is never sent: the stepper does not clear it.
+ */
+export function proxySaveChanges(settings, form) {
+  const ex = exposureOf(settings)
+  const out = {}
+  const base = String(form?.public_base ?? '').trim()
+  if (base && base !== (settings?.public_base ?? '')) out.public_base = base
+  const proxies = parseProxies(form?.trusted_proxies)
+  const saved = Array.isArray(ex.trusted_proxies) ? ex.trusted_proxies : []
+  if (!sameValue(proxies.map(proxyKey), saved.map(proxyKey))) out.trusted_proxies = proxies
+  const header = form?.client_ip_header || null
+  if (header && header !== (ex.client_ip_header ?? null)) out.client_ip_header = header
+  const exposure = form?.exposure
+  if ((exposure === 'auto' || exposure === 'public') && exposure !== (ex.declared || 'auto')) out.exposure = exposure
+  return out
+}
+
+/** The proxy step's password dialog: { title, description }. */
+export function proxySaveDialog(changes) {
+  return {
+    title: 'Save public access settings',
+    description: has(changes, 'public_base')
+      ? 'The MCP server restarts with the new address (about 10 s)'
+      : 'The MCP server takes the new settings within a few seconds',
+  }
+}
+
+/** The amber line when Tailscale Funnel is picked for an address it can't serve, else ''. */
+export function funnelWarning(guideKey, base) {
+  if (guideKey !== 'tailscale_funnel') return ''
+  if (addressHostname(base).endsWith('.ts.net')) return ''
+  return "Tailscale Funnel serves only this machine's .ts.net name. Go back and use it as the address"
+}
+
+/** "x-forwarded-for from 172.31.250.1/32", '' when the header or the proxies are not set. */
+export function proxyLine(exposure) {
+  const header = exposure?.client_ip_header
+  const proxies = Array.isArray(exposure?.trusted_proxies) ? exposure.trusted_proxies.filter(Boolean) : []
+  if (!header || header === 'none' || !proxies.length) return ''
+  return header + ' from ' + proxies.join(', ')
+}
+
+/** The Reverse proxy row's helper: { text, tone }. */
+export function proxyRowLine(settings) {
+  const line = proxyLine(exposureOf(settings))
+  return line ? { text: line, tone: '' } : { text: 'Not set', tone: 'warn' }
+}
+
+/** The passkey host in force: settings.rp_id, else the address's host name. */
+export function passkeyHost(settings) {
+  return String(settings?.rp_id || addressHostname(settings?.public_base) || '')
+}
+
+/** The Passkeys row's helper: { text, tone }, from status.passkeys_by_rp_id. */
+export function passkeyRowLine(settings) {
+  const rp = passkeyHost(settings)
+  const counts = settings?.status?.passkeys_by_rp_id || {}
+  const n = Number(counts[rp]) || 0
+  if (n > 0) return { text: plural(n, 'passkey', 'passkeys') + ' for ' + rp, tone: '' }
+  return { text: 'None for ' + (rp || 'the public address') + ' yet. Enrol yourself on the new address', tone: 'warn' }
+}
+
+/** The Confirm step's summary: [{ label, value, mono }]. */
+export function confirmSummary(settings) {
+  return [
+    { label: 'Address', value: String(settings?.public_base || '—'), mono: true },
+    { label: 'Passkey host', value: passkeyHost(settings) || '—', mono: true },
+    { label: 'Proxy', value: proxyLine(exposureOf(settings)) || 'Not set', mono: false },
+  ]
+}
+
+/** The Confirm step's warning link: "2 warnings to read", '' when none fails. */
+export function warningsToRead(readiness) {
+  const n = failingWarnings(readiness).length
+  return n ? plural(n, 'warning', 'warnings') + ' to read' : ''
+}
+
+/** The 409 from POST /mcp/settings/public-exposure/confirm: { detail } when it names readiness, else null. */
+export function confirmRefusal(res) {
+  if (res?.status !== 409 || !res.body?.public_readiness) return null
+  return { detail: detailText(res.body.detail) || 'Not ready to confirm', readiness: res.body.public_readiness }
+}
+
+// ── Access tiers ─────────────────────────────────────────────────────────────
+
+/** The tiers, lowest first. */
+export const TIERS = ['read', 'paper', 'full']
+
+export const TIER_LABELS = { read: 'Read only', paper: 'Paper trading', full: 'Full access' }
+
+export const TIER_DESCRIPTIONS = {
+  read: 'Reads accounts, positions and research. Changes nothing',
+  paper: 'Also changes settings and trades paper accounts',
+  full: 'Everything, including real money',
+}
+
+/** Said once under the Access group. */
+export const TIER_FOOTNOTE = 'Real-money trades always wait for your approval on your iPhone'
+
+/** A tier's rank (read 0, paper 1, full 2), -1 when unknown. */
+export function tierRank(tier) {
+  return TIERS.indexOf(tier)
+}
+
+/** A tier in words, '' when unknown. */
+export function tierLabel(tier) {
+  return TIER_LABELS[tier] || ''
+}
+
+/** True for Jarvis: the built-in client, or the registry entry with the server's Jarvis client id. */
+export function isJarvisClient(client, settings) {
+  if (client?.builtin === true) return true
+  const id = settings?.jarvis_client_id
+  return !!id && client?.client_id === id
+}
+
+/** A client's tier: Jarvis's is exposure.jarvis_tier; '' when the server doesn't say. */
+export function clientTier(client, settings) {
+  if (isJarvisClient(client, settings)) {
+    const t = exposureOf(settings).jarvis_tier
+    if (tierRank(t) >= 0) return t
+  }
+  return tierRank(client?.tier) >= 0 ? client.tier : ''
+}
+
+/**
+ * What choosing a tier does: null when it is the current one; else
+ * { jarvis, raise, needsPassword, body }. Jarvis is changed with PUT
+ * /mcp/settings { jarvis_tier } and always needs the password; another app
+ * with PUT /mcp/settings/clients/{id} { tier }, needing it only to raise.
+ */
+export function tierChange(client, settings, next) {
+  if (tierRank(next) < 0) return null
+  const current = clientTier(client, settings)
+  if (next === current) return null
+  const jarvis = isJarvisClient(client, settings)
+  const raise = tierRank(next) > tierRank(current)
+  return {
+    jarvis,
+    raise,
+    needsPassword: jarvis || raise,
+    body: jarvis ? { jarvis_tier: next } : { tier: next },
+  }
+}
+
+/** The password dialog for a tier change: { title, description }. */
+export function tierDialog(client, next) {
+  return { title: 'Give ' + clientName(client) + ' ' + tierLabel(next) + '?', description: TIER_DESCRIPTIONS[next] || '' }
+}
+
+// ── Recent sign-ins ──────────────────────────────────────────────────────────
+
+export const AUTH_EVENT_LABELS = {
+  login_ok: 'Signed in',
+  login_failed: 'Wrong password',
+  passkey_failed: 'Passkey failed',
+  totp_failed: 'Wrong code',
+  lockout: 'Locked out',
+  session_started: 'New session',
+  enrolled: 'Enrolled',
+  refresh_reuse_revoked: 'Session ended: token reused',
+  session_revoked: 'Session ended',
+}
+
+const AUTH_FAILURES = ['login_failed', 'passkey_failed', 'totp_failed', 'refresh_reuse_revoked']
+
+/** An event in words ("Signed in"); an unknown one with its underscores as spaces. */
+export function authEventLabel(event) {
+  const kind = String(event?.event ?? '')
+  if (AUTH_EVENT_LABELS[kind]) return AUTH_EVENT_LABELS[kind]
+  const words = kind.replace(/_/g, ' ').trim()
+  return words ? words[0].toUpperCase() + words.slice(1) : 'Sign-in event'
+}
+
+/** An event's tone: 'error' for a failure, 'warn' for a lockout, else ''. */
+export function authEventTone(event) {
+  if (AUTH_FAILURES.includes(event?.event)) return 'error'
+  if (event?.event === 'lockout') return 'warn'
+  return ''
+}
+
+/** status.recent_auth, newest first. */
+export function recentAuth(settings) {
+  const list = Array.isArray(settings?.status?.recent_auth) ? settings.status.recent_auth.filter(e => e && typeof e === 'object') : []
+  const t = e => { const v = Date.parse(String(e.at || '')); return Number.isFinite(v) ? v : -Infinity }
+  return list.map((e, i) => [e, i]).sort((a, b) => t(b[0]) - t(a[0]) || a[1] - b[1]).map(([e]) => e)
+}
+
+/** An event's helper line: "claude-code · 203.0.113.9 · 3 min ago · known device", missing parts left out. */
+export function authEventHelper(event, nowMs = Date.now()) {
+  const parts = [event?.client_id || event?.via, event?.ip, ago(event?.at, nowMs)]
+  if (event?.known_device) parts.push('known device')
+  return parts.filter(Boolean).map(String).join(' · ')
+}
+
+/** The Recent sign-ins row's helper: { text, tone }. */
+export function recentSignInsLine(settings, nowMs = Date.now()) {
+  const failures = Number(settings?.status?.failures_last_hour)
+  if (Number.isFinite(failures) && failures > 0) {
+    return { text: plural(failures, 'failed sign-in', 'failed sign-ins') + ' in the last hour', tone: 'warn' }
+  }
+  const newest = recentAuth(settings)[0]
+  if (!newest) return { text: 'None yet', tone: '' }
+  const when = ago(newest.at, nowMs)
+  return { text: 'Last: ' + authEventLabel(newest) + (when ? ' ' + when : ''), tone: '' }
+}
+
+/** The active session an event names (its session_id prefixes the session's id), else null. */
+export function sessionForEvent(event, sessions) {
+  const sid = String(event?.session_id ?? '').trim().toLowerCase()
+  if (sid.length < 8 || !/^[0-9a-f]+$/.test(sid)) return null
+  return (Array.isArray(sessions) ? sessions : []).find(s => s && String(s.id ?? '').toLowerCase().startsWith(sid)) || null
+}
+
+// ── Session lifetime ─────────────────────────────────────────────────────────
+
+export const SESSION_IDLE_DAYS = [1, 3, 7, 14, 30, 60, 90]
+export const SESSION_MAX_DAYS = [1, 7, 14, 30, 60, 90]
+export const SESSION_IDLE_DEFAULT = 14
+export const SESSION_MAX_DEFAULT = 30
+
+function days(n) {
+  return plural(n, 'day', 'days')
+}
+
+/** The session limits in force: { idle, max } in days, the defaults for nulls. */
+export function sessionLifetime(exposure) {
+  const idle = Number(exposure?.session_idle_days)
+  const max = Number(exposure?.session_max_days)
+  return {
+    idle: exposure?.session_idle_days != null && Number.isFinite(idle) && idle > 0 ? idle : SESSION_IDLE_DEFAULT,
+    max: exposure?.session_max_days != null && Number.isFinite(max) && max > 0 ? max : SESSION_MAX_DEFAULT,
+  }
+}
+
+/** The Session lifetime row's helper. */
+export function sessionLifetimeLine(exposure) {
+  const { idle, max } = sessionLifetime(exposure)
+  return 'Ends after ' + days(idle) + ' unused, or ' + days(max) + ' after sign-in'
+}
+
+/** A picker's choices, with the value in force added when it is not one of them. */
+export function lifetimeChoices(choices, current) {
+  const out = [...choices]
+  const n = Number(current)
+  if (Number.isFinite(n) && n > 0 && !out.includes(n)) out.push(n)
+  return out.sort((a, b) => a - b)
+}
+
+/** The problem with the two limits, '' when fine. */
+export function sessionLifetimeIssue(idle, max) {
+  return Number(idle) > Number(max) ? "The unused limit can't be longer than the lifetime" : ''
+}
+
+/** The PUT /mcp/settings body before the password: only the limits that changed. */
+export function sessionLifetimeChanges(exposure, idle, max) {
+  const now = sessionLifetime(exposure)
+  const out = {}
+  if (Number(idle) !== now.idle) out.session_idle_days = Number(idle)
+  if (Number(max) !== now.max) out.session_max_days = Number(max)
+  return out
+}
+
+// ── Authenticator code fallback ──────────────────────────────────────────────
+
+/** The row's helper: { text, tone }. */
+export function totpFallbackLine(on) {
+  return on
+    ? { text: 'On: a 6-digit code also signs in from the internet', tone: 'warn' }
+    : { text: 'Off: only a passkey signs in on the public address', tone: '' }
+}
+
+/** The password dialog for turning it on or off: { title, description }; live public sign-in pauses either way. */
+export function totpFallbackDialog(turnOn, mode) {
+  const d = turnOn
+    ? { title: 'Turn on authenticator code fallback', description: 'A 6-digit code can then stand in for a passkey on the public address' }
+    : { title: 'Turn off authenticator code fallback', description: 'Only a passkey signs in' }
+  if (mode === 'live') d.description += '. Public sign-in pauses until you confirm again'
+  return d
+}
+
+/** True when an enrolment link may be made only for the signed-in user (the address in force is public). */
+export function enrollOwnOnly(settings) {
+  return exposureOf(settings).in_force === 'public'
 }
 
 // ── Errors ───────────────────────────────────────────────────────────────────

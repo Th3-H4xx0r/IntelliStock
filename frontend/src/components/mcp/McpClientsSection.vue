@@ -1,15 +1,17 @@
 <!-- frontend/src/components/mcp/McpClientsSection.vue
      "Connected apps": every app that can sign in to the MCP server, one row
      each (mark, name, state, last use and sessions), with a switch and a ⋯
-     menu (Show setup steps, Edit, End sessions, Remove). The client id, the
-     redirect URIs and the setup steps live in the app's sheet. "Add app" adds
+     menu (Show setup steps, Edit, End sessions, Remove), and its access tier
+     beside its name. The tier picker (Access), the client id, the redirect
+     URIs and the setup steps live in the app's sheet; raising a tier, or any
+     change to Jarvis's, asks for the password, lowering an app's does not. "Add app" adds
      one by hand. Adding, editing, approving or turning an app on ask for the
      password (McpPasswordDialog); turning one off, ending its sessions and
      removing it ask the page to confirm (emit 'confirm'). Every change answers
      with the whole settings view, handed up as 'changed'; a 409 or 404 asks
      for a re-read ('reload'). Pure logic: utils/mcpSettings.js. -->
 <template>
-  <section aria-labelledby="mcp-apps-title">
+  <section :id="MCP_ROW_IDS.apps" aria-labelledby="mcp-apps-title">
     <div class="mb-4 flex items-end justify-between gap-3">
       <div class="min-w-0">
         <h2 id="mcp-apps-title" class="ui-section-title">Connected apps</h2>
@@ -27,12 +29,15 @@
           <button
             type="button"
             class="min-w-0 flex-1 flex items-center gap-3 rounded-lg px-1 py-1.5 text-left transition-colors duration-150 ease-out hover:bg-white/[0.02] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
-            :aria-label="clientName(c) + ', ' + clientStatusLabel(c) + '. Show details'"
+            :aria-label="clientName(c) + (clientTier(c, settings) ? ', ' + tierLabel(clientTier(c, settings)) : '') + ', ' + clientStatusLabel(c) + '. Show details'"
             @click="openDetail(c)"
           >
             <McpAppLogo :logo="c.logo || ''" :monogram="c.monogram || ''" :name="clientName(c)" />
             <span class="min-w-0 flex-1">
-              <span class="block text-sm text-slate-100 truncate">{{ clientName(c) }}</span>
+              <span class="flex items-center gap-2 min-w-0">
+                <span class="text-sm text-slate-100 truncate">{{ clientName(c) }}</span>
+                <span v-if="clientTier(c, settings)" class="inline-flex items-center h-[18px] px-1.5 rounded-md border border-white/[0.08] text-[11px] leading-none text-slate-400 shrink-0">{{ tierLabel(clientTier(c, settings)) }}</span>
+              </span>
               <span class="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500 min-w-0">
                 <span class="ui-dot" :class="clientDot(c)"></span>
                 <span class="truncate"><span :class="c.status === 'pending' ? 'text-amber-400' : ''">{{ clientStatusLabel(c) }}</span> · {{ clientMeta(c, now) }}</span>
@@ -91,12 +96,42 @@
         <McpAppLogo :logo="detail.logo || ''" :monogram="detail.monogram || ''" :name="clientName(detail)" size="lg" />
       </template>
 
+      <template v-if="detailTier">
+        <h3 :id="uid + '-access'" class="text-sm text-slate-200 mb-3">Access</h3>
+        <div class="space-y-2" role="radiogroup" :aria-labelledby="uid + '-access'">
+          <label
+            v-for="t in TIERS"
+            :key="t"
+            class="block rounded-lg border px-4 py-3 transition-colors duration-150 ease-out"
+            :class="[shownTier === t ? 'border-white/[0.16] bg-raised' : 'border-white/[0.07] hover:bg-white/[0.03]', tierLocked ? 'cursor-default' : 'cursor-pointer']"
+          >
+            <span class="flex items-start gap-3">
+              <input
+                type="radio"
+                :name="uid + '-tier'"
+                :value="t"
+                :checked="shownTier === t"
+                :disabled="tierLocked"
+                class="mt-1 accent-slate-200 shrink-0"
+                @change="chooseTier(t)"
+              />
+              <span class="min-w-0">
+                <span class="block text-sm text-slate-100">{{ TIER_LABELS[t] }}</span>
+                <span class="block text-xs text-slate-500 mt-0.5">{{ TIER_DESCRIPTIONS[t] }}</span>
+              </span>
+            </span>
+          </label>
+        </div>
+        <p v-if="tierFailure" class="ui-help text-loss" role="alert">{{ tierFailure }}</p>
+        <p class="ui-help">{{ TIER_FOOTNOTE }}</p>
+      </template>
+
       <template v-if="detailSteps.length">
-        <h3 class="text-sm text-slate-200 mb-4">Setup</h3>
+        <h3 class="text-sm text-slate-200 mb-4" :class="detailTier ? 'mt-8 pt-6 border-t border-white/[0.06]' : ''">Setup</h3>
         <McpSetupSteps :steps="detailSteps" />
       </template>
 
-      <h3 class="text-sm text-slate-200" :class="detailSteps.length ? 'mt-8 pt-6 border-t border-white/[0.06]' : ''">Details</h3>
+      <h3 class="text-sm text-slate-200" :class="detailSteps.length || detailTier ? 'mt-8 pt-6 border-t border-white/[0.06]' : ''">Details</h3>
       <dl class="mt-3 space-y-3 text-sm">
         <div>
           <dt class="ui-label">Client ID</dt>
@@ -119,83 +154,86 @@
       </template>
     </McpSheet>
 
-    <!-- Password step: add, edit, approve or turn on an app -->
-    <McpPasswordDialog
-      v-if="dialog"
-      :title="dialog.title"
-      :description="dialog.description"
-      :submit-label="dialog.submitLabel"
-      :busy-label="dialog.busyLabel"
-      :busy="dialogBusy"
-      :can-submit="dialogReady"
-      :failure="dialogFailure"
-      @submit="submitDialog"
-      @cancel="closeDialog"
-    >
-      <template v-if="dialog.kind === 'add' || dialog.kind === 'edit'">
-        <div>
-          <label :for="uid + '-name'" class="ui-field-label">Name</label>
-          <input
-            :id="uid + '-name'"
-            v-model="form.name"
-            type="text"
-            autocomplete="off"
-            placeholder="My MCP app"
-            class="ui-input"
-            :class="showIssue('name') ? 'border-loss/50' : ''"
-            :aria-invalid="showIssue('name')"
-            :disabled="dialogBusy"
-            @blur="form.touched = true"
-          />
-          <p v-if="showIssue('name')" class="ui-help text-loss">{{ formIssues.name }}</p>
-        </div>
-        <div v-if="dialog.kind === 'add'">
-          <label :for="uid + '-id'" class="ui-field-label">Client ID</label>
-          <input
-            :id="uid + '-id'"
-            v-model="form.client_id"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="my-app"
-            class="ui-input font-mono"
-            :class="showIssue('client_id') ? 'border-loss/50' : ''"
-            :aria-invalid="showIssue('client_id')"
-            :disabled="dialogBusy"
-            @blur="form.touched = true"
-          />
-          <p v-if="showIssue('client_id')" class="ui-help text-loss">{{ formIssues.client_id }}</p>
-          <p v-else class="ui-help">Enter the same ID in the app</p>
-        </div>
-        <div>
-          <label :for="uid + '-uris'" class="ui-field-label">Redirect URIs</label>
-          <textarea
-            :id="uid + '-uris'"
-            v-model="form.redirect_uris"
-            rows="3"
-            spellcheck="false"
-            placeholder="http://127.0.0.1:8765/callback"
-            class="ui-input font-mono text-xs"
-            :class="showIssue('redirect_uris') ? 'border-loss/50' : ''"
-            :aria-invalid="showIssue('redirect_uris')"
-            :disabled="dialogBusy"
-            @blur="form.touched = true"
-          ></textarea>
-          <p v-if="showIssue('redirect_uris')" class="ui-help text-loss">{{ formIssues.redirect_uris }}</p>
-          <p v-else class="ui-help">One per line, up to {{ REDIRECT_URIS_MAX }}. Local addresses match on any port</p>
-        </div>
-      </template>
-    </McpPasswordDialog>
+    <!-- Password step: add, edit, approve or turn on an app, or raise its access.
+         On <body>, above the app's sheet. -->
+    <Teleport v-if="dialog" to="body">
+      <McpPasswordDialog
+        :title="dialog.title"
+        :description="dialog.description"
+        :submit-label="dialog.submitLabel"
+        :busy-label="dialog.busyLabel"
+        :busy="dialogBusy"
+        :can-submit="dialogReady"
+        :failure="dialogFailure"
+        @submit="submitDialog"
+        @cancel="closeDialog"
+      >
+        <template v-if="dialog.kind === 'add' || dialog.kind === 'edit'">
+          <div>
+            <label :for="uid + '-name'" class="ui-field-label">Name</label>
+            <input
+              :id="uid + '-name'"
+              v-model="form.name"
+              type="text"
+              autocomplete="off"
+              placeholder="My MCP app"
+              class="ui-input"
+              :class="showIssue('name') ? 'border-loss/50' : ''"
+              :aria-invalid="showIssue('name')"
+              :disabled="dialogBusy"
+              @blur="form.touched = true"
+            />
+            <p v-if="showIssue('name')" class="ui-help text-loss">{{ formIssues.name }}</p>
+          </div>
+          <div v-if="dialog.kind === 'add'">
+            <label :for="uid + '-id'" class="ui-field-label">Client ID</label>
+            <input
+              :id="uid + '-id'"
+              v-model="form.client_id"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="my-app"
+              class="ui-input font-mono"
+              :class="showIssue('client_id') ? 'border-loss/50' : ''"
+              :aria-invalid="showIssue('client_id')"
+              :disabled="dialogBusy"
+              @blur="form.touched = true"
+            />
+            <p v-if="showIssue('client_id')" class="ui-help text-loss">{{ formIssues.client_id }}</p>
+            <p v-else class="ui-help">Enter the same ID in the app</p>
+          </div>
+          <div>
+            <label :for="uid + '-uris'" class="ui-field-label">Redirect URIs</label>
+            <textarea
+              :id="uid + '-uris'"
+              v-model="form.redirect_uris"
+              rows="3"
+              spellcheck="false"
+              placeholder="http://127.0.0.1:8765/callback"
+              class="ui-input font-mono text-xs"
+              :class="showIssue('redirect_uris') ? 'border-loss/50' : ''"
+              :aria-invalid="showIssue('redirect_uris')"
+              :disabled="dialogBusy"
+              @blur="form.touched = true"
+            ></textarea>
+            <p v-if="showIssue('redirect_uris')" class="ui-help text-loss">{{ formIssues.redirect_uris }}</p>
+            <p v-else class="ui-help">One per line, up to {{ REDIRECT_URIS_MAX }}. Local addresses match on any port</p>
+          </div>
+        </template>
+      </McpPasswordDialog>
+    </Teleport>
   </section>
 </template>
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
-import { createMcpClient, deleteMcpClient, revokeMcpSessions, updateMcpClient } from '../../composables/useMcpSettingsApi.js'
+import { createMcpClient, deleteMcpClient, putMcpSettings, revokeMcpSessions, updateMcpClient } from '../../composables/useMcpSettingsApi.js'
 import {
-  REDIRECT_URIS_MAX, apiFailure, clientChanges, clientDot, clientDraft, clientIssues, clientList, clientMeta,
-  clientName, clientNeedsPassword, clientOffBody, clientOnBody, clientOnLabel, clientRevokeBody,
-  clientStatusLabel, failureText, fmtWhen, hasIssues, isConflict, newClientBody, presetForClient, presetList, setupSteps,
+  MCP_ROW_IDS, REDIRECT_URIS_MAX, TIERS, TIER_DESCRIPTIONS, TIER_FOOTNOTE, TIER_LABELS, apiFailure, clientChanges, clientDot,
+  clientDraft, clientIssues, clientList, clientMeta, clientName, clientNeedsPassword, clientOffBody, clientOnBody,
+  clientOnLabel, clientRevokeBody, clientStatusLabel, clientTier, failureText, fmtWhen, hasIssues, isConflict,
+  newClientBody, presetForClient, presetList, setupSteps, tierChange, tierDialog, tierLabel,
 } from '../../utils/mcpSettings.js'
 import McpAppLogo from './McpAppLogo.vue'
 import McpPasswordDialog from './McpPasswordDialog.vue'
@@ -265,6 +303,46 @@ const detailSteps = computed(() => {
 
 function openDetail(client) {
   detailId.value = client.client_id
+  pendingTier.value = ''
+  tierFailure.value = ''
+}
+
+// ── Access tier ──────────────────────────────────────────────────────────────
+// The picked tier shows at once; it falls back to the saved one when the
+// password step is cancelled or the change fails.
+const detailTier = computed(() => (detail.value ? clientTier(detail.value, props.settings) : ''))
+const pendingTier = ref('')
+const tierBusy = ref(false)
+const tierFailure = ref('')
+const shownTier = computed(() => pendingTier.value || detailTier.value)
+const tierLocked = computed(() => tierBusy.value || busy.value || !!dialog.value)
+
+async function chooseTier(tier) {
+  const c = detail.value
+  if (!c || tierLocked.value) return
+  tierFailure.value = ''
+  const change = tierChange(c, props.settings, tier)
+  if (!change) {
+    pendingTier.value = ''
+    return
+  }
+  pendingTier.value = tier
+  if (change.needsPassword) {
+    openDialog({
+      kind: 'tier',
+      clientId: c.client_id,
+      jarvis: change.jarvis,
+      tier,
+      ...tierDialog(c, tier),
+      submitLabel: 'Save',
+      busyLabel: 'Saving…',
+    })
+    return
+  }
+  tierBusy.value = true
+  tierFailure.value = finish(await updateMcpClient(c.client_id, change.body), "Couldn't change the access")
+  tierBusy.value = false
+  pendingTier.value = ''
 }
 
 function editFromDetail() {
@@ -274,7 +352,7 @@ function editFromDetail() {
 }
 
 // ── Password dialog ──────────────────────────────────────────────────────────
-// { kind: 'add' | 'edit' | 'on', clientId?, title, description, submitLabel, busyLabel }
+// { kind: 'add' | 'edit' | 'on' | 'tier', clientId?, jarvis?, tier?, title, description, submitLabel, busyLabel }
 const dialog = ref(null)
 const dialogBusy = ref(false)
 const dialogFailure = ref(null)
@@ -305,6 +383,7 @@ function openDialog(d) {
 
 function closeDialog() {
   if (dialogBusy.value) return
+  if (dialog.value?.kind === 'tier') pendingTier.value = ''
   dialog.value = null
   dialogFailure.value = null
 }
@@ -328,9 +407,15 @@ async function submitDialog(password) {
     res = await updateMcpClient(d.clientId, { ...changes, password })
   } else if (d.kind === 'on') {
     res = await updateMcpClient(d.clientId, clientOnBody(password))
+  } else if (d.kind === 'tier') {
+    // Jarvis's tier is a server setting; any other app's is on its entry.
+    res = d.jarvis
+      ? await putMcpSettings({ jarvis_tier: d.tier, password })
+      : await updateMcpClient(d.clientId, { tier: d.tier, password })
   }
   dialogBusy.value = false
   if (res?.ok) {
+    if (d.kind === 'tier') pendingTier.value = ''
     dialog.value = null
     if (res.body) emit('changed', res.body)
     else emit('reload')

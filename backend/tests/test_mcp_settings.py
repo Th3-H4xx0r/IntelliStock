@@ -564,8 +564,8 @@ def test_denied_path_matching():
 
 def test_every_settings_route_is_class_never_and_out_of_the_mcp_schema():
     routes = [r for r in main.app.routes if getattr(r, "path", "").startswith(("/mcp/settings", SYNC))]
-    assert len(routes) == 12     # 6, the client registry's POST, PUT and DELETE, the presets, public-exposure
-    #                              confirm and withdraw
+    assert len(routes) == 13     # 6, the client registry's POST, PUT and DELETE, the presets, public-exposure
+    #                              confirm and withdraw, the proxy guides
     assert all(r.openapi_extra["x-mcp"]["class"] == "never" for r in routes)
     paths = build_internal_openapi(main.app)["paths"]
     assert not [path for path in paths if "settings" in path and path.startswith("/mcp")]

@@ -479,3 +479,69 @@ def test_without_an_approval_device_the_link_needs_an_existing_factor(api, human
     assert res.status_code == 201 and res.json()["approval_id"] is None
     (enroll,) = _commands(store, "enroll")
     assert "approval" not in enroll["args"] and store.run(APPROVALS_TABLE) == []
+
+
+# -- what the apps show for going public (the settings screens) ---------------------------------------
+
+
+def test_the_view_says_why_public_sign_in_paused(api, human, store):
+    _ready_setup(store, public_confirmed_for=PUBLIC, public_confirmed_at="x", public_confirmed_by="pwuser")
+    assert api.get(SETTINGS, headers=human).json()["exposure"]["withdrawn"] is None
+    res = api.put(SETTINGS, json={"trusted_proxies": ["10.0.0.0/8"], "client_ip_header": "x-forwarded-for",
+                                  "session_idle_days": 7, "password": PASSWORD}, headers=human)
+    withdrawn = res.json()["exposure"]["withdrawn"]
+    assert withdrawn["reason"] == "settings_changed" and isinstance(withdrawn["at"], str)
+    assert withdrawn["fields"] == ["trusted_proxies", "client_ip_header"]
+    # A later change that is not a reconfirm field keeps the reason the banner shows.
+    api.put(SETTINGS, json={"chatbot_approval_ttl_min": 30}, headers=human)
+    assert api.get(SETTINGS, headers=human).json()["exposure"]["withdrawn"]["reason"] == "settings_changed"
+    _report(store, exposure={"exposure": "public", "public_confirmed": False, "policy_received": True,
+                             "trusted_proxies": ["10.0.0.0/8"], "client_ip_header": "x-forwarded-for"})
+    res = api.post(CONFIRM, json={"password": PASSWORD}, headers=human)
+    assert res.status_code == 200, res.text
+    assert res.json()["exposure"]["withdrawn"] is None and mcp_settings.read_stored()["public_withdrawn"] is None
+    stopped = api.post(WITHDRAW, headers=human).json()["exposure"]["withdrawn"]
+    assert stopped["reason"] == "stopped" and stopped["fields"] == []
+    # Never from a PUT body.
+    res = api.put(SETTINGS, json={"public_withdrawn": None, "password": PASSWORD}, headers=human)
+    assert res.status_code == 400 and "public_withdrawn" in res.json()["detail"]
+
+
+def test_a_funnel_address_declared_public_reaches_cloud_apps(api, human, store):
+    _save(store, enabled=True, public_base=TAILNET, jarvis_callback_port=33418)
+    view = api.get(SETTINGS, headers=human).json()
+    cloud = {item["key"]: item for item in view["client_presets"]}["claude-ai"]
+    assert view["public_reach"] == "private" and cloud["available"] is False
+    assert "public address" in cloud["unavailable_reason"]
+    _save(store, exposure="public")                          # tailscale funnel: declared public
+    view = api.get(SETTINGS, headers=human).json()
+    cloud = {item["key"]: item for item in view["client_presets"]}["claude-ai"]
+    assert view["public_reach"] == "public" and cloud["available"] is True
+    assert view["exposure"]["in_force"] == "public"
+    presets = api.get("/mcp/settings/client-presets", headers=human).json()
+    assert presets["public_reach"] == "public"
+    assert {item["key"]: item for item in presets["presets"]}["chatgpt"]["available"] is True
+    # A public host name reaches the cloud before the operator confirms it: the note clears with the address.
+    _save(store, exposure=None, public_base=PUBLIC)
+    assert api.get(SETTINGS, headers=human).json()["public_reach"] == "public"
+
+
+def test_proxy_guides_fill_in_the_host_and_the_values_to_save(api, human, store):
+    res = api.get("/mcp/settings/proxy-guides", params={"public_base": "https://intellistock-mcp.example.net"},
+                  headers=human)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    guides = {item["key"]: item for item in body["guides"]}
+    assert [item["key"] for item in body["guides"]] == ["cloudflare", "caddy", "nginx", "traefik", "tailscale_funnel"]
+    assert body["host"] == "intellistock-mcp.example.net" and guides["cloudflare"]["recommended"] is True
+    assert any("route dns intellistock-mcp intellistock-mcp.example.net" in (step["code"] or "")
+               for step in guides["cloudflare"]["steps"])
+    assert guides["nginx"]["client_ip_header"] == "x-real-ip" and guides["caddy"]["client_ip_header"] == "x-forwarded-for"
+    assert guides["tailscale_funnel"]["exposure"] == "public" and guides["traefik"]["trusted_proxies"] == []
+    # Without an address in the query, the saved one.
+    _save(store, public_base=PUBLIC)
+    assert api.get("/mcp/settings/proxy-guides", headers=human).json()["host"] == "mcp.example.net"
+    for bad in ("http://mcp.example.net", "https://MCP.example.net", "https://mcp.example.net/", "nope"):
+        res = api.get("/mcp/settings/proxy-guides", params={"public_base": bad}, headers=human)
+        assert res.status_code == 400, bad
+    assert api.get("/mcp/settings/proxy-guides").status_code == 401

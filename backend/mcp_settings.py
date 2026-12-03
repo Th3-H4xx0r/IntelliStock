@@ -91,9 +91,14 @@ POLICY_FIELDS = ("exposure", "trusted_proxies", "client_ip_header", "totp_fallba
 CONFIRM_FIELDS = ("public_confirmed_for", "public_confirmed_at", "public_confirmed_by")
 # A change to one of these withdraws the confirmation: the operator confirms an address with its proxies.
 RECONFIRM_FIELDS = ("public_base", "exposure", "trusted_proxies", "client_ip_header", "totp_fallback")
+# Why public sign-in last stopped, for the apps' banner: {"at", "reason", "fields"}, reason "settings_changed" (a
+# RECONFIRM_FIELDS change withdrew the confirmation; fields names them) or "stopped" (the operator withdrew it).
+# Written only by plan_update, confirm_public and clear_public_confirmation, never from a PUT body.
+WITHDRAWN_FIELD = "public_withdrawn"
+WITHDRAWN_REASONS = ("settings_changed", "stopped")
 STORED_FIELDS = (("enabled",) + SIGNIN_FIELDS + ("chatbot_approval_ttl_min", "dcr_enabled") + POLICY_FIELDS
-                 + CONFIRM_FIELDS)
-BODY_FIELDS = tuple(name for name in STORED_FIELDS if name not in CONFIRM_FIELDS)
+                 + CONFIRM_FIELDS + (WITHDRAWN_FIELD,))
+BODY_FIELDS = tuple(name for name in STORED_FIELDS if name not in CONFIRM_FIELDS and name != WITHDRAWN_FIELD)
 CLIENT_IP_HEADER_CHOICES = signin.CLIENT_IP_HEADERS + ("none",)   # "none": nothing in front; the socket peer
 # Effective values whose change means a different sign-in server.
 _SIGNIN_EFFECTIVE = ("public_base", "rp_id", "jarvis_client_id", "jarvis_redirect_uri", "extra_allowed_hosts")
@@ -171,6 +176,8 @@ class Effective:
     # The public-exposure values saved in the app (POLICY_FIELDS), only those saved.
     policy: dict = field(default_factory=dict, compare=False)
     public_confirmed_for: str | None = None
+    # The exposure the operator declared (app value, else MCP_EXPOSURE): "auto", "public", "private" or None.
+    declared_exposure: str | None = field(default=None, compare=False)
 
     @property
     def public_confirmed(self) -> bool:
@@ -294,7 +301,8 @@ def effective(stored: Mapping, env: Mapping[str, str] | None = None) -> Effectiv
     return Effective(enabled=enabled, public_base=public_base, rp_id=rp_id, jarvis_client_id=client_id,
                      jarvis_callback_port=port, jarvis_redirect_uri=redirect_uri, extra_allowed_hosts=extra_hosts,
                      chatbot_approval_ttl_min=ttl, dcr_enabled=dcr_enabled, sources=sources, exposure=exposure,
-                     policy=policy, public_confirmed_for=_stored_text(stored, "public_confirmed_for"))
+                     policy=policy, public_confirmed_for=_stored_text(stored, "public_confirmed_for"),
+                     declared_exposure=declared if declared in signin.EXPOSURES else None)
 
 
 def _stored_policy(stored: Mapping) -> dict:
@@ -702,6 +710,8 @@ def plan_update(stored: Mapping, body: Mapping, env: Mapping[str, str] | None = 
     if any(name in RECONFIRM_FIELDS for name in changed) and new_stored.get("public_confirmed_for"):
         # The confirmation named an address with its proxies; public sign-in pauses until it is given again.
         new_stored.update({name: None for name in CONFIRM_FIELDS})
+        new_stored[WITHDRAWN_FIELD] = {"at": iso_utc(utc_now()), "reason": "settings_changed",
+                                       "fields": [name for name in changed if name in RECONFIRM_FIELDS]}
         changed += ("public_confirmed_for",)
     rev = stored.get("rev") if isinstance(stored.get("rev"), str) else None
     return Plan(stored=new_stored, before=before, after=after, needs_password=needs_password, changed=changed,
@@ -1090,7 +1100,7 @@ def client_views(clients: Sequence[Mapping], eff: Effective, status: Mapping, *,
               "status": "approved", "origin": "builtin", "builtin": True, "loopback_any_port": False,
               "preset": "jarvis", "created_at": None, "created_by": None, "approved_at": None, "approved_by": None}
     mcp_url = f"{eff.public_base}/mcp" if eff.public_base else None
-    reach = presets.address_reach(eff.public_base)
+    reach = public_reach(eff)
     out = []
     for item in ([] if migrated else [jarvis]) + list(clients):
         uris = list(item.get("redirect_uris") or [])
@@ -1475,7 +1485,7 @@ def confirm_public(stored: Mapping, readiness: Mapping, *, user: Mapping,
         raise SettingsInvalid([NOT_READY_DETAIL])
     plan = _confirmation_plan(stored, {"public_confirmed_for": eff.public_base,
                                        "public_confirmed_at": iso_utc(utc_now()),
-                                       "public_confirmed_by": user.get("username")}, env)
+                                       "public_confirmed_by": user.get("username"), WITHDRAWN_FIELD: None}, env)
     save(plan, user=user)
     return plan.after
 
@@ -1484,8 +1494,25 @@ def clear_public_confirmation(stored: Mapping, *, user: Mapping, env: Mapping[st
     """Withdraw the confirmation (public sign-in stops within one sync); False when there was none."""
     if not _stored_text(stored, "public_confirmed_for"):
         return False
-    save(_confirmation_plan(stored, {name: None for name in CONFIRM_FIELDS}, env), user=user)
+    stopped = {"at": iso_utc(utc_now()), "reason": "stopped", "fields": []}
+    save(_confirmation_plan(stored, {**{name: None for name in CONFIRM_FIELDS}, WITHDRAWN_FIELD: stopped}, env),
+         user=user)
     return True
+
+
+def withdrawn_view(stored: Mapping, eff: Effective) -> dict | None:
+    """Why public sign-in last stopped ({"at", "reason", "fields"}), while it is not confirmed; else None."""
+    value = stored.get(WITHDRAWN_FIELD)
+    if eff.public_confirmed or not isinstance(value, Mapping) or value.get("reason") not in WITHDRAWN_REASONS:
+        return None
+    fields = value.get("fields") if isinstance(value.get("fields"), list) else []
+    return {"at": value.get("at") if isinstance(value.get("at"), str) else None, "reason": value["reason"],
+            "fields": [name for name in fields if name in RECONFIRM_FIELDS]}
+
+
+def public_reach(eff: Effective) -> str | None:
+    """Who can reach the public address: presets.address_reach, with an address declared public (Funnel) public."""
+    return presets.address_reach(eff.public_base, declared=eff.declared_exposure)
 
 
 def read_status() -> dict:
@@ -1560,7 +1587,7 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
     return {
         "enabled": eff.enabled,
         "public_base": eff.public_base,
-        "public_reach": presets.address_reach(eff.public_base),
+        "public_reach": public_reach(eff),
         "rp_id": eff.rp_id,
         # Deprecated: the legacy built-in client's settings, kept for app builds that still read them. That client
         # is now an entry of "clients" (registry_migrated), and these can no longer be changed.
@@ -1574,7 +1601,7 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
         "mcp_url": mcp_url,
         "clients": clients,
         "client_presets": presets.views(registry, public_base=eff.public_base, mcp_url=mcp_url,
-                                        dcr_enabled=eff.dcr_enabled),
+                                        dcr_enabled=eff.dcr_enabled, reach=public_reach(eff)),
         "exposure": {
             "in_force": readiness["exposure"],
             "declared": eff.policy.get("exposure", "auto"),
@@ -1588,6 +1615,7 @@ def view(*, schema_hash: str | None = None, env: Mapping[str, str] | None = None
             "public_confirmed_at": stored.get("public_confirmed_at") if eff.public_confirmed else None,
             "public_confirmed_by": stored.get("public_confirmed_by") if eff.public_confirmed else None,
             "container": status.get("exposure") if reachable else None,
+            "withdrawn": withdrawn_view(stored, eff),
         },
         "public_readiness": readiness,
         "sources": dict(eff.sources),

@@ -62,6 +62,60 @@ nonisolated func moneyStateTone(_ state: String) -> DSStatusTone {
     }
 }
 
+/// How a request reads in the list and on its page. An agent's request
+/// shows the server's summary, "METHOD /path", what is at stake and its
+/// parameters; the operator's own enrolment approval reads as what it is
+/// (a new passkey for an account), never as a trade, and never shows the
+/// link's token hash.
+nonisolated struct ApprovalCopy: Hashable, Sendable {
+    let title: String
+    /// Under the title in the list.
+    let line: String
+    /// A paragraph under the title on the request's page.
+    let explanation: String?
+    /// The request page's Action row.
+    let action: String
+    /// The account it is for (enrolment only).
+    let account: String?
+    /// Live money / can't be undone, and the From row.
+    let showsMoneyState: Bool
+    /// The Query, Body and Result sections.
+    let showsParameters: Bool
+    let confirmTitle: String
+    let confirmBody: String
+}
+
+nonisolated func approvalCopy(_ a: McpApproval) -> ApprovalCopy {
+    if a.isEnrollment {
+        let name = a.enrollmentUsername.map(approvalVisibleText)
+        return ApprovalCopy(
+            title: "Allow a new MCP sign-in?",
+            line: name.map { "A passkey for \($0)" } ?? "A new passkey",
+            explanation: "Approve only if you just created an enrolment link for \(name ?? "this account"). "
+                + "It lets that link enrol a new passkey",
+            action: "Enrol a passkey",
+            account: name,
+            showsMoneyState: false,
+            showsParameters: false,
+            confirmTitle: "Allow a new MCP sign-in?",
+            confirmBody: "The enrolment link for \(name ?? "this account") can then enrol a new passkey. "
+                + "It takes effect as soon as you confirm with Face ID."
+        )
+    }
+    let request = approvalVisibleText("\(a.method) \(a.path)")
+    return ApprovalCopy(
+        title: a.summary,
+        line: request,
+        explanation: nil,
+        action: request,
+        account: nil,
+        showsMoneyState: true,
+        showsParameters: true,
+        confirmTitle: "Approve this request?",
+        confirmBody: "\(a.summary)\n\(moneyStateLabel(a.moneyState)). It runs as soon as you confirm with Face ID."
+    )
+}
+
 /// "Expires in m:ss" while time is left (never "0:00"), then "Expired".
 nonisolated func expiryLabel(remaining: TimeInterval) -> String {
     remaining <= 0 ? "Expired" : "Expires in " + approvalCountdown(remaining)

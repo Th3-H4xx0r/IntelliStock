@@ -6,7 +6,8 @@
      app, then shows its setup steps with this server's address and client id.
      A connected app, or one added by hand ("Other app"), goes straight to the
      steps. An app this server can't serve yet (one that connects from the
-     cloud while the public address is private) says why. -->
+     cloud while the public address is private) says why; while the public
+     address waits for confirmation its card says so. -->
 <template>
   <section aria-labelledby="mcp-connect-title">
     <div class="mb-4">
@@ -27,7 +28,7 @@
             <span class="block text-sm text-slate-100 truncate">{{ p.name }}</span>
             <span class="mt-0.5 flex items-center gap-1.5 text-xs min-w-0" :class="p.connected ? 'text-slate-300' : 'text-slate-500'">
               <span v-if="p.connected" class="ui-dot ui-dot-live"></span>
-              <span class="truncate">{{ presetBadge(p) || p.summary }}</span>
+              <span class="truncate">{{ presetBadge(p, settings) || p.summary }}</span>
             </span>
           </span>
           <span class="material-symbols-outlined text-[18px] text-slate-600 transition-colors duration-150 ease-out group-hover:text-slate-400" aria-hidden="true">chevron_right</span>
@@ -116,7 +117,7 @@ const busy = ref(false)
 const failure = ref(null)
 
 function cardLabel(p) {
-  const state = presetBadge(p)
+  const state = presetBadge(p, props.settings)
   return p.name + (state ? ', ' + state.toLowerCase() : '') + '. Show setup steps'
 }
 

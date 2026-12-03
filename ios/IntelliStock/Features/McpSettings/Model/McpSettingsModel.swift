@@ -20,8 +20,26 @@ nonisolated enum McpPrompt: Hashable, Sendable, Identifiable {
     case enableClient(McpClient)
     /// Letting apps register themselves.
     case allowRegistration
+    /// The Proxy step's save: the address, proxies, header and exposure.
+    case publicAccess(McpSettingsChange)
+    /// Raising an app's access tier (and every change to Jarvis's).
+    case setTier(McpClient, McpTier)
+    /// The session limits: two pickers, then the password.
+    case sessionLifetime
+    /// Turning the authenticator code fallback on or off; `live`: public
+    /// sign-in is open, so it pauses until confirmed again.
+    case totpFallback(on: Bool, live: Bool)
 
     var id: Self { self }
+}
+
+/// How a public sign-in confirmation ended.
+nonisolated enum McpConfirmOutcome: Hashable, Sendable {
+    case confirmed
+    /// 409: the address is private or a blocker fails; the server's words.
+    /// The settings have been read again.
+    case notReady(String)
+    case failed(McpFailure)
 }
 
 /// Settings › MCP server: the on/off switch, the platform cards, the
@@ -56,6 +74,8 @@ final class McpSettingsModel {
     var formFailure: McpFailure?
     /// Reading again after an action.
     private(set) var following = false
+    /// Re-check is reading the settings.
+    private(set) var checking = false
 
     let devices: ApprovalDevicesModel
 
@@ -171,7 +191,7 @@ final class McpSettingsModel {
 
     /// A 409 means the settings changed elsewhere since they were read: the
     /// failure shows the server's detail and the settings are read again.
-    private func send(_ change: McpSettingsChange, password: String?) async -> McpFailure? {
+    private func send(_ change: McpSettingsChange, password: String?, followUp: McpFollowUp = .settings) async -> McpFailure? {
         guard !saving else { return McpFailure(message: "Another change is still saving. Try again in a moment.") }
         saving = true
         defer { saving = false }
@@ -179,7 +199,7 @@ final class McpSettingsModel {
             let value = try await repository().update(change, password: password)
             adopt(value, saved: change)
             formFailure = nil
-            startFollowUp(.settings)
+            startFollowUp(followUp, rounds: followUp == .readiness ? Self.readinessRounds : Self.followUpRounds)
             return nil
         } catch {
             if (error as? ApiError)?.statusCode == 409 { await refresh() }
@@ -313,6 +333,107 @@ final class McpSettingsModel {
         await save(McpSettingsChange(dcrEnabled: on), password: password)
     }
 
+    // MARK: Public access
+
+    /// Re-reads every 2 s for up to 14 s after the Proxy step saves.
+    static let readinessRounds = 7
+
+    /// Saves the Proxy step with the password, then reads again until the
+    /// readiness blockers pass (or 14 s). Nil when it worked.
+    func savePublicAccess(_ change: McpSettingsChange, password: String) async -> McpFailure? {
+        if change.isEmpty { return nil }
+        return await send(change, password: password, followUp: .readiness)
+    }
+
+    /// The proxy guides for `publicBase` (the saved address when nil).
+    func proxyGuides(for publicBase: String?) async -> Result<McpProxyGuides, McpFailure> {
+        do {
+            return .success(try await repository().proxyGuides(publicBase: publicBase))
+        } catch {
+            return .failure(McpFailure(error))
+        }
+    }
+
+    /// Re-check: one read, with `checking` set meanwhile.
+    func recheck() async {
+        guard !checking else { return }
+        checking = true
+        defer { checking = false }
+        await refresh()
+    }
+
+    /// Allows public sign-in with the password. A 409 reads the settings
+    /// again, so the readiness list shows what the server found.
+    func confirmPublic(password: String) async -> McpConfirmOutcome {
+        guard !saving else { return .failed(McpFailure(message: "Another change is still saving. Try again in a moment.")) }
+        saving = true
+        defer { saving = false }
+        do {
+            adopt(try await repository().confirmPublic(password: password))
+            startFollowUp(.settings)
+            return .confirmed
+        } catch {
+            if let api = error as? ApiError, api.statusCode == 409 {
+                await refresh()
+                return .notReady(api.message)
+            }
+            return .failed(McpFailure(error))
+        }
+    }
+
+    /// Stops public sign-in; no password. Throws the failure.
+    func withdrawPublic() async throws {
+        guard !saving else { throw McpFailure(message: "Another change is still saving. Try again in a moment.") }
+        saving = true
+        defer { saving = false }
+        do {
+            adopt(try await repository().withdrawPublic())
+            startFollowUp(.settings)
+        } catch {
+            throw McpFailure(error)
+        }
+    }
+
+    /// Moving `client` to `tier` needs the password: raising a registry
+    /// app's, and any change to Jarvis's.
+    func tierNeedsPassword(_ client: McpClient, _ tier: McpTier) -> Bool {
+        guard let s = settings.value else { return true }
+        if s.isJarvis(client) { return true }
+        return tier.raises(from: s.tier(of: client))
+    }
+
+    /// Sets an app's access tier. Jarvis's goes through the settings
+    /// (`jarvis_tier`, always with the password); lowering another app's
+    /// sends no password. Nil when it worked.
+    func setTier(_ client: McpClient, _ tier: McpTier, password: String?) async -> McpFailure? {
+        guard let s = settings.value else { return McpFailure(message: "The settings haven't loaded yet.") }
+        if s.tier(of: client) == tier { return nil }
+        let needsPassword = tierNeedsPassword(client, tier)
+        if needsPassword, password?.isEmpty ?? true { return McpFailure(passwordMessage: "Enter your password.") }
+        if s.isJarvis(client) {
+            return await send(McpSettingsChange(jarvisTier: tier), password: password)
+        }
+        let secret = needsPassword ? password : nil
+        return await changeClient(client.clientId) {
+            try await $0.updateClient(client.clientId, McpClientChange(tier: tier), password: secret)
+        }
+    }
+
+    /// Saves the session limits with the password. Nil when it worked.
+    func saveSessionLifetime(idle: Int, max: Int, password: String) async -> McpFailure? {
+        guard let exposure = settings.value?.exposure else { return McpFailure(message: "This server can't change session limits.") }
+        switch mcpSessionLifetimeChange(exposure, idle: idle, max: max) {
+        case .failure(let failure): return failure
+        case .success(let change) where change.isEmpty: return nil
+        case .success(let change): return await send(change, password: password)
+        }
+    }
+
+    /// Turns the authenticator code fallback on or off, with the password. Nil when it worked.
+    func setTotpFallback(_ on: Bool, password: String) async -> McpFailure? {
+        await send(McpSettingsChange(totpFallback: on), password: password)
+    }
+
     /// Runs one client request and shows the settings it answers with. A 409
     /// means the clients changed elsewhere: the settings are read again.
     private func changeClient(_ key: String, _ body: (any McpSettingsSource) async throws -> McpSettings) async -> McpFailure? {
@@ -335,12 +456,12 @@ final class McpSettingsModel {
 
     /// Reads the settings every `followUpInterval`, up to `followUpRounds`
     /// times, until `target` is settled.
-    func startFollowUp(_ target: McpFollowUp) {
+    func startFollowUp(_ target: McpFollowUp, rounds: Int = McpSettingsModel.followUpRounds) {
         followTask?.cancel()
         following = true
         let sleep = sleep
         followTask = Task { [weak self] in
-            for _ in 1...Self.followUpRounds {
+            for _ in 1...max(rounds, 1) {
                 do { try await sleep(Self.followUpInterval) } catch { return }
                 guard let self, !Task.isCancelled else { return }
                 await self.refresh()
@@ -481,9 +602,15 @@ nonisolated func mcpSessionSubtitle(_ session: McpSession, now: Date) -> String 
     return parts.joined(separator: " · ")
 }
 
-/// A lockout's title: the user, or "Every user" for the global one.
+/// A lockout's title: the user, "Address 203.0.113.7", "Network 203.0.113.0/24",
+/// or "Every user" for the global one.
 nonisolated func mcpLockoutTitle(_ lockout: McpLockout) -> String {
-    lockout.isGlobal ? "Every user" : (lockout.username ?? "Unknown user")
+    switch lockout.scope {
+    case "global": "Every user"
+    case "ip": "Address \(lockout.address ?? "unknown")"
+    case "net": "Network \(lockout.address ?? "unknown")"
+    default: lockout.username ?? "Unknown user"
+    }
 }
 
 /// A connected app's state word and dot: "Waiting for approval", "On" or "Off".
@@ -524,6 +651,16 @@ nonisolated func mcpPresetStatus(_ preset: McpClientPreset) -> (label: String, t
     if preset.connected { return ("Connected", .positive) }
     if !preset.available { return (preset.needsPublic ? "Needs a public address" : "Needs an address", nil) }
     return ("Set up", nil)
+}
+
+/// The same, on this server: a cloud app on a public address whose sign-in
+/// the operator hasn't confirmed reads "Public sign-in not confirmed".
+nonisolated func mcpPresetStatus(_ preset: McpClientPreset, in s: McpSettings) -> (label: String, tone: DSStatusTone?) {
+    if preset.needsPublic, preset.available, !preset.connected,
+       let exposure = s.exposure, exposure.isPublic, !exposure.publicConfirmed {
+        return ("Public sign-in not confirmed", .warn)
+    }
+    return mcpPresetStatus(preset)
 }
 
 /// The chatbot approval expiry in words: "Never", "15 min", "1 h", "1 day".

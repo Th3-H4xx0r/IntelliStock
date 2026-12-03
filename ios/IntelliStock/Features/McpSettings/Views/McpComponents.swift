@@ -300,3 +300,152 @@ struct McpAppSheetFrame<Content: View, Footer: View>: View {
         }
     }
 }
+
+
+/// A choice among a few (an access tier, a reverse proxy): a radio mark, a
+/// title with an optional quiet badge ("Recommended"), and one line under it.
+struct McpRadioRow: View {
+    let title: String
+    var badge: String?
+    var detail: String?
+    let selected: Bool
+    var disabled = false
+    let action: () -> Void
+
+    init(_ title: String, badge: String? = nil, detail: String? = nil, selected: Bool, disabled: Bool = false,
+         action: @escaping () -> Void) {
+        self.title = title
+        self.badge = badge
+        self.detail = detail
+        self.selected = selected
+        self.disabled = disabled
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: 17))
+                    .foregroundStyle(selected ? DS.Text.primary : DS.Text.faint)
+                    .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(verbatim: title)
+                            .font(DS.Font.body)
+                            .foregroundStyle(DS.Text.primary)
+                        if let badge {
+                            Text(badge)
+                                .font(DS.Font.caption)
+                                .foregroundStyle(DS.Text.secondary)
+                        }
+                    }
+                    if let detail, !detail.isEmpty {
+                        Text(verbatim: detail)
+                            .font(DS.Font.caption)
+                            .foregroundStyle(DS.Text.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled && !selected ? 0.6 : 1)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+/// Radio rows on one outlined block, hairlines between them.
+struct McpChoiceGroup<Content: View>: View {
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            Group(subviews: content) { rows in
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    if index > 0 { DSDivider() }
+                    row
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .background(DS.Surface.page, in: shape)
+        .overlay { shape.strokeBorder(DS.Line.input, lineWidth: DS.Line.width) }
+    }
+}
+
+/// A row of the MCP screen: an icon tile, a title (after a status dot when
+/// given), one helper line (amber when it warns), and one trailing control
+/// that stays its own target.
+struct McpRow<Trailing: View>: View {
+    let tile: String
+    let title: String
+    var dot: DSStatusTone?
+    let helper: String?
+    var warns = false
+    @ViewBuilder let trailing: Trailing
+
+    init(tile: String, title: String, dot: DSStatusTone? = nil, helper: String?, warns: Bool = false,
+         @ViewBuilder trailing: () -> Trailing) {
+        self.tile = tile
+        self.title = title
+        self.dot = dot
+        self.helper = helper
+        self.warns = warns
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 12) {
+                SettingsIconTile(systemImage: tile)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        if let dot { DSStatusDot(dot) }
+                        Text(title)
+                            .font(DS.Font.body)
+                            .foregroundStyle(DS.Text.primary)
+                    }
+                    if let helper, !helper.isEmpty {
+                        Text(verbatim: helper)
+                            .font(DS.Font.caption)
+                            .foregroundStyle(warns ? DS.Palette.amber : DS.Text.muted)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityElement(children: .combine)
+            trailing
+        }
+        .frame(minHeight: 40)
+    }
+}
+
+/// A row the readiness fixes lead to: briefly lit when `lit`.
+struct McpHighlight: ViewModifier {
+    let lit: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .fill(DS.Surface.hover)
+                    .padding(.horizontal, -10)
+                    .padding(.vertical, -6)
+                    .opacity(lit ? 1 : 0)
+            }
+    }
+}

@@ -93,6 +93,8 @@ struct McpClientSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppServices.self) private var services
     @State private var prompt: McpPrompt?
+    /// A tier change that failed without a password sheet (lowering).
+    @State private var tierFailure: String?
 
     var body: some View {
         if let s = model.settings.value, let client = s.client(clientId) {
@@ -111,6 +113,9 @@ struct McpClientSheet: View {
         return McpAppSheetFrame(client.name, subtitle: status.label, logo: McpAppLogo(client, size: 40), onClose: { dismiss() }) {
             if client.isPending {
                 FormNote("It registered itself and can't sign in until you approve it.")
+            }
+            if let tier = s.tier(of: client) {
+                accessGroup(client, tier)
             }
             if !steps.isEmpty {
                 VStack(alignment: .leading, spacing: 16) {
@@ -161,6 +166,47 @@ struct McpClientSheet: View {
         }
         .sheet(item: $prompt) { prompt in
             McpPasswordSheet(prompt: prompt, model: model, username: services.session.username) { _ in }
+        }
+    }
+
+    /// The three access tiers as choices, then the one footnote. Raising
+    /// asks for the password; lowering a registry app's saves at once.
+    private func accessGroup(_ client: McpClient, _ current: McpTier) -> some View {
+        let busy = model.clientsBusy.contains(client.clientId) || model.saving
+        return VStack(alignment: .leading, spacing: 12) {
+            FormGroupTitle("Access")
+            McpChoiceGroup {
+                ForEach(McpTier.allCases) { tier in
+                    McpRadioRow(tier.label, detail: tier.summary, selected: tier == current, disabled: busy) {
+                        choose(client, tier, current: current)
+                    }
+                }
+            }
+            if let tierFailure {
+                Text(verbatim: tierFailure)
+                    .font(DS.Font.caption)
+                    .foregroundStyle(DS.Palette.loss)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(kMcpTierFootnote)
+                .font(DS.Font.caption)
+                .foregroundStyle(DS.Text.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func choose(_ client: McpClient, _ tier: McpTier, current: McpTier) {
+        guard tier != current else { return }
+        tierFailure = nil
+        if model.tierNeedsPassword(client, tier) {
+            prompt = .setTier(client, tier)
+            return
+        }
+        let model = model
+        Task {
+            if let failure = await model.setTier(client, tier, password: nil) {
+                tierFailure = failure.text
+            }
         }
     }
 

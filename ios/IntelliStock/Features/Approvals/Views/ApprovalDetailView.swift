@@ -71,12 +71,14 @@ struct ApprovalDetailView: View {
                     }
                 }
                 requestSection(model, approval)
-                if !approvalParametersAreEmpty(approval.query) {
-                    jsonSection("Query", approval.query)
-                }
-                jsonSection("Body", approval.body)
-                if approval.resultStatus != nil || !approval.result.isNull {
-                    resultSection(approval)
+                if approvalCopy(approval).showsParameters {
+                    if !approvalParametersAreEmpty(approval.query) {
+                        jsonSection("Query", approval.query)
+                    }
+                    jsonSection("Body", approval.body)
+                    if approval.resultStatus != nil || !approval.result.isNull {
+                        resultSection(approval)
+                    }
                 }
                 if approval.decidedAt != nil || approval.deviceId != nil {
                     decisionSection(model, approval)
@@ -93,14 +95,23 @@ struct ApprovalDetailView: View {
     // MARK: Sections
 
     private func header(_ approval: McpApproval) -> some View {
-        Section {
+        let copy = approvalCopy(approval)
+        return Section {
             VStack(alignment: .leading, spacing: 10) {
-                Text(verbatim: approval.summary)
+                Text(verbatim: copy.title)
                     .font(DS.Font.large)
                     .foregroundStyle(DS.Text.primary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
-                MoneyStateLine(state: approval.moneyState)
+                if let explanation = copy.explanation {
+                    Text(verbatim: explanation)
+                        .font(DS.Font.body)
+                        .foregroundStyle(DS.Text.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if copy.showsMoneyState {
+                    MoneyStateLine(state: approval.moneyState)
+                }
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     let display = approvalDisplayStatus(approval, now: context.date)
                     StatusDot(approvalStatusLabel(display), tone: approvalStatusTone(display))
@@ -111,9 +122,19 @@ struct ApprovalDetailView: View {
     }
 
     private func requestSection(_ model: ApprovalDetailModel, _ approval: McpApproval) -> some View {
-        DSSection("Request", rowMinHeight: 44) {
-            ApprovalMonoRow("Action", approvalVisibleText("\(approval.method) \(approval.path)"))
-            DSKeyValueRow("From", approval.client)
+        let copy = approvalCopy(approval)
+        return DSSection("Request", rowMinHeight: 44) {
+            if copy.showsParameters {
+                ApprovalMonoRow("Action", copy.action)
+            } else {
+                DSKeyValueRow("Action", copy.action)
+            }
+            if let account = copy.account {
+                DSKeyValueRow("Account", account)
+            }
+            if copy.showsMoneyState {
+                DSKeyValueRow("From", approval.client)
+            }
             if let createdAt = approval.createdAt {
                 DSKeyValueRow("Asked", Self.time(createdAt))
             }
@@ -234,9 +255,10 @@ struct ApprovalDetailView: View {
     // MARK: Deciding
 
     private func confirmApprove(_ model: ApprovalDetailModel, _ approval: McpApproval) {
+        let copy = approvalCopy(approval)
         confirm = ConfirmRequest(
-            title: "Approve this request?",
-            body: "\(approval.summary)\n\(moneyStateLabel(approval.moneyState)). It runs as soon as you confirm with Face ID.",
+            title: copy.confirmTitle,
+            body: copy.confirmBody,
             confirmLabel: "Approve",
             role: nil,
             onConfirm: { await decide(model, .approve) }

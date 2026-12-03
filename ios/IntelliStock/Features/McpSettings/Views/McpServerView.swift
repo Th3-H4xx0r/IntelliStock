@@ -17,6 +17,9 @@ struct McpServerView: View {
     @State private var confirm: ConfirmRequest?
     @State private var confirmRunning = false
     @State private var toast: Toast?
+    /// A row to scroll to and light up (a readiness fix, a push).
+    @State private var focusRequest: McpAnchor?
+    @State private var lit: McpAnchor?
 
     static let intro = "Let AI apps like Claude Code, Codex and Jarvis use IntelliStock."
 
@@ -50,6 +53,8 @@ struct McpServerView: View {
                 case .preset(let key): McpPresetSheet(presetKey: key, model: model)
                 case .client(let id): McpClientSheet(clientId: id, model: model)
                 case .sessions: McpSessionsSheet(model: model)
+                case .publicAccess(let step): McpPublicAccessSheet(model: model, start: step) { fix($0) }
+                case .recentSignIns: McpRecentSignInsSheet(model: model)
                 }
             }
         }
@@ -66,8 +71,10 @@ struct McpServerView: View {
         .task(id: model == nil) {
             guard let model else { return }
             if model.settings.value == nil { await model.load() } else { await model.refresh() }
+            takeFocus()
             await model.devices.load()
         }
+        .onChange(of: services.mcpFocus) { takeFocus() }
         .onDisappear { model?.stopFollowUp() }
     }
 
@@ -84,7 +91,65 @@ struct McpServerView: View {
         )
     }
 
+    /// A row another screen asked for (a tapped new-sign-in push): shown once
+    /// the settings are on screen. Recent sign-ins also opens its sheet.
+    private func takeFocus() {
+        guard let anchor = services.mcpFocus, model?.settings.value != nil else { return }
+        services.mcpFocus = nil
+        focusRequest = anchor
+        if anchor == .recentSignIns { sheet = .recentSignIns }
+    }
+
+    /// A readiness fix that lives on this screen: the sheet has closed, so
+    /// scroll to the row (opening Advanced for Diagnostics) and light it up,
+    /// or open the approval devices.
+    private func fix(_ target: McpFixTarget) {
+        switch target {
+        case .step(let step):
+            sheet = .publicAccess(step)
+        case .anchor(let anchor):
+            if anchor == .diagnostics { model?.advancedExpanded = true }
+            Task {
+                try? await Task.sleep(for: .milliseconds(450))
+                focusRequest = anchor
+            }
+        case .approvalDevices:
+            let router = services.router
+            Task {
+                try? await Task.sleep(for: .milliseconds(450))
+                router.push(.approvalDevices)
+            }
+        }
+    }
+
     private func content(_ model: McpSettingsModel) -> some View {
+        ScrollViewReader { proxy in
+            list(model)
+                .onChange(of: focusRequest) { _, anchor in
+                    guard let anchor else { return }
+                    focusRequest = nil
+                    withAnimation(DSMotion.standard(reduceMotion: reduceMotion)) {
+                        proxy.scrollTo(anchor, anchor: .center)
+                    }
+                    lit = anchor
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.6))
+                        withAnimation(DSMotion.standard(reduceMotion: reduceMotion)) {
+                            if lit == anchor { lit = nil }
+                        }
+                    }
+                }
+        }
+    }
+
+    /// Marks a row the fixes and pushes can scroll to, and lights it while asked.
+    private func anchored(_ view: some View, _ anchor: McpAnchor) -> some View {
+        view
+            .modifier(McpHighlight(lit: lit == anchor))
+            .id(anchor)
+    }
+
+    private func list(_ model: McpSettingsModel) -> some View {
         List {
             Section {
                 Text(Self.intro)
@@ -110,6 +175,9 @@ struct McpServerView: View {
                     connectedSection(model, s)
                 }
                 securitySection(model, s)
+                if s.exposure != nil {
+                    publicAccessSection(model, s)
+                }
                 advancedSection(model, s)
                 if model.advancedExpanded {
                     diagnosticsSection(s)
@@ -228,7 +296,7 @@ struct McpServerView: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                         GridRow {
                             ForEach(row) { preset in
-                                presetCard(preset)
+                                presetCard(preset, s)
                             }
                             if row.count < columns {
                                 Color.clear
@@ -242,8 +310,8 @@ struct McpServerView: View {
         }
     }
 
-    private func presetCard(_ preset: McpClientPreset) -> some View {
-        let status = mcpPresetStatus(preset)
+    private func presetCard(_ preset: McpClientPreset, _ s: McpSettings) -> some View {
+        let status = mcpPresetStatus(preset, in: s)
         return Button {
             sheet = .preset(preset.key)
         } label: {
@@ -288,8 +356,13 @@ struct McpServerView: View {
                     .font(DS.Font.body)
                     .foregroundStyle(DS.Text.muted)
             } else {
-                ForEach(s.clients) { client in
-                    clientRow(model, client)
+                ForEach(Array(s.clients.enumerated()), id: \.element.id) { index, client in
+                    if index == 0 {
+                        anchored(clientRow(model, client), .connectedApps)
+                    } else {
+                        clientRow(model, client)
+                            .modifier(McpHighlight(lit: lit == .connectedApps))
+                    }
                 }
             }
         }
@@ -297,7 +370,7 @@ struct McpServerView: View {
 
     @ViewBuilder
     private func clientRow(_ model: McpSettingsModel, _ client: McpClient) -> some View {
-        let info = clientInfo(client)
+        let info = clientInfo(client, tier: model.settings.value?.tier(of: client))
         let controls = clientControls(model, client)
         if dynamicTypeSize.isAccessibilitySize {
             VStack(alignment: .leading, spacing: 8) {
@@ -318,7 +391,7 @@ struct McpServerView: View {
         }
     }
 
-    private func clientInfo(_ client: McpClient) -> some View {
+    private func clientInfo(_ client: McpClient, tier: McpTier?) -> some View {
         let status = mcpClientStatus(client)
         let line = mcpClientSubtitle(client, now: Date())
         return Button {
@@ -327,10 +400,19 @@ struct McpServerView: View {
             HStack(spacing: 12) {
                 McpAppLogo(client)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(client.name)
-                        .font(DS.Font.body)
-                        .foregroundStyle(DS.Text.primary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(client.name)
+                            .font(DS.Font.body)
+                            .foregroundStyle(DS.Text.primary)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        if let tier {
+                            Text(tier.label)
+                                .font(DS.Font.caption)
+                                .foregroundStyle(DS.Text.muted)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
                     HStack(spacing: 6) {
                         DSStatusDot(status.tone)
                         Text(line)
@@ -347,7 +429,7 @@ struct McpServerView: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(client.name)
+        .accessibilityLabel(tier.map { "\(client.name), \($0.label)" } ?? client.name)
         .accessibilityValue(line)
         .accessibilityHint("Shows its details")
         .accessibilityAddTraits(.isButton)
@@ -453,7 +535,7 @@ struct McpServerView: View {
         let lockouts = s.status.lockouts
         let devices = model.devices.devices.value?.count
         return DSSection("Sign-in & security") {
-            Button { prompt = .enroll } label: {
+            anchored(Button { prompt = .enroll } label: {
                 SettingsRow(icon: "link", tile: "link", title: "Create enrollment link",
                             subtitle: canEnroll ? "A single-use passkey link, valid 10 minutes" : "Turn the MCP server on first") {
                     McpChevron()
@@ -461,18 +543,34 @@ struct McpServerView: View {
             }
             .buttonStyle(.plain)
             .disabled(!canEnroll)
-            .opacity(canEnroll ? 1 : 0.5)
+            .opacity(canEnroll ? 1 : 0.5), .enrollLink)
 
-            Button { sheet = .sessions } label: {
+            anchored(Button { sheet = .sessions } label: {
                 SettingsRow(icon: "key", tile: "person.badge.key", title: "Active sessions",
                             subtitle: sessions == 0 ? "No app is signed in" : nil) {
                     McpTrailingValue(sessions == 0 ? nil : "\(sessions)")
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plain), .sessions)
 
-            SettingsRow(icon: "lock", tile: "lock", title: "Sign-in lockouts",
-                        subtitle: Self.lockoutLine(lockouts), verbatimSubtitle: true) {
+            if let exposure = s.exposure {
+                let recent = mcpRecentSignInsLine(s, now: Date())
+                anchored(McpRow(tile: "clock.arrow.circlepath", title: "Recent sign-ins", helper: recent.text, warns: recent.warns) {
+                    Button("View") { sheet = .recentSignIns }
+                        .buttonStyle(.dsSecondary)
+                        .accessibilityLabel("View recent sign-ins")
+                }, .recentSignIns)
+
+                anchored(McpRow(tile: "hourglass", title: "Session lifetime", helper: mcpSessionLifetimeLine(exposure)) {
+                    Button("Change") { prompt = .sessionLifetime }
+                        .buttonStyle(.dsSecondary)
+                        .disabled(model.saving)
+                        .accessibilityLabel("Change session lifetime")
+                }, .sessionLifetime)
+            }
+
+            anchored(SettingsRow(icon: "lock", tile: "lock", title: "Sign-in lockouts",
+                                 subtitle: Self.lockoutLine(lockouts), verbatimSubtitle: true) {
                 if lockouts.isEmpty {
                     McpTrailingValue("None", chevron: false)
                 } else {
@@ -480,35 +578,138 @@ struct McpServerView: View {
                         .buttonStyle(.dsSecondary)
                         .accessibilityLabel("Clear all lockouts")
                 }
+            }, .lockouts)
+
+            if let exposure = s.exposure, exposure.isPublic {
+                let line = mcpTotpFallbackLine(exposure.totpFallback)
+                anchored(Toggle(isOn: Binding(
+                    get: { model.settings.value?.exposure?.totpFallback ?? false },
+                    set: { on in prompt = .totpFallback(on: on, live: mcpPublicMode(s) == .live) }
+                )) {
+                    McpRow(tile: "number", title: "Authenticator code fallback", helper: line.text, warns: line.warns) {
+                        EmptyView()
+                    }
+                }
+                .disabled(model.saving), .totpFallback)
             }
 
-            NavigationLink(value: Route.approvalDevices) {
+            anchored(NavigationLink(value: Route.approvalDevices) {
                 SettingsRow(icon: "verified_user", tile: "iphone", title: "Approval devices", subtitle: nil) {
                     McpTrailingValue(devices.map(String.init), chevron: false)
                 }
-            }
+            }, .approvalDevices)
 
             SettingsRow(icon: "schedule", tile: "timer", title: "Chatbot approval expiry", subtitle: nil) {
                 expiryMenu(model, s)
             }
 
-            Toggle(isOn: Binding(
+            anchored(Toggle(isOn: Binding(
                 get: { model.settings.value?.dcrEnabled ?? false },
                 set: { on in on ? (prompt = .allowRegistration) : stopRegistration(model) }
             )) {
                 SettingsRow(icon: "apps", tile: "square.grid.2x2", title: "Let apps register themselves",
                             subtitle: "New apps wait for your approval") { EmptyView() }
             }
-            .disabled(model.saving)
+            .disabled(model.saving), .registration)
         }
     }
 
-    /// "pranav · all sign-ins": who is locked out, the global lockout last.
+    /// "pranav · Address 203.0.113.7 · all sign-ins": who and what is locked
+    /// out, the global lockout last.
     private static func lockoutLine(_ lockouts: [McpLockout]) -> String? {
         guard !lockouts.isEmpty else { return nil }
-        let users = lockouts.compactMap { $0.isGlobal ? nil : $0.username }
+        let named = lockouts.compactMap { $0.isGlobal ? nil : ($0.isAddress ? mcpLockoutTitle($0) : $0.username) }
         let global = lockouts.contains(where: \.isGlobal)
-        return (users + (global ? ["all sign-ins"] : [])).joined(separator: " · ")
+        return (named + (global ? ["all sign-ins"] : [])).joined(separator: " · ")
+    }
+
+    // MARK: Public access
+
+    private func publicAccessSection(_ model: McpSettingsModel, _ s: McpSettings) -> some View {
+        let mode = mcpPublicMode(s)
+        return DSSection("Public access", subtitle: "Let cloud AI apps reach this server over the internet") {
+            if let banner = mcpWithdrawnBanner(s, now: Date()) {
+                withdrawnBanner(banner)
+            }
+            anchored(McpRow(tile: "globe", title: mode.label, dot: mode.tone, helper: mcpPublicModeLine(s)) {
+                switch mode {
+                case .private:
+                    Button("Make public") { sheet = .publicAccess(.address) }
+                        .buttonStyle(.dsSecondary)
+                case .pending:
+                    Button("Continue") { sheet = .publicAccess(mcpPublicStartStep(s)) }
+                        .buttonStyle(.dsSecondary)
+                        .accessibilityHint("Shows the next step of making this server public")
+                case .live:
+                    Button("Stop", role: .destructive) { confirmStopPublic(model, s) }
+                        .buttonStyle(.dsSecondary)
+                        .disabled(model.saving)
+                        .accessibilityLabel("Stop public access")
+                }
+            }, .publicAccess)
+            if mode == .pending {
+                let readiness = mcpReadinessRowLine(s.publicReadiness)
+                McpRow(tile: "checklist", title: "Readiness", helper: readiness.text, warns: readiness.warns) {
+                    Button("Review") { sheet = .publicAccess(.readiness) }
+                        .buttonStyle(.dsSecondary)
+                        .accessibilityLabel("Review readiness")
+                }
+            }
+            if mode != .private {
+                let proxy = mcpProxyLine(s.exposure)
+                McpRow(tile: "server.rack", title: "Reverse proxy", helper: proxy ?? "Not set", warns: proxy == nil) {
+                    Button("Change") { sheet = .publicAccess(.proxy) }
+                        .buttonStyle(.dsSecondary)
+                        .accessibilityLabel("Change reverse proxy")
+                }
+                let passkeys = mcpPasskeyLine(s)
+                McpRow(tile: "key.horizontal", title: "Passkeys", helper: passkeys.text, warns: passkeys.warns) {
+                    Button("Create link") { prompt = .enroll }
+                        .buttonStyle(.dsSecondary)
+                        .disabled(!s.enabled)
+                        .accessibilityLabel("Create enrollment link")
+                }
+            }
+        }
+    }
+
+    /// Public sign-in paused by a settings change: what changed, and Review.
+    private func withdrawnBanner(_ banner: (title: String, line: String)) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            DSStatusDot(.warn)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(banner.title)
+                    .font(DS.Font.bodyMedium)
+                    .foregroundStyle(DS.Palette.amber)
+                Text(verbatim: banner.line)
+                    .font(DS.Font.caption)
+                    .foregroundStyle(DS.Text.label)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            Button("Review") { sheet = .publicAccess(.readiness) }
+                .buttonStyle(.dsSecondary)
+                .accessibilityLabel("Review readiness")
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func confirmStopPublic(_ model: McpSettingsModel, _ s: McpSettings) {
+        let toast = $toast
+        let host = mcpPublicHost(s) ?? "the public address"
+        confirm = ConfirmRequest(
+            title: "Stop public access?",
+            body: "Sign-in on \(host) stops within a few seconds. Apps already signed in keep working until you end their sessions",
+            confirmLabel: "Stop",
+            role: .destructive,
+            onConfirm: {
+                try await model.withdrawPublic()
+                toast.wrappedValue = Toast("Public sign-in stopped", style: .success)
+            },
+            onError: { error in toast.wrappedValue = Toast(mcpSettingsErrorText(error), style: .error) }
+        )
     }
 
     private func expiryMenu(_ model: McpSettingsModel, _ s: McpSettings) -> some View {
@@ -695,10 +896,10 @@ struct McpServerView: View {
     private func diagnosticsSection(_ s: McpSettings) -> some View {
         let st = s.status
         return DSSection("Diagnostics", rowMinHeight: 44) {
-            McpStatusRow("MCP server") {
+            anchored(McpStatusRow("MCP server") {
                 StatusDot(st.mcpReachable ? "Reachable" : "Not reachable",
                           tone: st.mcpReachable ? .live : (s.enabled ? .error : .off))
-            }
+            }, .diagnostics)
             McpStatusRow("Settings") {
                 switch st.settingsApplied {
                 case true?: StatusDot("Applied", tone: .positive)
@@ -782,12 +983,17 @@ nonisolated enum McpScreenSheet: Hashable, Sendable, Identifiable {
     /// A connected app, by client id.
     case client(String)
     case sessions
+    /// "Make this server public", opened at a step.
+    case publicAccess(McpPublicStep)
+    case recentSignIns
 
     var id: String {
         switch self {
         case .preset(let key): "preset:" + key
         case .client(let id): "client:" + id
         case .sessions: "sessions"
+        case .publicAccess: "public-access"
+        case .recentSignIns: "recent-sign-ins"
         }
     }
 }
