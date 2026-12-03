@@ -266,6 +266,71 @@ def test_readiness_reads_the_totp_fallback_the_container_applies():
     assert checks["totp_fallback"]["ok"] is True
 
 
+def test_each_readiness_check_says_what_it_found():
+    """The apps print a check's text beside its pass or fail icon, so the text is the state the check found,
+    never the requirement: a failing line must not read as if the thing were true."""
+    jarvis_only = []
+    with_full = [{"client_id": "c1", "name": "Claude Code", "enabled": True, "tier": "full"},
+                 {"client_id": "c2", "name": "ChatGPT", "enabled": True, "tier": "full"},
+                 {"client_id": "c3", "name": "Off", "enabled": False, "tier": "full"}]
+    failing = mcp_settings.public_readiness(
+        mcp_settings.effective({"totp_fallback": True, "dcr_enabled": True}, {}),
+        {"exposure": {"exposure": "public", "totp_fallback": True}}, clients=with_full, approval_devices=0,
+        reachable=False)
+    proxied = {"public_base": PUBLIC, "trusted_proxies": ["172.31.250.1/32"], "client_ip_header": "x-forwarded-for"}
+    passing = mcp_settings.public_readiness(
+        mcp_settings.effective(proxied, {}),
+        {"exposure": {"exposure": "public", "policy_received": True, "trusted_proxies": ["172.31.250.1/32"],
+                      "client_ip_header": "x-forwarded-for", "totp_fallback": False},
+         "passkeys_by_rp_id": {"mcp.example.net": 1}}, clients=jarvis_only, approval_devices=1)
+    said = {item["id"]: (item["ok"], item["text"]) for item in failing["checks"]}
+    assert said == {
+        "address": (False, "No https public address is set"),
+        "container": (False, "The MCP server hasn't confirmed these settings yet"),
+        "client_ip": (False, "Trusted proxies and the client address header are not set"),
+        "container_client_ip": (False, "The MCP server isn't using the saved trusted proxies and header yet"),
+        "passkey": (False, "No passkey is enrolled for the public address yet"),
+        "totp_fallback": (False, "Authenticator codes are allowed on the public address"),
+        "dcr": (False, "Apps can register themselves, with your approval"),
+        "client_tiers": (False, "Claude Code and ChatGPT have full access"),
+        "approval_device": (False, "No iPhone is registered for approvals"),
+        "egress": (None, "Check that the MCP server can reach only the API's MCP port"),
+        "edge": (None, "Check that your proxy terminates TLS and rate-limits sign-in"),
+    }
+    said = {item["id"]: (item["ok"], item["text"]) for item in passing["checks"]}
+    assert passing["ready"] is True and said == {
+        "address": (True, "An https public address is set"),
+        "container": (True, "The MCP server has taken these settings"),
+        "client_ip": (True, "Trusted proxies and the client address header are set"),
+        "container_client_ip": (True, "The MCP server uses the saved trusted proxies and header"),
+        "passkey": (True, "A passkey is enrolled for mcp.example.net"),
+        "totp_fallback": (True, "Only passkeys can sign in on the public address"),
+        "dcr": (True, "Apps can't register themselves"),
+        "client_tiers": (True, "No app besides Jarvis has full access"),
+        "approval_device": (True, "An iPhone is registered for approvals"),
+        "egress": (None, "Check that the MCP server can reach only the API's MCP port"),
+        "edge": (None, "Check that your proxy terminates TLS and rate-limits sign-in"),
+    }
+
+
+def test_a_failing_readiness_check_names_what_is_missing():
+    """Half a client address, six full-tier apps, and approval devices that could not be read."""
+    def text(stored, check_id, **kwargs):
+        readiness = mcp_settings.public_readiness(mcp_settings.effective({"public_base": PUBLIC, **stored}, {}), {},
+                                                  **kwargs)
+        return next(item["text"] for item in readiness["checks"] if item["id"] == check_id)
+
+    assert text({"client_ip_header": "x-forwarded-for"}, "client_ip") == "No trusted proxies are set"
+    assert text({"trusted_proxies": ["172.31.250.1/32"]}, "client_ip") == "The client address header is not set"
+    assert text({"trusted_proxies": ["172.31.250.1/32"], "client_ip_header": "none"}, "client_ip") \
+        == "The client address header is not set"
+    six = [{"client_id": f"c{n}", "name": f"App {n}", "enabled": True, "tier": "full"} for n in range(1, 7)]
+    assert text({}, "client_tiers", clients=six) == "App 1, App 2, App 3, App 4, App 5 and 1 more have full access"
+    assert text({}, "client_tiers", clients=six[:1]) == "App 1 has full access"
+    assert text({}, "approval_device", approval_devices=None) == "Approval devices couldn't be counted"
+    assert text({}, "passkey") == "No passkey is enrolled for mcp.example.net yet"
+
+
 def test_a_registry_client_named_jarvis_never_gets_jarvis_tier_from_an_unreadable_registry(store, monkeypatch):
     """Review finding G-6: the DEFAULT_CLIENT_ID fallback applies only while the registry can be read."""
     _save(store, public_base=PUBLIC, jarvis_client_id="jarvis-mac")

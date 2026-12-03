@@ -1413,51 +1413,59 @@ def public_readiness(eff: Effective, status: Mapping, *, clients: Sequence[Mappi
     {"exposure", "confirmed", "ready", "checks"}: each check is {"id", "level", "ok", "text"}; level is
     "blocker" (confirm_public refuses while it fails), "warning" or "manual" (the operator checks it; the
     API cannot). ready: every blocker passes. A private address needs none of it.
+
+    text says what the check found, never the requirement: the apps print it verbatim beside a pass or a
+    fail icon, and how to fix a failing check is theirs to say. A manual check's text says what to check.
     """
     exposure = exposure_in_force(eff, status)
     if exposure == "private":
         return {"exposure": "private", "confirmed": False, "ready": True, "checks": []}
     container = status.get("exposure") if isinstance(status.get("exposure"), Mapping) else None
     header = eff.policy.get("client_ip_header")
+    has_header = header in signin.CLIENT_IP_HEADERS
     proxies = eff.policy.get("trusted_proxies") or []
     passkeys = status.get("passkeys_by_rp_id") if isinstance(status.get("passkeys_by_rp_id"), Mapping) else {}
-    full_clients = [item.get("client_id") for item in clients
-                    if isinstance(item, Mapping) and item.get("enabled") is True and item.get("tier") == "full"]
+    rp_name = eff.rp_id or "the public address"
+    full = [str(item.get("name") or item.get("client_id")) for item in clients
+            if isinstance(item, Mapping) and item.get("enabled") is True and item.get("tier") == "full"]
+    named = full[:5] + ([f"{len(full) - 5} more"] if len(full) > 5 else [])
+    full_names = (", ".join(named[:-1]) + " and " if len(named) > 1 else "") + (named[-1] if named else "")
+    # (id, level, ok, the sentence when it passes, the sentence when it fails).
     checks = [
         ("address", BLOCKER, eff.public_base is not None,
-         "An https public address is set."),
+         "An https public address is set", "No https public address is set"),
         ("container", BLOCKER, reachable and container is not None and container.get("policy_received") is True,
-         "The MCP container is reachable and has taken these settings (it reports its exposure)."),
+         "The MCP server has taken these settings", "The MCP server hasn't confirmed these settings yet"),
         # Never "none" on a public address: the container listens on 127.0.0.1 and mcp_net only, so a proxy always
         # sits in front, and without its header every client shares one address (review finding P-4).
-        ("client_ip", BLOCKER, header in signin.CLIENT_IP_HEADERS and bool(proxies),
-         "The client address is set: the trusted proxies and the header they write (x-forwarded-for for "
-         "cloudflared, Caddy and Traefik; x-real-ip for the nginx example)."),
+        ("client_ip", BLOCKER, has_header and bool(proxies),
+         "Trusted proxies and the client address header are set",
+         "No trusted proxies are set" if has_header
+         else "The client address header is not set" if proxies
+         else "Trusted proxies and the client address header are not set"),
         ("container_client_ip", BLOCKER,
          container is not None and container.get("client_ip_header") == header
          and bool(container.get("trusted_proxies")),
-         "The container applies the same trusted proxies and header."),
+         "The MCP server uses the saved trusted proxies and header",
+         "The MCP server isn't using the saved trusted proxies and header yet"),
         ("passkey", WARNING, bool(eff.rp_id) and (passkeys.get(eff.rp_id) or 0) > 0,
-         f"A passkey is registered for {eff.rp_id or 'the address'}. Without one nobody can sign in on the "
-         "public address: right after confirming, create an enrolment link and enrol on the new address "
-         "(re-enrolment asks for your existing factor or a phone approval)."),
+         f"A passkey is enrolled for {rp_name}", f"No passkey is enrolled for {rp_name} yet"),
         ("totp_fallback", WARNING, eff.policy.get("totp_fallback") is not True
          and not (container or {}).get("totp_fallback"),
-         "The authenticator-code fallback is off: on a public address only a passkey signs in."),
+         "Only passkeys can sign in on the public address", "Authenticator codes are allowed on the public address"),
         ("dcr", WARNING, not eff.dcr_enabled,
-         "Dynamic client registration is off (a registration waits for your approval either way)."),
-        ("client_tiers", WARNING, not full_clients,
-         "No client besides Jarvis has the full tier" + (f" (full: {', '.join(map(str, full_clients[:5]))})"
-                                                         if full_clients else "") + "."),
+         "Apps can't register themselves", "Apps can register themselves, with your approval"),
+        ("client_tiers", WARNING, not full,
+         "No app besides Jarvis has full access", f"{full_names} {'has' if len(full) == 1 else 'have'} full access"),
+        # None: the devices could not be read; the check passes rather than nag, and says so.
         ("approval_device", WARNING, approval_devices is None or approval_devices > 0,
-         "The iPhone app is registered as an approval device (real money and re-enrolment approvals)."),
-        ("egress", MANUAL, None,
-         "The mcp container can reach only the api's MCP port (scripts/mcp_egress_firewall.sh)."),
-        ("edge", MANUAL, None,
-         "The proxy terminates TLS, rate-limits /login*, /enroll* and /token, and (Cloudflare) Access covers "
-         "/login* and /enroll* only."),
+         "An iPhone is registered for approvals" if approval_devices else "Approval devices couldn't be counted",
+         "No iPhone is registered for approvals"),
+        ("egress", MANUAL, None, None, "Check that the MCP server can reach only the API's MCP port"),
+        ("edge", MANUAL, None, None, "Check that your proxy terminates TLS and rate-limits sign-in"),
     ]
-    out = [{"id": check_id, "level": level, "ok": ok, "text": text} for check_id, level, ok, text in checks]
+    out = [{"id": check_id, "level": level, "ok": ok, "text": passed if ok else failed}
+           for check_id, level, ok, passed, failed in checks]
     return {"exposure": "public", "confirmed": eff.public_confirmed,
             "ready": all(item["ok"] for item in out if item["level"] == BLOCKER), "checks": out}
 
