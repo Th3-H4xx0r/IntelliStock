@@ -16,7 +16,8 @@ class _Resp:
 
 
 def test_alpaca_portfolio_history_uses_continuous_reporting(monkeypatch):
-    import requests
+    from types import SimpleNamespace
+    import interactive_utils
     captured = {}
 
     def _fake_get(url, headers=None, params=None, timeout=None):
@@ -24,7 +25,7 @@ def test_alpaca_portfolio_history_uses_continuous_reporting(monkeypatch):
         captured["params"] = params
         return _Resp()
 
-    monkeypatch.setattr(requests, "get", _fake_get)
+    monkeypatch.setattr(interactive_utils, "_alpaca_http", lambda: SimpleNamespace(get=_fake_get))
     from interactive_utils import _fetch_alpaca_portfolio_history
     out = _fetch_alpaca_portfolio_history("k", "s", "https://paper-api.alpaca.markets", "1D")
 

@@ -149,12 +149,35 @@ def watermarks(backtest_id) -> dict:
     return {r["kind"]: int(r["m"]) for r in rows}
 
 
-def _fetch_steps(backtest_id) -> dict:
-    """{kind: (final_entries, live_entries, has_final)}, ordered by seq."""
-    out = {kind: ([], [], False) for kind in STEP_KINDS}
-    rows = store.sql('SELECT kind, seq, final, doc FROM "BacktestSteps" '
-                     "WHERE backtest_id = %s ORDER BY kind, final, seq",
-                     (_bid(backtest_id),))
+def _fetch_steps(backtest_id, kinds: Optional[Sequence[str]] = None) -> dict:
+    """{kind: (final_entries, live_entries, has_final)}, ordered by seq.
+
+    kinds, when given, limits the read to those kinds, and reads the live rows
+    only of a kind that has no final rows: assemble() ignores the live rows of
+    a finalized kind, and a finished run keeps both copies (bt 903517: 1.39M
+    rows, 395 MB, 12 s, where its trades and equity curve are 96k rows). With
+    kinds None every row of the backtest is read, as before.
+    """
+    if kinds is None:
+        wanted = STEP_KINDS
+        rows = store.sql('SELECT kind, seq, final, doc FROM "BacktestSteps" '
+                         "WHERE backtest_id = %s ORDER BY kind, final, seq",
+                         (_bid(backtest_id),))
+    else:
+        wanted = tuple(kind for kind in STEP_KINDS if kind in set(kinds))
+        rows = []
+        if wanted:
+            bid = _bid(backtest_id)
+            rows = list(store.sql('SELECT kind, seq, final, doc FROM "BacktestSteps" '
+                                  "WHERE backtest_id = %s AND kind = ANY(%s) AND final "
+                                  "ORDER BY kind, seq", (bid, list(wanted))))
+            finalized = {row["kind"] for row in rows}
+            live = [kind for kind in wanted if kind not in finalized]
+            if live:
+                rows += store.sql('SELECT kind, seq, final, doc FROM "BacktestSteps" '
+                                  "WHERE backtest_id = %s AND kind = ANY(%s) AND NOT final "
+                                  "ORDER BY kind, seq", (bid, live))
+    out = {kind: ([], [], False) for kind in wanted}
     for row in rows:
         kind = row["kind"]
         if kind not in out:
@@ -434,14 +457,23 @@ def read_progress(backtest_id) -> Optional[dict]:
 
 # ---- assemble ------------------------------------------------------------
 
-def assemble(backtest_id) -> Optional[dict]:
-    """Reconstruct the legacy JSON document, byte for byte."""
+def assemble(backtest_id, keys: Optional[Sequence[str]] = None) -> Optional[dict]:
+    """Reconstruct the legacy JSON document, byte for byte.
+
+    keys, when given, names the step arrays to put back (portfolio_value_history,
+    backtest_trades, ...); the other step arrays are neither read nor present,
+    and every metadata key is. Each array that is present is exactly what the
+    whole document would carry.
+    """
     row = store.get(RESULTS_TABLE, backtest_id)
     if row is None:
         return None
     doc = dict(row)                                  # verbatim metadata
-    steps = _fetch_steps(backtest_id)
+    kinds = None if keys is None else [KIND_FOR_KEY[key] for key in keys if key in KIND_FOR_KEY]
+    steps = _fetch_steps(backtest_id, kinds)
     for kind, key, cap in _STEP_KEYS:
+        if kinds is not None and kind not in kinds:
+            continue
         final_entries, live_entries, has_final = steps.get(kind, ([], [], False))
         if has_final:                                # terminal write happened
             values = list(final_entries)             # ORDER BY seq, no cap
@@ -472,7 +504,7 @@ def assemble_field(backtest_id, key: str):
     if kind is None:
         doc = assemble(backtest_id)
         return None if doc is None else doc.get(key)
-    final_entries, live_entries, has_final = _fetch_steps(backtest_id).get(
+    final_entries, live_entries, has_final = _fetch_steps(backtest_id, (kind,)).get(
         kind, ([], [], False))
     if has_final:
         return list(final_entries)

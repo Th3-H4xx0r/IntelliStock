@@ -370,8 +370,31 @@ def _alpaca_position_payload(client, p) -> dict:
     return row
 
 
+_history_pool = None
+_history_pool_lock = threading.Lock()
+
+
+def _history_reads():
+    """The pool the 1M portfolio-history reads run on, created on first use."""
+    global _history_pool
+    with _history_pool_lock:
+        if _history_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _history_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="broker-history")
+        return _history_pool
+
+
 def _fetch_alpaca(instance_id: str, creds: dict) -> dict:
-    """Build the broker-state dict from Alpaca."""
+    """Build the broker-state dict from Alpaca.
+
+    The 1M portfolio history needs nothing from the other reads and goes over
+    its own connection, so it starts first on another thread: an uncached
+    read costs the slower of the two paths, not their sum (it took a cold
+    live state to 1.4 s). The TradingClient's calls stay on this thread, one
+    after another, so the client is never used from two threads at once.
+    """
+    history = _history_reads().submit(
+        _portfolio_history_cached, instance_id, lambda: _alpaca_portfolio_history(creds))
     client = _get_alpaca_client(instance_id, creds)
     acct = client.get_account()
     cash = float(getattr(acct, "cash", 0.0) or 0.0)
@@ -403,7 +426,7 @@ def _fetch_alpaca(instance_id: str, creds: dict) -> dict:
             continue
 
     recent_trades = _alpaca_recent_trades(client)
-    ph = _portfolio_history_cached(instance_id, lambda: _alpaca_portfolio_history(creds))
+    ph = history.result()
     # Task 9 fix (root cause #10): an empty history surfaces as
     # history_unavailable — falling back to current equity displayed total
     # P&L as a false zero.
