@@ -4665,26 +4665,138 @@ def _widget_account(inst, hist, positions):
     }
 
 
+def _instance_brokerage_id(conn, inst):
+    """The brokerage an instance row from action_instances is linked to.
+
+    action_instances already carries brokerage_id, which is all
+    _widget_brokerage_id reads off the full instance (no BrokerageAccounts row
+    has a brokerage_id of its own), so the full instance -- its strategy, its
+    brokerage row and every backtest it ever ran -- is read only for a row
+    without that key. Reading it for every instance was one of the N+1 reads
+    that made /widget/accounts take 26 s.
+    """
+    if isinstance(inst, dict) and "brokerage_id" in inst:
+        return _widget_brokerage_id(inst)
+    full = inst
+    try:
+        full = action_get_instance(conn, str((inst or {}).get("id") or "")) or inst
+    except Exception:
+        pass
+    return _widget_brokerage_id(full)
+
+
+def _reads_brokerage_account(inst) -> bool:
+    """Whether an instance's broker live state is its brokerage's own account.
+
+    An equity instance always trades with its linked brokerage's credentials
+    (stock_credential_boundary), so every equity instance on one brokerage
+    reads the same account and one read answers for all of them. Another kind
+    (crypto, kalshi) can carry credentials of its own, so it is read for itself.
+    """
+    from stock_credential_boundary import is_equity_stock_instance
+    return is_equity_stock_instance(inst if isinstance(inst, dict) else {})
+
+
+class _BrokerUnread(Exception):
+    """An instance's live state came back without its broker (broker_fetch_error)."""
+
+
+class _NoHistory(Exception):
+    """The portfolio-history read answered something other than a history."""
+
+
+def _widget_read(key):
+    """One read for /widget/accounts, on a pool worker. ("history", brokerage_id)
+    is the brokerage's 1D portfolio history; ("holdings", brokerage_id,
+    instance_id) its positions in widget shape, read through that instance's
+    broker live state. Raises when the read fails, so a failure is never cached.
+    No connection is passed: the store takes its own per operation."""
+    if key[0] == "history":
+        hist = action_get_portfolio_history(None, key[1], "1D")
+        if not isinstance(hist, dict):
+            raise _NoHistory()
+        return hist
+    ls = action_get_live_state(None, key[2])
+    if isinstance(ls, dict) and ls.get("broker_fetch_error"):
+        raise _BrokerUnread()
+    return _widget_positions_from_live_state(ls)
+
+
+_widget_reads_cache = None
+_widget_reads_lock = threading.Lock()
+
+
+def _widget_reads():
+    """The process's /widget/accounts read cache (account_snapshots.SnapshotCache)."""
+    global _widget_reads_cache
+    with _widget_reads_lock:
+        if _widget_reads_cache is None:
+            import account_snapshots
+            _widget_reads_cache = account_snapshots.SnapshotCache(_widget_read, pool=account_snapshots.pool())
+        return _widget_reads_cache
+
+
+def _widget_unread_reason(outcome) -> str:
+    """Why a brokerage's history could not be had, as the unavailable list words it."""
+    import account_snapshots
+    if isinstance(outcome, account_snapshots.Late):
+        return "the broker did not answer within %g s; try again shortly" % outcome.deadline_s
+    if isinstance(outcome, _NoHistory):
+        return "no portfolio history"
+    # A ValueError carries this API's own message (unsupported type, unknown
+    # account); anything else is named by type only.
+    return str(outcome) if isinstance(outcome, ValueError) else type(outcome).__name__
+
+
+def _widget_positions_fallback(instance_id):
+    """An instance's positions as its own bot last reported them (its LiveState
+    row): what its live state carries when the broker cannot be read."""
+    try:
+        import live_state as _ls_mod
+        return _widget_positions_from_live_state(_ls_mod.get_live_state(None, None, instance_id))
+    except Exception:
+        return []
+
+
 @app.get("/widget/accounts", response_class=JSONResponse,
          operation_id="get_account_summary", openapi_extra=mcp_policy("read", tool="get_account_summary"))
-def api_widget_accounts(conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):
+def api_widget_accounts(
+    fresh: bool = Query(False, description="true reads every broker now instead of answering from reads up to "
+                                           "15 seconds old. Slower; only for a decision that needs this second's "
+                                           "numbers."),
+    conn=Depends(conn_dependency),
+    current_user: dict = Depends(get_current_user),
+):
     """Every account at a glance: value, today's P&L, intraday curve and holdings for each instance whose account can be read.
 
     Use it for "what do I hold" or "what is everything worth". Each account's
     id is the instance id and brokerage_id the account it trades; instances
     that share a brokerage repeat its numbers, so count each brokerage_id once.
     Fields: label, accountValue and dayPnlAbs (dollars), dayPnlPct (percent),
-    intradayPoints ({t: epoch seconds, v: dollars}) and positions (symbol,
-    marketValue, unrealizedPnlPct). unavailable lists the instances whose
-    account could not be read, with the reason: report those as unknown, never
-    as empty. For one account's full positions use get_positions.
+    intradayPoints ({t: epoch seconds, v: dollars}), positions (symbol,
+    marketValue, unrealizedPnlPct) and as_of (epoch seconds of the broker
+    read: up to 15 s old unless fresh is true). unavailable lists the instances
+    whose account could not be read, with the reason (a broker slower than
+    the deadline included): report those as unknown, never as empty. For one
+    account's full, current positions use get_positions.
     \f
     One authenticated call, so the iOS widget can fetch fresh data on its own
     timeline reloads instead of going stale when the app is shut. Curve and
     value come from the broker's portfolio history (dense, persistent and
-    continuous overnight); positions from live-state.
+    continuous overnight); positions from a broker live state, or the bot's
+    own LiveState row when the broker cannot be read.
+
+    Each distinct brokerage is read once (history, plus holdings through the
+    first equity instance linked to it; another kind is read for itself),
+    every brokerage at the same time, within
+    account_snapshots.DEADLINE_S (0.8 s): a brokerage whose history misses it
+    is unavailable for this call, one whose holdings miss it shows the bot's
+    LiveState positions, and the late read still lands in the cache. Reads are
+    reused for 15 s and refreshed in the background after 5 s
+    (account_snapshots.SnapshotCache).
     """
     import time as _time
+    import account_snapshots
     out = []
     unavailable = []
     try:
@@ -4692,41 +4804,44 @@ def api_widget_accounts(conn=Depends(conn_dependency), current_user: dict = Depe
         inst_list = res.get("instances", []) if isinstance(res, dict) else (res or [])
     except Exception:
         inst_list = []
+    # An instance with no brokerage is not an account.
+    linked = []
     for inst in (inst_list or []):
         iid = str((inst or {}).get("id") or "")
         if not iid:
             continue
-        # Resolve the brokerage (need the full instance shape for the linkage).
-        full = inst
-        try:
-            full = action_get_instance(conn, iid) or inst
-        except Exception:
-            pass
-        bid = _widget_brokerage_id(full)
-        hist = None
-        reason = "no portfolio history"
+        bid = _instance_brokerage_id(conn, inst)
         if bid:
-            try:
-                hist = action_get_portfolio_history(conn, bid, "1D")
-            except Exception as exc:
-                hist = None
-                # A ValueError carries this API's own message (unsupported type,
-                # unknown account); anything else is named by type only.
-                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-        if not isinstance(hist, dict):
-            # An instance with no brokerage is not an account; one whose account
-            # cannot be read is named, so a reader never takes it for empty.
-            if bid:
-                unavailable.append({"instance_id": iid, "brokerage_id": str(bid), "reason": reason[:200]})
+            linked.append((iid, inst, bid))
+    # Holdings are read once per brokerage, through its first equity instance;
+    # an instance of another kind is read for itself.
+    holder = {}
+    for iid, inst, bid in linked:
+        if _reads_brokerage_account(inst):
+            holder.setdefault(bid, iid)
+    holdings_key = {iid: ("holdings", bid, holder[bid] if _reads_brokerage_account(inst) else iid)
+                    for iid, inst, bid in linked}
+    keys = []
+    for iid, _inst, bid in linked:
+        keys += [("history", bid), holdings_key[iid]]
+    reads = _widget_reads().get_many(keys, fresh=bool(fresh))
+    for iid, inst, bid in linked:
+        hist = reads.get(("history", bid))
+        if not isinstance(hist, account_snapshots.Snapshot):
+            # One whose account cannot be read is named, so a reader never
+            # takes it for empty.
+            unavailable.append({"instance_id": iid, "brokerage_id": str(bid),
+                                "reason": _widget_unread_reason(hist)[:200]})
             continue
-        positions = []
+        held = reads.get(holdings_key[iid])
+        if isinstance(held, account_snapshots.Snapshot):
+            positions, as_of = held.value, min(hist.as_of, held.as_of)
+        else:
+            positions, as_of = _widget_positions_fallback(iid), hist.as_of
         try:
-            positions = _widget_positions_from_live_state(action_get_live_state(conn, iid))
-        except Exception:
-            positions = []
-        try:
-            acct = _widget_account(inst, hist, positions)
+            acct = _widget_account(inst, hist.value, positions)
             acct["brokerage_id"] = str(bid)
+            acct["as_of"] = int(as_of)
             if acct["accountValue"] > 0 or acct["intradayPoints"]:
                 out.append(acct)
         except Exception as exc:
@@ -5759,6 +5874,34 @@ def _resolve_brokerage_ref(ref: str) -> tuple[str, "str | None", dict]:
     return bid, instance_id, row
 
 
+def _linked_live_state(conn, instance_id, broker_unread):
+    """The live state of an instance on the brokerage a positions or orders read
+    is for, or None.
+
+    Read through action_get_live_state (broker first, the bot's LiveState row
+    as the fallback) until an equity instance on the brokerage has failed to
+    read the broker (broker_unread): the next equity instances read the same
+    account, so only their own LiveState row is read, marked the way
+    action_get_live_state marks a broker it could not reach. Another broker
+    attempt per instance is what let a failing account take seconds.
+    """
+    if not broker_unread:
+        try:
+            return action_get_live_state(conn, instance_id)
+        except Exception:
+            return None
+    try:
+        import live_state as _ls_mod
+        row = _ls_mod.get_live_state(None, conn, instance_id)
+    except Exception:
+        return None
+    if not isinstance(row, dict):
+        return None
+    state = dict(row)
+    state["broker_fetch_error"] = "broker not read again: it failed for another instance on this brokerage"
+    return state
+
+
 @app.get("/brokerages/{brokerage_id}/positions", response_class=JSONResponse,
          operation_id="get_positions", openapi_extra=mcp_policy("read", tool="get_positions"))
 def api_brokerage_positions(
@@ -5774,14 +5917,17 @@ def api_brokerage_positions(
     position: symbol, qty, avgEntryPrice, lastPrice, marketValue,
     unrealizedPnl, unrealizedPnlPct, dayPnl, dayPnlPct (dollars, and percent
     for the Pct fields). An unknown id is a 404 and an unreadable account an
-    error, so an empty list is a truly empty account. For every account at
-    once use get_account_summary.
+    error, so an empty list is a truly empty account. Read from the broker on
+    every call, never from a cache, so it is current enough to act on. For
+    every account at once use get_account_summary.
     \f
-    Read from the broker-direct live state of an instance on the brokerage
-    (sorted by market value), falling back to Alpaca directly when none
-    reports holdings, so the dashboard stays an account view with no instance
-    running. With neither source answering it is an error, not an empty book:
-    a 502 when the Alpaca read fails, a 409 for another broker type.
+    Read from the broker-direct live state of the first instance on the
+    brokerage (sorted by market value); a clean read is the account's answer,
+    holdings or none. When no instance's live state could read the broker it
+    falls back to Alpaca directly, so the dashboard stays an account view with
+    no instance running. With neither source answering it is an error, not an
+    empty book: a 502 when the Alpaca read fails, a 409 for another broker
+    type.
     """
     brokerage_id, instance_id, brokerage_row = _resolve_brokerage_ref(brokerage_id)
     ls = None
@@ -5790,25 +5936,28 @@ def api_brokerage_positions(
         inst_list = res.get("instances", []) if isinstance(res, dict) else (res or [])
     except Exception:
         inst_list = []
+    broker_unread = False  # an equity instance on the brokerage could not read its account
+    account_read = False   # one could, and it holds nothing
     for inst in (inst_list or []):
         iid = str((inst or {}).get("id") or "")
         if not iid:
             continue
-        full = inst
-        try:
-            full = action_get_instance(conn, iid) or inst
-        except Exception:
-            pass
-        if _widget_brokerage_id(full) != brokerage_id:
+        if _instance_brokerage_id(conn, inst) != brokerage_id:
             continue
-        try:
-            cand = action_get_live_state(conn, iid)
-        except Exception:
-            cand = None
+        shared = _reads_brokerage_account(inst)
+        cand = _linked_live_state(conn, iid, broker_unread and shared)
+        clean = isinstance(cand, dict) and not cand.get("broker_fetch_error")
+        if shared and not clean:
+            broker_unread = True
         if isinstance(cand, dict):
             ls = cand
             if cand.get("positions"):
                 break  # found an instance with live holdings
+            if shared and clean:
+                # Read from the broker, and the account holds nothing: every
+                # other equity instance on it reads this same account.
+                account_read = True
+                break
 
     def _f(v):
         try:
@@ -5841,7 +5990,9 @@ def api_brokerage_positions(
         # or none; one carrying broker_fetch_error is the bot's last report.
         live_state_read = isinstance(ls, dict) and not ls.get("broker_fetch_error")
         btype = str(brokerage_row.get("brokerage_type") or "").strip().lower()
-        if btype == "alpaca":
+        if account_read:
+            pass  # the broker was just read for this account: no holdings is the answer
+        elif btype == "alpaca":
             try:
                 direct_cash, direct_positions = _fetch_direct_alpaca_positions(brokerage_id)
             except Exception as exc:
@@ -6044,7 +6195,8 @@ def api_brokerage_orders(
     account reports are here; for the account's open orders and full order
     history from the broker, use the brokerage_order_book operation through
     call_endpoint. An unknown id is a 404, and an account no instance reports
-    on is an error, never an empty list.
+    on is an error, never an empty list. Read from the broker on every call,
+    never from a cache.
     \f
     Sourced from the broker-direct live-state `recent_trades` of an instance
     using this brokerage: the same resolution path as the positions route.
@@ -6058,28 +6210,27 @@ def api_brokerage_orders(
         inst_list = res.get("instances", []) if isinstance(res, dict) else (res or [])
     except Exception:
         raise HTTPException(status_code=502, detail="Couldn't list the instances to read fills from")
+    broker_unread = False  # an equity instance on the brokerage could not read its account
     for inst in (inst_list or []):
         iid = str((inst or {}).get("id") or "")
         if not iid:
             continue
-        full = inst
-        try:
-            full = action_get_instance(conn, iid) or inst
-        except Exception:
-            pass
-        if _widget_brokerage_id(full) != brokerage_id:
+        if _instance_brokerage_id(conn, inst) != brokerage_id:
             continue
         linked += 1
-        try:
-            ls = action_get_live_state(conn, iid)
-        except Exception:
-            ls = None
+        shared = _reads_brokerage_account(inst)
+        ls = _linked_live_state(conn, iid, broker_unread and shared)
+        clean = isinstance(ls, dict) and not ls.get("broker_fetch_error")
+        if shared and not clean:
+            broker_unread = True
         if isinstance(ls, dict) and ls.get("recent_trades"):
             trades = ls.get("recent_trades") or []
             answered = True
             break
-        if isinstance(ls, dict) and not ls.get("broker_fetch_error"):
+        if clean:
             answered = True  # read cleanly: no fills is a real answer
+            if shared:
+                break  # every other equity instance on the brokerage reads this same account
     if not answered:
         if linked:
             raise HTTPException(status_code=502, detail="Couldn't read fills from any instance on this brokerage")

@@ -6026,7 +6026,10 @@ def action_summarize_backtest(conn, backtest_id):
     tables = store.table_list()   # BacktestInstances
     if "BacktestResults" not in _store.table_list():
         raise ValueError("BacktestResults table not found")
-    doc = _brs.assemble(bid)
+    # The summary reads two of the six step arrays. The whole document also
+    # carries the decisions, prices and logs -- 1.39M rows and 395 MB for a
+    # four-year 15-minute run, which took 30 s to fetch and then went unused.
+    doc = _brs.assemble(bid, keys=("backtest_trades", "portfolio_value_history"))
     if doc is None:
         raise ValueError("Backtest result not found: %s" % bid)
 
@@ -8545,12 +8548,33 @@ def action_get_portfolio_history(conn, brokerage_id, range_str="1M"):
     }
 
 
+_alpaca_http_local = threading.local()
+
+
+def _alpaca_http():
+    """This thread's requests.Session for the Alpaca REST reads below.
+
+    Keep-alive: a repeat read from the same thread reuses its open connection
+    instead of a new TCP and TLS handshake per request (the 1D history reads
+    one host twice, back to back). One session per thread, because a
+    requests.Session is not documented as thread-safe; cookies are refused,
+    so nothing one account's response sets is sent with another's request.
+    """
+    session = getattr(_alpaca_http_local, "session", None)
+    if session is None:
+        import requests as _req
+        from http.cookiejar import DefaultCookiePolicy
+        session = _req.Session()
+        session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+        _alpaca_http_local.session = session
+    return session
+
+
 def _fetch_alpaca_current_equity(key, secret, base_url):
     """Live broker-direct account equity (Alpaca /v2/account) for a fresh 1D
     tip, so the dashboard value/curve update every poll instead of every bar.
     Returns a float, or None on any failure (caller falls back to the sample)."""
-    import requests as _req
-    resp = _req.get(
+    resp = _alpaca_http().get(
         f"{base_url}/v2/account",
         headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
         timeout=10,
@@ -8563,7 +8587,6 @@ def _fetch_alpaca_current_equity(key, secret, base_url):
 
 def _fetch_alpaca_portfolio_history(key, secret, base_url, range_str):
     """Call Alpaca /v2/account/portfolio/history and return normalized timestamps+values."""
-    import requests as _req
     from datetime import datetime, timezone
 
     range_map = {
@@ -8585,7 +8608,7 @@ def _fetch_alpaca_portfolio_history(key, secret, base_url, range_str):
     params["extended_hours"] = "true"
 
     try:
-        resp = _req.get(
+        resp = _alpaca_http().get(
             f"{base_url}/v2/account/portfolio/history",
             headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
             params=params,

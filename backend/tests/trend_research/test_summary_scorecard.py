@@ -32,7 +32,7 @@ def _doc(**extra):
 def summarize(monkeypatch):
     def run(doc):
         monkeypatch.setattr(store, "table_list", lambda: ["BacktestResults"])
-        monkeypatch.setattr(brs, "assemble", lambda bid: dict(doc))
+        monkeypatch.setattr(brs, "assemble", lambda bid, keys=None: dict(doc))
         return iu.action_summarize_backtest(None, doc["id"])
     return run
 
