@@ -91,6 +91,9 @@ nonisolated class SwingFakeSource: SwingSignalsSource, @unchecked Sendable {
     var startRunError: (any Error)?
     var startRunGate: SwingTestGate?
     var startRunCalls = 0
+    /// POST .../dismiss: the ids asked, and the answer per id (default 200).
+    var dismissCalls: [String] = []
+    var dismissOutcomes: [String: SwingDismissOutcome] = [:]
 
     init(_ pending: [SwingSignal], wheelSnapshot: WheelSnapshot = .empty, approved: [SwingSignal] = []) {
         self.pending = pending
@@ -170,6 +173,11 @@ nonisolated class SwingFakeSource: SwingSignalsSource, @unchecked Sendable {
         if let regradeGate { await regradeGate.wait() }
         if let regradeError { throw regradeError }
         return regradeAnswer ?? SwingSignal(json: ["id": .string(signalId)])
+    }
+
+    func dismissSignal(instanceId: String, signalId: String) async -> SwingDismissOutcome {
+        dismissCalls.append(signalId)
+        return dismissOutcomes[signalId] ?? .dismissed
     }
 
     func startWheelRun(_ instanceId: String) async throws -> WheelRunStatus {

@@ -228,10 +228,12 @@ from interactive_utils import (
     SwingDecisionRaceError,
     SwingRegradeMismatchError,
     SwingResendConflictError,
+    SwingDismissConflictError,
     action_swing_list_signals,
     action_swing_get_signal,
     action_swing_decide_signal,
     action_swing_resend_signal,
+    action_swing_dismiss_signal,
     action_wheel_overview,
     action_swing_calibration,
     action_swing_regrade_signal,
@@ -4906,6 +4908,7 @@ def api_get_live_command(command_id: str, conn=Depends(conn_dependency), current
 # GET  /instances/{id}/swing/signals?status=     — review queue (web + iOS)
 # POST /instances/{id}/swing/signals/{sid}/decision — approve / approve_half / reject
 # POST /instances/{id}/swing/signals/{sid}/resend   — re-queue a stuck approval
+# POST /instances/{id}/swing/signals/{sid}/dismiss  — hide an approval that was not placed
 # GET  /instances/{id}/wheel                     — open puts, collateral, recent scans
 # GET  /instances/{id}/swing/calibration         — score buckets vs outcomes
 
@@ -5025,6 +5028,29 @@ def api_swing_resend_signal(instance_id: str, signal_id: str,
     if isinstance(out, dict) and out.get("uncertain"):
         return JSONResponse(status_code=202, content=jsonable_encoder(out))
     return out
+
+
+@app.post("/instances/{instance_id}/swing/signals/{signal_id}/dismiss", response_class=JSONResponse,
+          operation_id="swing_dismiss_signal", openapi_extra=mcp_policy("write"))
+def api_swing_dismiss_signal(instance_id: str, signal_id: str,
+                             conn=Depends(conn_dependency),
+                             current_user: dict = Depends(get_current_user)):
+    """Dismiss an approved card whose order was not placed (rejected,
+    failed, never picked up, canceled or expired unfilled). It stamps
+    dismissed_at / dismissed_by on the signal, which is kept for history, and
+    the signal lists leave it out from then on. It never touches the broker.
+
+    - 200: {"signal"} with dismissed_at; already dismissed answers the same.
+    - 404: unknown, or another instance's.
+    - 409: not an approved card, or its order is working, partly or fully
+      filled at the broker (a live order's card is never hidden).
+    """
+    try:
+        return _run(action_swing_dismiss_signal, conn, instance_id, signal_id,
+                    str(current_user.get("username") or current_user.get("id")
+                        or "operator"))
+    except SwingDismissConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @app.get("/instances/{instance_id}/wheel", response_class=JSONResponse,

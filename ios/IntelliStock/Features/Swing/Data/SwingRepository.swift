@@ -533,6 +533,19 @@ nonisolated struct DecisionReceipt: Hashable, Sendable {
 
 // MARK: - Repository
 
+/// What POST .../dismiss answered (swing dismiss, 2026-12-03).
+nonisolated enum SwingDismissOutcome: Hashable, Sendable {
+    /// 200 (also when it was already dismissed): the card goes.
+    case dismissed
+    /// 409: the order is live or has fills, or the card is not an approved
+    /// one. The server's sentence; the card stays.
+    case conflict(String)
+    /// 404: the signal is gone. The card goes, quietly.
+    case notFound
+    /// Anything else (401, 5xx, network). The card stays.
+    case failed(String)
+}
+
 nonisolated struct SwingRepository: Sendable {
     let client: ApiClient
 
@@ -572,6 +585,25 @@ nonisolated struct SwingRepository: Sendable {
     /// 503 not queued).
     func resend(_ instanceId: String, _ signalId: String) async throws -> DecisionReceipt {
         DecisionReceipt(json: try await client.post("/instances/\(instanceId)/swing/signals/\(signalId)/resend"))
+    }
+
+    /// POST .../dismiss (no body): takes an approved card whose order was not
+    /// placed off the list for good. Never throws; the answer is typed.
+    func dismissSignal(instanceId: String, signalId: String) async -> SwingDismissOutcome {
+        do {
+            _ = try await client.post("/instances/\(instanceId)/swing/signals/\(signalId)/dismiss")
+            return .dismissed
+        } catch let err as ApiError {
+            let detail = err.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch err.statusCode {
+            case 404: return .notFound
+            case 409: return .conflict(detail.isEmpty ? "This card can't be dismissed: its order is live at the broker." : detail)
+            case 401: return .failed("Session expired — please sign in again.")
+            default: return .failed(detail.isEmpty ? "Could not dismiss that card." : detail)
+            }
+        } catch {
+            return .failed("Could not dismiss that card: \(swingErrorText(error))")
+        }
     }
 
     /// POST .../decision with {decision, reason?, expect_regrade_count?}.
