@@ -20,9 +20,10 @@ final class PendingSignalsActions {
 /// AI-scored swing and wheel candidates that wait for a human — the web's
 /// `PendingSignalsCard` on the instance detail screen — as one `DSSection`
 /// card: each signal a row (symbol, lane, score and session; the proposal's
-/// figures; the reasoning and risks; Approve, Approve ½ and Reject), then
-/// "Your approvals", "Waiting for the broker" and "Approved, not yet sent"
-/// under their own sub-headers, and the footer under the card.
+/// figures; the reasoning and risks; Approve, Approve ½ and Reject), today's
+/// decided cards among them with their broker status in place of the
+/// buttons, then "Waiting for the broker" and "Approved, not yet sent" under
+/// their own sub-headers, and the footer under the card.
 ///
 /// Approve / Approve ½ / Reject and Re-send are REAL trading actions: each
 /// goes through its confirmation, verbatim, and its buttons stay inert while
@@ -77,30 +78,27 @@ struct PendingSignalsSection: View {
             if let error = state.refreshError {
                 SwingNoteRow(text: "Last refresh failed: \(error)")
             }
-            if state.signals.isEmpty {
+            let cards = state.cards
+            if cards.isEmpty {
                 EmptyState(
                     title: "Nothing waiting for review",
                     subtitle: "Scores from the review threshold up to the auto-approve threshold wait here"
                 )
             }
-            ForEach(state.signals, id: \.id) { s in
+            // Pending and decided cards in one list: an approved card stays
+            // where it was and says where its order stands.
+            ForEach(cards, id: \.id) { s in
                 SwingSignalRows(
                     signal: s,
+                    line: state.orderLine(s),
                     busy: state.isDeciding(s.id) || actions.inFlight.contains(s.id) || actions.confirmRunning,
                     sending: state.isDeciding(s.id) || actions.inFlight.contains(s.id),
-                    refusal: state.refusals[s.id],
                     cash: cash,
                     regrading: state.isRegrading(s.id),
                     onDecide: { decide(s, $0) },
-                    onRegrade: { regrade(s) }
+                    onRegrade: { regrade(s) },
+                    onRefresh: { model.refreshOrder(s.id) }
                 )
-            }
-            // Approvals followed through their broker command.
-            if !state.tracks.isEmpty {
-                SwingSubheaderRow(title: "Your approvals", count: state.tracks.count, warn: false)
-                ForEach(state.tracks) { track in
-                    SwingTrackRow(track: track) { model.dismissTrack(track.id) }
-                }
             }
             // 202'd approvals and re-sends: the card and its badge stay until a
             // poll settles them.
@@ -167,7 +165,13 @@ struct PendingSignalsSection: View {
                     }
                     return await model.decide(shown, decision)
                 },
-                finished: { _ in onDecided() },
+                // No toast for a 200: the card says where the order stands,
+                // and its poll ends in the one toast. A failed request says
+                // so here as well as on its card ("Not sent").
+                finished: { result in
+                    if result.outcome == .failed { showToast(Toast(result.message, style: .error)) }
+                    onDecided()
+                },
                 latest: { model.state.value?.signals.first { $0.id == signal.id } }
             )
             return
@@ -234,6 +238,19 @@ struct PendingSignalsSection: View {
     }
 }
 
+extension Toast {
+    /// A settled approval's toast; success styling only for an order the
+    /// broker took or filled.
+    init(_ notice: SwingOrderNotice) {
+        let style: Toast.Style = switch notice.tone {
+        case .success: .success
+        case .error: .error
+        case .neutral: .info
+        }
+        self.init(notice.message, style: style)
+    }
+}
+
 /// A server label in sentence case ("ENTRY" → "Entry"); acronyms the
 /// signal fields use stay upper case.
 func swingFieldLabel(_ label: String) -> String {
@@ -290,27 +307,33 @@ private struct SwingSignalHead: View {
     }
 }
 
-/// One signal awaiting a decision (`_SignalCard`), as one row of the card:
-/// the head, the proposal's figures, any collateral warning, the reasoning
-/// (long reasoning collapsed behind Show more) and risks, the last refusal,
-/// then Approve, Approve ½ and Reject.
+/// One signal card (`_SignalCard`), as one row of the card: the head, the
+/// proposal's figures, any collateral warning, the reasoning (long reasoning
+/// collapsed behind Show more) and risks, then Approve, Approve ½ and
+/// Reject. Its broker status line (`line`) stands in for the buttons while an
+/// approval is on its way and once it is decided; a decided card keeps only
+/// its head and figures. A pending card's line (Not sent) sits above them.
 private struct SwingSignalRows: View {
     let signal: SwingSignal
+    /// Where its approval stands at the broker; nil for a plain pending card.
+    let line: SwingOrderLine?
     let busy: Bool
     /// This card's own decision is in flight.
     let sending: Bool
-    /// Why the broker refused its last approval, when this device saw it.
-    let refusal: SwingRefusal?
     let cash: Double?
     /// This card's regrade request is in flight.
     var regrading = false
     let onDecide: (String) -> Void
     var onRegrade: () -> Void = {}
+    /// Refresh, once the card's poll gave up waiting for the broker.
+    var onRefresh: () -> Void = {}
 
     @State private var expanded = false
 
     var body: some View {
         let s = signal
+        let decided = s.status != "pending"
+        let showsButtons = !decided && (line.map { $0.keepsButtons && !$0.inProgress } ?? true)
         let reasoning = s.reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         let risks = s.keyRisks.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         VStack(alignment: .leading, spacing: 12) {
@@ -321,7 +344,7 @@ private struct SwingSignalRows: View {
                 session: sessionLine(s)
             )
 
-            if s.isWheel {
+            if s.isWheel, !decided {
                 SwingRegradeRows(signal: s, requesting: regrading, deciding: sending, onRegrade: onRegrade)
             }
 
@@ -336,55 +359,61 @@ private struct SwingSignalRows: View {
                 }
             }
 
-            if let warning = swingCollateralWarning(s, cash: cash) {
-                SwingNoteRow(text: warning)
-            }
-
-            if !reasoning.isEmpty {
-                reasoningView(reasoning)
-            }
-
-            if !risks.isEmpty {
-                Text("\(Text("Risks").foregroundStyle(DS.Text.muted)) \(risks.joined(separator: " · "))")
-                    .font(DS.Font.caption)
-                    .foregroundStyle(DS.Text.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            // The outcome of the last approval, when it was refused.
-            if let refusal {
-                let text = swingRefusalText(refusal.message)
-                SwingErrorCallout(title: "Not sent", text: text.headline, detail: text.detail)
-            } else if let note = swingReturnedNote(s) {
-                SwingWarnCallout(title: "Returned by the broker", text: note)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Button(refusal == nil && !s.returnedByBroker ? decisionLabel("approve") : "Approve again") {
-                        onDecide("approve")
-                    }
-                    if s.allowsHalf {
-                        Button(decisionLabel("approve_half")) { onDecide("approve_half") }
-                    }
-                    Button(decisionLabel("reject"), role: .destructive) { onDecide("reject") }
+            if !decided {
+                if let warning = swingCollateralWarning(s, cash: cash) {
+                    SwingNoteRow(text: warning)
                 }
-                .buttonStyle(.dsSecondary(size: .medium))
-                if sending {
+
+                if !reasoning.isEmpty {
+                    reasoningView(reasoning)
+                }
+
+                if !risks.isEmpty {
+                    Text("\(Text("Risks").foregroundStyle(DS.Text.muted)) \(risks.joined(separator: " · "))")
+                        .font(DS.Font.caption)
+                        .foregroundStyle(DS.Text.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                // Put back by the broker on an older API build, which sends
+                // no broker status to say why.
+                if line == nil, let note = swingReturnedNote(s) {
+                    SwingWarnCallout(title: "Returned by the broker", text: note)
+                }
+            }
+
+            if let line {
+                SwingOrderLineView(line: line, onRefresh: onRefresh)
+            }
+
+            if showsButtons {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Sending your decision…")
+                        Button(s.returnedByBroker || s.order?.state == "not_sent" ? "Approve again" : decisionLabel("approve")) {
+                            onDecide("approve")
+                        }
+                        if s.allowsHalf {
+                            Button(decisionLabel("approve_half")) { onDecide("approve_half") }
+                        }
+                        Button(decisionLabel("reject"), role: .destructive) { onDecide("reject") }
                     }
-                    .font(DS.Font.caption)
-                    .foregroundStyle(DS.Text.muted)
-                } else if busy {
-                    Text("Working…")
+                    .buttonStyle(.dsSecondary(size: .medium))
+                    if sending {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Sending your decision…")
+                        }
                         .font(DS.Font.caption)
                         .foregroundStyle(DS.Text.muted)
+                    } else if busy {
+                        Text("Working…")
+                            .font(DS.Font.caption)
+                            .foregroundStyle(DS.Text.muted)
+                    }
                 }
+                .disabled(busy)
             }
-            .disabled(busy)
         }
         .padding(.vertical, 8)
         .id(swingSignalAnchor(s.id))
@@ -534,37 +563,6 @@ private struct SwingNoteRow: View {
     }
 }
 
-/// A broker refusal on the card (the web's `ui-error`): the title and the
-/// plain headline in loss, the server's own words under them.
-private struct SwingErrorCallout: View {
-    let title: String
-    let text: String
-    var detail: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(DS.Font.bodyMedium)
-                .foregroundStyle(DS.Palette.loss)
-            Text(text)
-                .font(DS.Font.body)
-                .foregroundStyle(DS.Palette.loss)
-                .fixedSize(horizontal: false, vertical: true)
-            if let detail, !detail.isEmpty, detail != text {
-                Text(detail)
-                    .font(DS.Font.caption)
-                    .foregroundStyle(DS.Text.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .dsErrorSurface(radius: DS.Radius.control)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 /// A note that needs a look but is not an error (the broker put an approval
 /// back): an amber dot and the title over the words, on the raised surface.
 private struct SwingWarnCallout: View {
@@ -615,59 +613,70 @@ private struct SwingSubheaderRow: View {
     }
 }
 
-/// An approval followed through its broker command.
-private struct SwingTrackRow: View {
-    let track: SwingApprovalTrack
-    let onDismiss: () -> Void
+/// A card's broker status: a dot in the line's tone (a spinner while the
+/// approval is on its way) and the words, the reason under them, and Refresh
+/// once the card's poll gave up waiting.
+private struct SwingOrderLineView: View {
+    let line: SwingOrderLine
+    let onRefresh: () -> Void
+
+    /// The dot's (or spinner's) column, so the reason lines up under the words.
+    @ScaledMetric(relativeTo: .body) private var lead: CGFloat = 16
+
+    private var dot: DSStatusTone {
+        switch line.tone {
+        case .gain: .positive
+        case .loss: .error
+        case .warn: .warn
+        case .neutral: .neutral
+        }
+    }
+
+    private var color: Color {
+        if line.inProgress { return DS.Text.secondary }
+        switch line.tone {
+        case .gain: return DS.Palette.gain
+        case .loss: return DS.Palette.loss
+        case .warn: return DS.Palette.amber
+        case .neutral: return DS.Text.label
+        }
+    }
 
     var body: some View {
-        let s = track.signal
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(s.symbol)
-                    .font(DS.Font.bodyMedium)
-                    .foregroundStyle(DS.Text.primary)
-                Text(swingLaneLabel(s))
-                    .font(DS.Font.caption)
-                    .foregroundStyle(DS.Text.secondary)
-                Spacer(minLength: 0)
-                switch track.phase {
-                case .sending:
-                    ProgressView()
-                        .controlSize(.small)
-                case .sent:
-                    StatusDot("Sent", tone: .positive, font: DS.Font.caption)
-                case .refused:
-                    StatusDot("Not sent", tone: .error, font: DS.Font.caption)
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 8) {
+                    Group {
+                        if line.inProgress {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            DSStatusDot(dot)
+                        }
+                    }
+                    .frame(width: lead)
+                    Text(line.text)
+                        .font(DS.Font.bodyMedium)
+                        .foregroundStyle(color)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-            }
-            switch track.phase {
-            case .sending:
-                Text("Approved. Waiting for the broker to send it…")
-                    .font(DS.Font.body)
-                    .foregroundStyle(DS.Text.secondary)
-            case .sent:
-                Text("The broker sent the order. Check open orders for the fill.")
-                    .font(DS.Font.body)
-                    .foregroundStyle(DS.Text.label)
-            case .refused:
-                let text = swingRefusalText(track.message)
-                Text(text.headline)
-                    .font(DS.Font.body)
-                    .foregroundStyle(DS.Palette.loss)
-                if text.detail != text.headline, !text.detail.isEmpty {
-                    Text(text.detail)
+                if let reason = line.reason, !reason.isEmpty {
+                    Text(reason)
                         .font(DS.Font.caption)
-                        .foregroundStyle(DS.Text.muted)
+                        .foregroundStyle(DS.Text.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, lead + 8)
                 }
             }
-            if track.phase != .sending {
-                Button("Dismiss", action: onDismiss)
-                    .buttonStyle(.dsGhost)
-                    .padding(.leading, -12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            if line.canRefresh {
+                Button("Refresh", action: onRefresh)
+                    .buttonStyle(.dsSecondary)
+                    .accessibilityHint("Checks with the broker again")
             }
         }
-        .padding(.vertical, 8)
     }
 }
 

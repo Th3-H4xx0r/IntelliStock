@@ -229,6 +229,7 @@ from interactive_utils import (
     SwingRegradeMismatchError,
     SwingResendConflictError,
     action_swing_list_signals,
+    action_swing_get_signal,
     action_swing_decide_signal,
     action_swing_resend_signal,
     action_wheel_overview,
@@ -4927,9 +4928,29 @@ def api_swing_list_signals(instance_id: str = Path(description="A swing-trader i
                            current_user: dict = Depends(get_current_user)):
     """A swing-trader instance's signals (trade ideas with their score, size and status), newest first.
 
-    status pending lists the ones waiting for the operator's decision.
+    status pending lists the ones waiting for the operator's decision. Each
+    signal's `order` is the broker status of its approval (state such as
+    sending, working, filled or rejected, with the reason in plain words), or
+    null when it has none.
     """
     return _run(action_swing_list_signals, conn, instance_id, status, limit)
+
+
+@app.get("/instances/{instance_id}/swing/signals/{signal_id}", response_class=JSONResponse,
+         operation_id="get_swing_signal", openapi_extra=mcp_policy("read"))
+def api_swing_get_signal(instance_id: str = Path(description="A swing-trader instance's id (list_instances)."),
+                         signal_id: str = Path(description="The signal's id (list_swing_signals)."),
+                         conn=Depends(conn_dependency),
+                         current_user: dict = Depends(get_current_user)):
+    """One swing-trader signal with the broker status of its approval.
+
+    `order.state` reads sending while the broker has not placed it, then the
+    broker's answer: working, partially_filled, filled, canceled, expired or
+    rejected, or failed / not_sent when it never reached the broker, with
+    `order.reason` in plain words. `order.waiting` is true until the broker
+    has answered. 404: unknown, or another instance's.
+    """
+    return _run(action_swing_get_signal, conn, instance_id, signal_id)
 
 
 @app.post("/instances/{instance_id}/swing/signals/{signal_id}/decision", response_class=JSONResponse,
@@ -4940,7 +4961,10 @@ def api_swing_decide_signal(instance_id: str, signal_id: str, body: SwingDecisio
     """Decide a pending signal. An approval queues a submit_order LiveCommand
     that the broker rebuilds at the live price.
 
-    - 200: recorded (and, for an approval, queued).
+    - 200: recorded (and, for an approval, queued). The body's `order` (also
+      on `signal.order`) is the approval's broker status, state sending
+      until the broker answers; poll get_swing_signal for the outcome. Null
+      for a rejection.
     - 202: the approval is recorded, but the queue write raised and the
       re-read shows the command queued, the signal already moved on, or
       nothing readable. The order may be in flight: the body carries

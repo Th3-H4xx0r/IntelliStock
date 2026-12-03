@@ -232,32 +232,13 @@ nonisolated struct UncertainCard: Hashable, Sendable {
     }
 }
 
-/// Where a followed approval stands.
-nonisolated enum SwingApprovalPhase: Hashable, Sendable {
-    /// Its broker command has not finished.
-    case sending
-    /// The command completed: the broker sent the order.
-    case sent
-    /// The command failed; `message` is the broker's reason.
-    case refused
-}
-
-/// An approval (or re-send) whose 200 named a broker command, followed
-/// through `GET /live-commands/{id}` until the command finishes
-/// (swing-approvals fix, 2026-10-02).
-nonisolated struct SwingApprovalTrack: Hashable, Sendable, Identifiable {
-    let signal: SwingSignal
-    let commandId: String
-    var phase: SwingApprovalPhase = .sending
-    var message: String = ""
-
-    var id: String { signal.id }
-}
-
-/// Why the broker refused a signal's last approval, and when the app saw it.
-nonisolated struct SwingRefusal: Hashable, Sendable {
-    let message: String
-    let at: Date
+/// Where a card's short poll after an approval (or a re-send) stands
+/// (wheel-approval broker status, 2026-12-03).
+nonisolated enum SwingOrderWatch: Hashable, Sendable {
+    /// Reading the card's broker status until the broker answers.
+    case polling
+    /// The poll's minute ran out first: the card offers Refresh.
+    case timedOut
 }
 
 nonisolated struct PendingSignalsState: Hashable, Sendable {
@@ -274,16 +255,53 @@ nonisolated struct PendingSignalsState: Hashable, Sendable {
     var refreshError: String?
     /// The clock `stuck` was computed at.
     var asOf: Date?
-    /// Approvals and re-sends followed through their broker command.
-    var tracks: [SwingApprovalTrack] = []
-    /// Pending signals whose last approval the broker refused: id -> why.
-    var refusals: [String: SwingRefusal] = [:]
     /// Signal ids whose regrade request is in flight.
     var regrading: Set<String> = []
+    /// Decided cards shown in place beside the pending ones, so an approval's
+    /// broker status shows on its own card (wheel-approval broker status,
+    /// 2026-12-03): approved, approved ½, submitted or failed today in New
+    /// York, and every card approved here. Never a stuck or waiting card.
+    var decided: [SwingSignal] = []
+    /// Signal ids whose approval request is in flight: the card says
+    /// "Sending to the broker…" in place of its buttons.
+    var approving: Set<String> = []
+    /// id -> why its last approval request failed (503, a network error).
+    /// Nothing was queued: the card stays pending with its buttons.
+    var notSent: [String: String] = [:]
+    /// id -> its short poll after an approval or a re-send.
+    var watching: [String: SwingOrderWatch] = [:]
 
     func isDeciding(_ id: String) -> Bool { deciding.contains(id) }
     func isResending(_ id: String) -> Bool { resending.contains(id) }
     func isRegrading(_ id: String) -> Bool { regrading.contains(id) }
+
+    /// The pending and decided cards as one list, newest `created_at` first.
+    var cards: [SwingSignal] {
+        (signals + decided).enumerated()
+            .sorted { a, b in
+                let order = dartCompare(a.element.createdAt, b.element.createdAt)
+                return order == 0 ? a.offset < b.offset : order > 0
+            }
+            .map(\.element)
+    }
+
+    /// The status line on `s`'s card; nil for a plain pending card.
+    func orderLine(_ s: SwingSignal) -> SwingOrderLine? {
+        if approving.contains(s.id) { return .sending }
+        if let reason = notSent[s.id] { return .requestFailed(reason) }
+        if s.status == "pending" {
+            // Pending again after a transient refusal: say why, above the buttons.
+            guard let order = s.order, order.state == "not_sent" else { return nil }
+            return swingOrderLine(order)
+        }
+        if watching[s.id] == .timedOut, s.order?.waiting ?? true {
+            return .stillWaiting(reason: s.order?.reason)
+        }
+        if let order = s.order { return swingOrderLine(order) }
+        if watching[s.id] == .polling { return .sending }
+        // An older API build sends no broker status: the signal's own.
+        return SwingOrderLine(text: s.status.replacingOccurrences(of: "_", with: " ").dsSentenceCased, tone: .neutral)
+    }
 }
 
 // MARK: - The repository seam
@@ -297,7 +315,7 @@ nonisolated protocol SwingSignalsSource: Sendable {
     func decide(_ instanceId: String, _ signalId: String, _ decision: String, reason: String?, expectRegradeCount: Int?) async throws -> DecisionReceipt
     func resend(_ instanceId: String, _ signalId: String) async throws -> DecisionReceipt
     func wheel(_ instanceId: String) async throws -> WheelSnapshot
-    func commandStatus(_ commandId: String) async throws -> SwingCommandStatus
+    func signal(_ instanceId: String, _ signalId: String) async throws -> SwingSignal
     func recentSignals(_ instanceId: String, limit: Int) async throws -> [SwingSignal]
     func regradeSignal(_ instanceId: String, _ signalId: String) async throws -> SwingSignal
     func startWheelRun(_ instanceId: String) async throws -> WheelRunStatus
@@ -313,8 +331,6 @@ private struct SwingLoad {
     let error: (any Error)?
     var submitted: [SwingSignal]?
     var failed: [SwingSignal]?
-    /// The followed commands this poll could read, by command id.
-    var commands: [String: SwingCommandStatus] = [:]
 }
 
 /// The `toString()` of a Dart error: an `ApiError` prints its message.
@@ -352,31 +368,45 @@ final class PendingSignalsModel {
     @ObservationIgnored private var dismissedStuck: Set<String> = []
     /// Ids that left the waiting state for the stuck list (round 4, R3-1).
     @ObservationIgnored private var joinedStuck: Set<String> = []
-    /// Followed approvals, in the order they were made.
-    @ObservationIgnored private var trackList: [SwingApprovalTrack] = []
-    /// Pending signals whose last approval the broker refused.
-    @ObservationIgnored private var refusalMap: [String: SwingRefusal] = [:]
     /// id -> the row a regrade request answered, until the list shows its
     /// regrade (`withLocalRegrades`).
     @ObservationIgnored private var localRegrades: [String: SwingSignal] = [:]
-    /// The quick polls after an approval; nil turns them off (tests).
-    @ObservationIgnored private let followSleep: PollingSleep?
-    @ObservationIgnored private var followTask: Task<Void, Never>?
+    /// id -> the newest copy of a card approved (or re-sent) on this device,
+    /// and the generation it came from. A copy replaces it only from a read
+    /// begun later (a 200's row, a poll's answer, a list), so an older
+    /// answer never overwrites a newer one. The card shows this copy.
+    @ObservationIgnored private var followed: [String: (row: SwingSignal, gen: Int)] = [:]
+    /// Approvals made here: their poll ends in one toast (a re-send has its own).
+    @ObservationIgnored private var noticeIds: Set<String> = []
+    /// id -> the newest copy of each decided row the lists read (approved,
+    /// approved ½, submitted, failed), and the generation it came from.
+    @ObservationIgnored private var decidedCopies: [String: (row: SwingSignal, gen: Int)] = [:]
+    /// id -> its short poll after an approval or a re-send.
+    @ObservationIgnored private var watchMap: [String: SwingOrderWatch] = [:]
+    /// id -> why its last approval request failed (the card stays pending).
+    @ObservationIgnored private var notSentMap: [String: String] = [:]
+    /// The waits between a card's status reads after an approval.
+    @ObservationIgnored private let orderSleep: PollingSleep
 
-    /// The quick polls after an approval: the broker answers in about a
-    /// second, so the reason is on the card long before the 30 s poll.
-    static let followDelays: [Duration] = [.milliseconds(1500), .seconds(2), .seconds(3), .seconds(5), .seconds(8), .seconds(12)]
+    /// A card's status reads after an approval: the broker answers in about
+    /// a second, so its answer is on the card long before the 30 s poll. A
+    /// minute in all; then the card offers Refresh.
+    static let orderPollDelays: [Duration] = [1, 1, 2, 2, 3, 5, 5, 8, 8, 10, 10].map { .seconds($0) }
+
+    /// Bumped when a card starts its short poll (an approval, a re-send,
+    /// Refresh): the screen keys the task that runs `pollOrders` on it.
+    private(set) var orderPollEpoch = 0
 
     init(
         instanceId: String,
         source: @escaping () -> any SwingSignalsSource,
         clock: @escaping () -> Date = Date.init,
-        followSleep: PollingSleep? = realPollingSleep
+        orderSleep: @escaping PollingSleep = realPollingSleep
     ) {
         self.instanceId = instanceId
         self.source = source
         self.clock = clock
-        self.followSleep = followSleep
+        self.orderSleep = orderSleep
     }
 
     var value: PendingSignalsState? { state.value }
@@ -420,6 +450,7 @@ final class PendingSignalsModel {
         // A request still in flight keeps its guard across a rebuild.
         var fresh = PendingSignalsState()
         fresh.deciding = state.value?.deciding ?? []
+        fresh.approving = state.value?.approving ?? []
         fresh.regrading = state.value?.regrading ?? []
         state = .loaded(apply(fresh, gen, load))
     }
@@ -444,67 +475,120 @@ final class PendingSignalsModel {
         .run(lifecycle: lifecycle)
     }
 
-    /// The pending list and the approved lists, requested together and
-    /// settled independently (follow-up 4).
+    /// The pending list and the approved, submitted and failed lists,
+    /// requested together and settled independently (follow-up 4). The last
+    /// two feed today's decided cards and settle the 202 waiting cards.
     private func fetch() async -> SwingLoad {
         let repo = source()
         let id = instanceId
-        let waiting = uncertainCards.contains { $0.card.resolved == nil }
         async let pendingRead = Self.settle { try await repo.pendingSignals(id) }
         async let approvedRead = Self.settle { try await repo.approvedSignals(id) }
-        async let submittedRead = waiting ? Self.settle { try await repo.signalsWithStatus(id, "submitted") } : (nil, nil)
-        async let failedRead = waiting ? Self.settle { try await repo.signalsWithStatus(id, "failed") } : (nil, nil)
+        async let submittedRead = Self.settle { try await repo.signalsWithStatus(id, "submitted") }
+        async let failedRead = Self.settle { try await repo.signalsWithStatus(id, "failed") }
         let (pending, pendingError) = await pendingRead
         let (approved, approvedError) = await approvedRead
         let (submitted, submittedError) = await submittedRead
         let (failed, failedError) = await failedRead
-        let commands = await Self.readCommands(repo, trackList.filter { $0.phase == .sending }.map(\.commandId))
         return SwingLoad(
             pending: pending,
             approved: approved,
             error: pendingError ?? approvedError ?? submittedError ?? failedError,
             submitted: submitted,
-            failed: failed,
-            commands: commands
+            failed: failed
         )
     }
 
-    /// The followed commands' statuses; one that cannot be read is left out
-    /// (it stays sending) and never fails the poll.
-    nonisolated private static func readCommands(_ repo: any SwingSignalsSource, _ ids: [String]) async -> [String: SwingCommandStatus] {
-        if ids.isEmpty { return [:] }
-        return await withTaskGroup(of: (String, SwingCommandStatus)?.self) { group in
-            for id in ids {
-                group.addTask { (try? await repo.commandStatus(id)).map { (id, $0) } }
-            }
-            var out: [String: SwingCommandStatus] = [:]
-            for await entry in group { if let entry { out[entry.0] = entry.1 } }
-            return out
+    /// A list begun after a followed card's newest copy speaks for it: the
+    /// list's row (a decided read's over the pending read's) replaces it.
+    private func foldFollowed(_ gen: Int, _ load: SwingLoad) {
+        guard !followed.isEmpty else { return }
+        var found: [String: SwingSignal] = [:]
+        for row in (load.pending ?? []) + (load.approved ?? []) + (load.submitted ?? []) + (load.failed ?? []) {
+            found[row.id] = row
+        }
+        for (id, copy) in followed where gen > copy.gen {
+            if let row = found[id] { followed[id] = (row, gen) }
         }
     }
 
-    /// Settles the followed approvals this poll can speak for. A refused one
-    /// whose signal is pending again hands its reason to that card; one
-    /// that is stuck now leaves it to the stuck card's Re-send.
-    private func foldTracks(_ load: SwingLoad, stuckIds: Set<String>, _ now: Date) {
-        for i in trackList.indices where trackList[i].phase == .sending {
-            guard let status = load.commands[trackList[i].commandId], status.isTerminal else { continue }
-            if status.status == "completed" {
-                trackList[i].phase = .sent
-            } else {
-                trackList[i].phase = .refused
-                trackList[i].message = status.error.isEmpty ? "The broker did not send it." : status.error
-            }
+    /// Keeps each decided row's newest copy from the lists. A copy whose
+    /// status this load read again without it has moved on (pending again,
+    /// or to another list); one only a failed read could speak for stays.
+    /// Only today's (New York) decisions and followed cards are kept.
+    private func foldDecided(_ gen: Int, _ load: SwingLoad, _ now: Date) {
+        let reads: [(statuses: Set<String>, rows: [SwingSignal]?)] = [
+            (["approved", "approved_half"], load.approved),
+            (["submitted"], load.submitted),
+            (["failed"], load.failed),
+        ]
+        var found: [String: SwingSignal] = [:]
+        for read in reads {
+            for row in read.rows ?? [] { found[row.id] = row }
         }
-        if let pending = load.pending {
-            let ids = Set(pending.map(\.id))
-            for track in trackList where track.phase == .refused && ids.contains(track.id) {
-                refusalMap[track.id] = SwingRefusal(message: track.message, at: now)
-            }
-            trackList.removeAll { $0.phase == .refused && ids.contains($0.id) }
-            refusalMap = refusalMap.filter { ids.contains($0.key) }
+        decidedCopies = decidedCopies.filter { id, copy in
+            found[id] != nil || !reads.contains { $0.rows != nil && $0.statuses.contains(copy.row.status) }
         }
-        trackList.removeAll { stuckIds.contains($0.id) }
+        for (id, row) in found where gen >= (decidedCopies[id]?.gen ?? .min) {
+            decidedCopies[id] = (row, gen)
+        }
+        let today = nyDate(now)
+        decidedCopies = decidedCopies.filter { id, copy in
+            followed[id] != nil || copy.row.decidedAt.map(nyDate) == today
+        }
+    }
+
+    /// The pending rows with the followed cards' newest copies: a followed
+    /// card that is decided leaves the list, one pending again shows its
+    /// newest copy (added when this list does not have it yet).
+    private func withFollowed(_ rows: [SwingSignal]) -> [SwingSignal] {
+        guard !followed.isEmpty else { return rows }
+        var out = rows.compactMap { row -> SwingSignal? in
+            guard let copy = followed[row.id]?.row else { return row }
+            return copy.status == "pending" ? copy : nil
+        }
+        let listed = Set(out.map(\.id))
+        for (id, copy) in followed where copy.row.status == "pending" && !listed.contains(id) {
+            out.append(copy.row)
+        }
+        return out.enumerated()
+            .sorted { a, b in
+                let order = dartCompare(a.element.createdAt, b.element.createdAt)
+                return order == 0 ? a.offset < b.offset : order > 0
+            }
+            .map(\.element)
+    }
+
+    /// The decided cards beside the pending ones: the lists' decided rows
+    /// and the followed cards that are decided, minus `excluding` (pending,
+    /// stuck and waiting cards keep their own place), newest first.
+    private func decidedCards(excluding: Set<String>) -> [SwingSignal] {
+        var rows = decidedCopies.mapValues(\.row)
+        for (id, copy) in followed {
+            rows[id] = copy.row.status == "pending" ? nil : copy.row
+        }
+        return rows.values
+            .filter { !excluding.contains($0.id) }
+            .sorted { a, b in
+                let order = dartCompare(a.createdAt, b.createdAt)
+                return order == 0 ? a.id < b.id : order > 0
+            }
+    }
+
+    /// `state` with the pending list, the decided cards and the order
+    /// bookkeeping redrawn from what the model holds (after a 200, a poll's
+    /// answer, a drop).
+    private func redrawn(_ current: PendingSignalsState) -> PendingSignalsState {
+        var next = current
+        next.signals = withFollowed(current.signals)
+        let pendingIds = Set(next.signals.map(\.id))
+        let elsewhere = pendingIds
+            .union(next.stuck.map(\.id))
+            .union(uncertainCards.map { $0.id })
+        next.decided = decidedCards(excluding: elsewhere)
+        notSentMap = notSentMap.filter { pendingIds.contains($0.key) }
+        next.notSent = notSentMap
+        next.watching = watchMap
+        return next
     }
 
     nonisolated private static func settle(_ read: () async throws -> [SwingSignal]) async -> ([SwingSignal]?, (any Error)?) {
@@ -559,20 +643,22 @@ final class PendingSignalsModel {
         let joinedRows = (approved ?? []).filter {
             joinedStuck.contains($0.id) && !listed.contains($0.id) && !snoozed($0.id)
         }
+        foldFollowed(gen, load)
+        foldDecided(gen, load, now)
         var next = current
         if let pending {
-            next.signals = withLocalRegrades(visible(gen, pending, nonPending: (approved ?? []).map(\.id)))
+            let decided = (approved ?? []) + (load.submitted ?? []) + (load.failed ?? [])
+            next.signals = withLocalRegrades(visible(gen, pending, nonPending: decided.map(\.id)))
         }
         next.stuck = (base + joinedRows).filter {
             uncertainCard($0.id) == nil && !dismissedStuck.contains($0.id)
         }
-        foldTracks(load, stuckIds: Set(next.stuck.map(\.id)), now)
-        next.tracks = trackList
-        next.refusals = refusalMap
+        // A card on the stuck list leaves it to the stuck card's Re-send.
+        for s in next.stuck where watchMap[s.id] != nil { watchMap[s.id] = nil }
         next.uncertain = uncertainValues
         next.asOf = now
         next.refreshError = load.error.map(swingErrorText)
-        return next
+        return redrawn(next)
     }
 
     /// The fetch's pending rows minus hidden ids and ids the same fetch saw
@@ -606,13 +692,20 @@ final class PendingSignalsModel {
 
     // MARK: Decide / re-send
 
+    /// Approve, approve ½ or reject `signal`. A 200 approval keeps the card
+    /// in place, decided, and starts its short poll (`pollOrders`): the
+    /// card says where the order stands, not that it was sent.
     func decide(_ signal: SwingSignal, _ decision: String, reason: String? = nil) async -> DecisionResult {
         guard let current = state.value,
               !current.deciding.contains(signal.id),
               hidden[signal.id] == nil
         else { return DecisionResult(.ignored, "") }
+        let approving = decision != "reject"
+        notSentMap[signal.id] = nil
         var next = current
         next.deciding.insert(signal.id)
+        if approving { next.approving.insert(signal.id) }
+        next.notSent = notSentMap
         state = .loaded(next)
         do {
             let receipt = try await source().decide(
@@ -621,14 +714,21 @@ final class PendingSignalsModel {
             )
             hidden[signal.id] = generation
             forgetStuck(signal.id) // R3-2: a new decision forgets an old dismissal
-            drop(signal.id)
             if receipt.uncertain {
+                drop(signal.id)
                 let message = receipt.detail.isEmpty ? uncertainMessage() : receipt.detail
                 wait(signal)
                 return DecisionResult(.uncertain, message)
             }
-            if decision != "reject", let command = receipt.commandId {
-                follow(signal, command)
+            if approving {
+                let status = decision == "approve_half" ? "approved_half" : "approved"
+                let row = receipt.signal.flatMap { $0.id == signal.id && $0.status != "pending" ? $0 : nil }
+                    ?? SwingSignal(signal, status: status, order: nil)
+                let order = row.order ?? receipt.order ?? .sending(commandId: receipt.commandId)
+                follow(row.order == nil ? SwingSignal(row, status: row.status, order: order) : row, notify: true)
+            } else {
+                unfollow(signal.id)
+                drop(signal.id)
             }
             return DecisionResult(.recorded, decisionSuccessMessage(signal, decision))
         } catch let err as ApiError {
@@ -648,27 +748,30 @@ final class PendingSignalsModel {
                 return DecisionResult(.regraded, detail.isEmpty ? kRegradedSinceOpened : detail)
             }
             if code == 400 || code == 404 || code == 409 {
+                unfollow(signal.id)
                 drop(signal.id)
                 return DecisionResult(
                     .noLongerPending,
                     detail.isEmpty ? "This signal is no longer pending — it was decided elsewhere." : detail
                 )
             }
-            release(signal.id)
+            let message: String
             if code == 401 {
-                return DecisionResult(.failed, "Session expired — please sign in again.")
-            }
-            if code == 403 {
-                return DecisionResult(.failed, detail.isEmpty ? "You are not allowed to decide this signal." : detail)
-            }
-            if code == 503 {
+                message = "Session expired — please sign in again."
+            } else if code == 403 {
+                message = detail.isEmpty ? "You are not allowed to decide this signal." : detail
+            } else if code == 503 {
                 // Provably not queued: the signal is pending, so a retry is safe.
-                return DecisionResult(.failed, detail.isEmpty ? "Not queued — the signal is still pending; try again." : detail)
+                message = detail.isEmpty ? "Not queued — the signal is still pending; try again." : detail
+            } else {
+                message = detail.isEmpty ? "Could not record that decision." : detail
             }
-            return DecisionResult(.failed, detail.isEmpty ? "Could not record that decision." : detail)
+            release(signal.id, notSent: approving ? message : nil)
+            return DecisionResult(.failed, message)
         } catch {
-            release(signal.id)
-            return DecisionResult(.failed, "Could not record that decision: \(swingErrorText(error))")
+            let message = "Could not record that decision: \(swingErrorText(error))"
+            release(signal.id, notSent: approving ? message : nil)
+            return DecisionResult(.failed, message)
         }
     }
 
@@ -688,7 +791,10 @@ final class PendingSignalsModel {
                 wait(signal)
                 return DecisionResult(.uncertain, message)
             }
-            if let command = receipt.commandId { follow(signal, command) }
+            // The re-sent approval shows among the decided cards and follows
+            // its broker status like a fresh one (its toast is this one).
+            let order = receipt.signal?.order ?? receipt.order ?? .sending(commandId: receipt.commandId)
+            follow(SwingSignal(receipt.signal ?? signal, status: (receipt.signal ?? signal).status, order: order), notify: false)
             return DecisionResult(.recorded, "Re-sent \(signal.symbol) to the broker.")
         } catch let err as ApiError {
             let code = err.statusCode
@@ -711,40 +817,120 @@ final class PendingSignalsModel {
         }
     }
 
-    // MARK: Followed approvals
+    // MARK: Broker status after an approval (wheel-approval broker status, 2026-12-03)
 
-    /// Follows `command` for `signal`: its card shows "sending" until the
-    /// command finishes, then the outcome. An old refusal on it is forgotten.
-    private func follow(_ signal: SwingSignal, _ command: String) {
-        trackList.removeAll { $0.id == signal.id }
-        trackList.append(SwingApprovalTrack(signal: signal, commandId: command))
-        refusalMap[signal.id] = nil
+    /// Shows `row` (an approval's or a re-send's decided row) on its card in
+    /// place and starts the card's short poll. `notify`: the poll ends in a
+    /// toast (an approval made here; a re-send already said so).
+    private func follow(_ row: SwingSignal, notify: Bool) {
+        followed[row.id] = (row, generation)
+        if notify { noticeIds.insert(row.id) } else { noticeIds.remove(row.id) }
         var next = state.value ?? PendingSignalsState()
-        next.tracks = trackList
-        next.refusals = refusalMap
-        state = .loaded(next)
-        guard followSleep != nil else { return }
-        followTask?.cancel()
-        followTask = Task { [weak self] in await self?.followSending() }
+        next.signals.removeAll { $0.id == row.id }
+        next.deciding.remove(row.id)
+        next.approving.remove(row.id)
+        state = .loaded(redrawn(next))
+        watch(row.id)
     }
 
-    /// A few quick polls while any followed command is still running.
-    func followSending() async {
-        guard let followSleep else { return }
-        for delay in Self.followDelays {
-            guard trackList.contains(where: { $0.phase == .sending }) else { return }
-            do { try await followSleep(delay) } catch { return }
-            if Task.isCancelled { return }
-            await refresh()
+    /// Forgets a card's followed copy and poll (rejected, decided elsewhere).
+    private func unfollow(_ id: String) {
+        followed[id] = nil
+        noticeIds.remove(id)
+        watchMap[id] = nil
+    }
+
+    /// Starts (or restarts) `id`'s short poll.
+    private func watch(_ id: String) {
+        watchMap[id] = .polling
+        var next = state.value ?? PendingSignalsState()
+        next.watching = watchMap
+        state = .loaded(next)
+        orderPollEpoch += 1
+    }
+
+    /// Refresh on a card whose poll ran out: poll its status again.
+    func refreshOrder(_ id: String) {
+        guard followed[id] != nil, watchMap[id] != .polling else { return }
+        watch(id)
+    }
+
+    /// The short polls of the cards that are waiting on the broker. The
+    /// screen runs this in a task keyed on `orderPollEpoch`, so a new
+    /// approval or Refresh restarts it and leaving the screen stops it (an
+    /// unfinished poll starts over when the screen is back). `onNotice`
+    /// gets one toast per settled approval made here.
+    func pollOrders(onNotice: (SwingOrderNotice) -> Void = { _ in }) async {
+        let ids = watchMap.filter { $0.value == .polling }.keys.sorted()
+        guard !ids.isEmpty else { return }
+        await withTaskGroup(of: SwingOrderNotice?.self) { group in
+            for id in ids {
+                group.addTask { await self.followOrder(id) }
+            }
+            for await notice in group {
+                if let notice { onNotice(notice) }
+            }
         }
     }
 
-    /// Takes a settled approval's card off (its Dismiss button).
-    func dismissTrack(_ id: String) {
-        trackList.removeAll { $0.id == id }
+    /// One card's poll: reads its row on `orderPollDelays` until the broker
+    /// has answered (`order.waiting` false, or no `order`), or 404 drops
+    /// the card. A failed read is retried on the next delay. When the delays
+    /// run out the card says it is still waiting and offers Refresh.
+    private func followOrder(_ id: String) async -> SwingOrderNotice? {
+        for delay in Self.orderPollDelays {
+            do { try await orderSleep(delay) } catch { return nil }
+            guard !Task.isCancelled, watchMap[id] == .polling else { return nil }
+            generation += 1
+            let gen = generation
+            do {
+                let row = try await source().signal(instanceId, id)
+                if row.id == id { answer(row, gen) }
+            } catch let err as ApiError where err.statusCode == 404 {
+                forget(id)
+                return nil
+            } catch {
+                if Task.isCancelled { return nil }
+                continue
+            }
+            // Cut off (the screen went, or a newer poll took over): that
+            // poll reads again and settles it.
+            guard !Task.isCancelled, watchMap[id] == .polling else { return nil }
+            guard let row = followed[id]?.row else { return nil }
+            if let order = row.order, order.waiting { continue }
+            endWatch(id)
+            guard noticeIds.contains(id), let order = row.order else { return nil }
+            return swingOrderNotice(row.symbol, order)
+        }
+        guard watchMap[id] == .polling else { return nil }
+        watchMap[id] = .timedOut
+        if let current = state.value { state = .loaded(redrawn(current)) }
+        guard noticeIds.contains(id), let symbol = followed[id]?.row.symbol else { return nil }
+        return swingOrderTimeoutNotice(symbol)
+    }
+
+    /// A poll's answer replaces the card's row, unless a copy from a read
+    /// begun later is already on screen. Pending again (a transient refusal)
+    /// ends the hide, so Approve again goes through.
+    private func answer(_ row: SwingSignal, _ gen: Int) {
+        guard let copy = followed[row.id], gen > copy.gen else { return }
+        followed[row.id] = (row, gen)
+        if row.status == "pending" { hidden[row.id] = nil }
+        if let current = state.value { state = .loaded(redrawn(current)) }
+    }
+
+    private func endWatch(_ id: String) {
+        watchMap[id] = nil
+        if let current = state.value { state = .loaded(redrawn(current)) }
+    }
+
+    /// 404: the signal is gone (or another instance's). Drops its card.
+    private func forget(_ id: String) {
+        unfollow(id)
+        decidedCopies[id] = nil
         var next = state.value ?? PendingSignalsState()
-        next.tracks = trackList
-        state = .loaded(next)
+        next.signals.removeAll { $0.id == id }
+        state = .loaded(redrawn(next))
     }
 
     // MARK: Card bookkeeping
@@ -800,12 +986,18 @@ final class PendingSignalsModel {
         var next = state.value ?? PendingSignalsState()
         next.signals = next.signals.filter { $0.id != id }
         next.deciding.remove(id)
-        state = .loaded(next)
+        next.approving.remove(id)
+        state = .loaded(redrawn(next))
     }
 
-    private func release(_ id: String) {
+    /// The request is over and the card stays pending. `notSent`: why an
+    /// approval request failed, shown on the card above its buttons.
+    private func release(_ id: String, notSent: String? = nil) {
+        if let notSent { notSentMap[id] = notSent }
         var next = state.value ?? PendingSignalsState()
         next.deciding.remove(id)
+        next.approving.remove(id)
+        next.notSent = notSentMap
         state = .loaded(next)
     }
 

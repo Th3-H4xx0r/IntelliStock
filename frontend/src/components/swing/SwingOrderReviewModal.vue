@@ -11,8 +11,10 @@
      calls its existing submit handler with the same arguments, so the
      request is byte-for-byte what the inline confirm step sent. While that
      request is in flight both buttons are disabled; a refusal shows here and
-     the confirm can be pressed again; a recorded approval shows the sent
-     mark and closes, as on iOS.
+     the confirm can be pressed again. A recorded approval closes the review at
+     once: it is queued, not placed, so the card it came from shows the
+     broker's answer in place (Sending… then working, filled or rejected with
+     the reason). An approval whose delivery is uncertain (202) says so here.
 
      A wheel put also says when its score was made and carries the card's
      regrade warning (no longer qualifies / regrade failed), as the card does.
@@ -34,14 +36,13 @@
         :aria-labelledby="titleId"
         tabindex="-1"
       >
-        <!-- Outcome: sent, recorded-but-uncertain, or no longer pending -->
+        <!-- Outcome: recorded-but-uncertain, or no longer pending -->
         <template v-if="result">
           <div class="flex-1 flex flex-col items-center justify-center gap-3 px-6 py-16 text-center" role="status">
             <span
-              class="material-symbols-outlined text-[36px]"
-              :class="resultTone === 'gain' ? 'text-gain' : 'text-slate-400'"
+              class="material-symbols-outlined text-[36px] text-slate-400"
               aria-hidden="true"
-            >{{ resultTone === 'gain' ? 'check_circle' : 'info' }}</span>
+            >info</span>
             <h2 :id="titleId" class="text-lg font-medium text-slate-100">{{ resultTitle }}</h2>
             <p class="text-sm text-slate-400 max-w-md leading-relaxed">{{ result.message }}</p>
           </div>
@@ -226,7 +227,7 @@ const props = defineProps({
   reason: { type: String, default: '' },
   /** The decision request is in flight. */
   busy: { type: Boolean, default: false },
-  /** { kind: 'sent'|'uncertain'|'stale', message } once the request settled. */
+  /** { kind: 'uncertain'|'stale', message } once the request settled. */
   result: { type: Object, default: null },
   /** The last refusal, shown above the footer; the confirm stays available. */
   error: { type: String, default: '' },
@@ -255,10 +256,10 @@ const reasoning = computed(() => String(props.signal?.reasoning || '').trim())
 const risks = computed(() => (Array.isArray(props.signal?.key_risks) ? props.signal.key_risks : [])
   .map(r => String(r ?? '').trim()).filter(Boolean))
 
-const resultTone = computed(() => (props.result?.kind === 'sent' || props.result?.kind === 'uncertain' ? 'gain' : 'neutral'))
+// Neither outcome is a fill, so neither is green: the broker's answer shows
+// on the card.
 const resultTitle = computed(() => ({
-  sent: 'Sent to the broker',
-  uncertain: 'Approved',
+  uncertain: 'Approval recorded',
   stale: 'No longer pending',
 }[props.result?.kind] || 'Done'))
 

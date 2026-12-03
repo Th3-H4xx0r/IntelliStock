@@ -458,13 +458,14 @@ export function createStuckMemory() {
  * Round 3 minor 2: which parts of the card render. The pending list and its
  * empty state wait for a first good pending read; the waiting and stuck
  * lists render on their own, so a failed first pending read never hides an
- * approval that needs a Re-send.
+ * approval that needs a Re-send. `decided`: how many approved cards show
+ * their broker status in the list beside the pending ones.
  */
-export function cardSections({ loaded, loading, signals, stuck, uncertain }) {
+export function cardSections({ loaded, loading, signals, stuck, uncertain, decided = 0 }) {
   return {
     loadingText: Boolean(!loaded && loading),
-    empty: Boolean(loaded && !signals.length),
-    pending: Boolean(loaded && signals.length),
+    empty: Boolean(loaded && !signals.length && !decided),
+    pending: Boolean(loaded && (signals.length || decided)),
     waiting: Object.keys(uncertain || {}).length > 0,
     stuck: stuck.length > 0,
   }
@@ -949,4 +950,199 @@ export function classifyRunFailure(status, detail) {
   if (status === 503) return { message: notRunningMessage(text), refresh: false, stopPolling: false }
   if (!status) return { message: text || 'Could not reach the server.', refresh: false, stopPolling: false }
   return { message: text || `Could not start the run (${status})`, refresh: false, stopPolling: false }
+}
+
+
+// -- The broker status on a decided card (fix/wheel-approval-broker-status) ----
+//
+// An approval only records the decision and queues the broker's command; the
+// broker places the order about a second later (broker._execute_swing_approval).
+// So the card the operator approved stays where it was and reads the order's
+// real status from the server's `order` block (interactive_utils.
+// _swing_order_view): "Sending to the broker…" until the broker answers, then
+// working / filled / rejected with the reason. iOS mirrors these strings
+// (SwingPresentation.swift).
+
+/** The broker has not answered yet: a card keeps polling in these states. */
+export const ORDER_WAITING_STATES = ['sending', 'unknown']
+
+/** Delays between the reads of one approved card, then "Still waiting". */
+export const ORDER_POLL_DELAYS_MS = [1000, 1000, 2000, 2000, 3000, 5000, 5000, 8000, 8000, 10000, 10000]
+export const ORDER_POLL_BUDGET_MS = 60000
+
+/** The delay before read number `attempt` (0-based), or null once the budget is spent. */
+export function nextOrderPollDelay(attempt, elapsedMs) {
+  if (attempt >= ORDER_POLL_DELAYS_MS.length) return null
+  const delay = ORDER_POLL_DELAYS_MS[attempt]
+  return elapsedMs + delay > ORDER_POLL_BUDGET_MS ? null : delay
+}
+
+/** The row's `order` block, or null (an older API build sends none). */
+export function orderOf(signal) {
+  const o = signal?.order
+  return o && typeof o === 'object' && o.state ? o : null
+}
+
+/** Nothing further will happen to this order. */
+export const ORDER_TERMINAL_STATES = ['filled', 'rejected', 'canceled', 'expired', 'failed', 'not_sent']
+
+export function orderTerminal(order) {
+  if (!order) return false
+  if (typeof order.terminal === 'boolean') return order.terminal
+  return ORDER_TERMINAL_STATES.includes(String(order.state))
+}
+
+/** True while the broker has not answered this order. */
+export function orderWaiting(order) {
+  if (!order) return false
+  if (typeof order.waiting === 'boolean') return order.waiting
+  return ORDER_WAITING_STATES.includes(String(order.state))
+}
+
+/** "74"; "0.5"; up to 4 decimals, trailing zeros dropped. */
+export function fmtQty(value) {
+  const n = finiteOrNull(value)
+  if (n == null) return ''
+  return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(4)))
+}
+
+function atPrice(order) {
+  const p = finiteOrNull(order?.avg_price)
+  return p == null ? '' : ` @ ${fmtUsd(p)}`
+}
+
+function filledOf(order) {
+  const f = finiteOrNull(order?.filled_qty)
+  const q = finiteOrNull(order?.qty)
+  if (f == null || q == null) return f == null ? '' : fmtQty(f)
+  return `${fmtQty(f)} of ${fmtQty(q)}`
+}
+
+/**
+ * The card's one status line: { line, tone, reason, spinner, refresh } or null.
+ * tone: 'pending' (spinner) | 'neutral' | 'gain' | 'warn' | 'loss'.
+ * `sendError`: the approval POST itself failed (503, no network): nothing
+ * was queued, the card is still pending and may be approved again.
+ * `timedOut`: this page stopped waiting for the broker's answer.
+ */
+export function orderStatusView(order, { timedOut = false, sendError = '' } = {}) {
+  if (sendError) return { line: 'Not sent', tone: 'loss', reason: sendError, spinner: false, refresh: false }
+  if (!order) return null
+  const state = String(order.state || '')
+  const reason = order.reason ? String(order.reason) : null
+  const view = (line, tone, extra = {}) => ({ line, tone, reason: null, spinner: false, refresh: false, ...extra })
+  if (timedOut && orderWaiting(order)) return view('Still waiting for the broker', 'warn', { refresh: true })
+  const filled = finiteOrNull(order.filled_qty)
+  switch (state) {
+    case 'sending': return view('Sending to the broker…', 'pending', { spinner: true })
+    case 'unknown': return view('Waiting for the broker to confirm', 'warn', { reason })
+    case 'stalled': return view('Not picked up by the broker', 'warn', { reason })
+    case 'working': return view('Accepted · working at the broker', 'neutral')
+    case 'partially_filled': {
+      const part = filledOf(order)
+      return view(`Partially filled${part ? ` · ${part}` : ''}${atPrice(order)}`, 'gain')
+    }
+    case 'filled': {
+      const q = fmtQty(order.filled_qty ?? order.qty)
+      return view(`Filled${q ? ` · ${q}${atPrice(order)}` : atPrice(order)}`, 'gain')
+    }
+    case 'rejected': return view('Rejected by the broker', 'loss', { reason })
+    case 'failed': return view('Not placed', 'loss', { reason })
+    case 'not_sent': return view('Not sent', 'warn', { reason })
+    case 'canceled':
+      return view(`Canceled${filled ? ` · ${filledOf(order)} filled` : ''}`, 'neutral', { reason })
+    case 'expired':
+      return view(filled ? `Expired · ${filledOf(order)} filled` : 'Expired unfilled', 'neutral', { reason })
+    default: return view(sentenceCase(state.replace(/_/g, ' ')), 'neutral', { reason })
+  }
+}
+
+function sentenceCase(text) {
+  const s = String(text ?? '')
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : s
+}
+
+/**
+ * The one notice an approval made on this page gets once the broker has
+ * answered (or this page stopped waiting): it says what the card says.
+ * tone: 'ok' only for an order the broker took; 'error' for a refusal.
+ */
+export function orderNotice(signal, order, { timedOut = false } = {}) {
+  const sym = signal?.symbol || 'The order'
+  const reason = order?.reason ? `: ${order.reason}` : ''
+  if (!order) return null
+  if (timedOut && orderWaiting(order)) return { tone: 'warn', text: `${sym}: still waiting for the broker` }
+  const view = orderStatusView(order)
+  switch (String(order.state)) {
+    case 'filled': return { tone: 'ok', text: `${sym} ${view.line.charAt(0).toLowerCase()}${view.line.slice(1)}` }
+    case 'partially_filled': return { tone: 'ok', text: `${sym} ${view.line.charAt(0).toLowerCase()}${view.line.slice(1)}` }
+    case 'working': return { tone: 'ok', text: `${sym} accepted by the broker · working` }
+    case 'rejected': return { tone: 'error', text: `${sym} rejected by the broker${reason}` }
+    case 'failed': return { tone: 'error', text: `${sym} not placed${reason}` }
+    case 'not_sent': return { tone: 'warn', text: `${sym} not sent${reason}` }
+    case 'canceled': return { tone: 'warn', text: `${sym} canceled at the broker` }
+    case 'expired': return { tone: 'warn', text: `${sym} expired unfilled` }
+    case 'stalled': return { tone: 'warn', text: `${sym} not picked up by the broker` }
+    default: return null
+  }
+}
+
+/** Statuses a decided card can have while it shows its broker status. */
+export const DECIDED_STATUSES = ['approved', 'approved_half', 'submitted', 'failed']
+
+/** The decision was made on `today` (New York, "YYYY-MM-DD"). */
+export function decidedOn(signal, today) {
+  const t = Date.parse(signal?.decided_at ?? '')
+  return Number.isFinite(t) && nyDate(t) === today
+}
+
+/**
+ * Fold rows read from the server into the decided cards (id -> { row, stamp }).
+ * A row joins when it was decided today in New York, or approved on this page
+ * (`sessionIds`); one already shown is updated by any newer read. `stamp`
+ * orders the reads: an answer begun before the card's current copy was read
+ * never overwrites it. Ids back on the pending list (`pendingIds`, a
+ * transient refusal) leave: their pending card shows the reason.
+ */
+export function foldDecided(decided, rows, stamp, { today, sessionIds = new Set(), pendingIds = new Set() } = {}) {
+  const next = { ...(decided || {}) }
+  for (const id of Object.keys(next)) {
+    if (pendingIds.has(id)) delete next[id]
+  }
+  for (const row of rows || []) {
+    if (!row || typeof row !== 'object' || !row.id || pendingIds.has(row.id)) continue
+    if (!DECIDED_STATUSES.includes(String(row.status))) continue
+    const prior = next[row.id]
+    if (prior && prior.stamp > stamp) continue
+    if (!prior && !sessionIds.has(row.id) && !decidedOn(row, today)) continue
+    next[row.id] = { row, stamp }
+  }
+  return next
+}
+
+/** The rows of every fulfilled list read in `results` (Promise.allSettled outcomes by status). */
+export function fulfilledRows(results, statuses = DECIDED_STATUSES) {
+  const rows = []
+  for (const status of statuses) {
+    const r = results?.[status]
+    if (r?.status !== 'fulfilled') continue
+    const v = r.value
+    rows.push(...(Array.isArray(v) ? v : (Array.isArray(v?.signals) ? v.signals : [])))
+  }
+  return rows
+}
+
+/**
+ * The list the card renders: pending cards and decided cards together,
+ * newest signal first, so an approved card stays where it was. A decided
+ * card on the stuck or waiting list (`exclude`) is shown there instead.
+ */
+export function mergeCards(pending, decided, exclude = new Set()) {
+  const pendingIds = new Set((pending || []).map(s => s.id))
+  const out = (pending || []).map(signal => ({ kind: 'pending', signal }))
+  for (const [id, entry] of Object.entries(decided || {})) {
+    if (pendingIds.has(id) || exclude.has(id)) continue
+    out.push({ kind: 'decided', signal: entry.row })
+  }
+  return out.sort((a, b) => String(b.signal.created_at ?? '').localeCompare(String(a.signal.created_at ?? '')))
 }
