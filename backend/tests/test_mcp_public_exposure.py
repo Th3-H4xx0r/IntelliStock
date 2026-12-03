@@ -185,9 +185,8 @@ def test_a_self_registered_client_starts_at_read(store):
     status = {"registrations": [{"client_id": "dcr-abc", "name": "Some app",
                                  "redirect_uris": ["http://127.0.0.1:5555/cb"], "registered_at": 1_800_000_000}]}
     assert mcp_client(main.app, acting_user=None).post(SYNC, json={"status": status}).status_code == 200
-    (entry,) = mcp_settings.read_clients()[0]
-    assert (entry["client_id"], entry["status"], entry["enabled"], entry["tier"]) == ("dcr-abc", "pending", False,
-                                                                                      "read")
+    (entry,) = [item for item in mcp_settings.read_clients()[0] if item["client_id"] == "dcr-abc"]
+    assert (entry["status"], entry["enabled"], entry["tier"]) == ("pending", False, "read")
 
 
 # -- the public-exposure settings --------------------------------------------------------------------
