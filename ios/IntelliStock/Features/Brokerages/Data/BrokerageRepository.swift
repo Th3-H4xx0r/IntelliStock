@@ -34,4 +34,12 @@ nonisolated struct BrokerageRepository: Sendable {
     func testAlpaca(_ body: JSONObject) async throws -> JSONObject {
         try await client.post("/brokerages/test-alpaca", body: .object(body)).orderedObjectValue
     }
+
+    /// POST /brokerages/{id}/reveal-credentials — the stored key ID and secret,
+    /// for the signed-in user's own password (in the body, never the URL). A
+    /// wrong password is a 403, so the session survives it.
+    func revealCredentials(_ id: String, password: String) async throws -> RevealedBrokerageCredentials {
+        let json = try await client.post("/brokerages/\(id)/reveal-credentials", body: .object(["password": .string(password)]))
+        return RevealedBrokerageCredentials(json: json)
+    }
 }

@@ -1,7 +1,9 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, reactive, watch, onMounted, onBeforeUnmount } from 'vue'
 import AppShell from '../layouts/AppShell.vue'
+import BrokerageCredentialReveal from '../components/BrokerageCredentialReveal.vue'
 import { getToken } from '../utils/auth.js'
+import { copyLabel, createRevealController, emptyRevealState } from '../utils/brokerageReveal.js'
 
 const API_BASE = import.meta.env.DEV
   ? '/api'
@@ -39,6 +41,21 @@ const binanceusForm = ref({ account_name: '', key: '', secret: '', paper: true }
 const testRunning = ref(false)
 const testResult  = ref(null)
 const showTestPopup = ref(false)
+
+// Edit mode: reveal the stored key ID and secret (POST /brokerages/{id}/reveal-credentials,
+// the operator's password, one call). Component state only, never the account
+// forms below: Save cannot submit a revealed secret. Hidden after 30 s, when the
+// dialog closes, when the tab is hidden and on unmount (utils/brokerageReveal.js).
+const reveal = reactive(emptyRevealState())
+const revealCtl = createRevealController(reveal, {
+  apiBase: API_BASE,
+  headers: () => authHeaders(),
+})
+const LEGACY_PLAINTEXT_NOTE = 'Stored unencrypted. Re-enter the key and secret and save to store them encrypted.'
+
+function onVisibilityChange() {
+  if (document.hidden) revealCtl.hide()
+}
 
 // Pydantic v2 returns 422 errors as {detail: [{loc,msg,...}]}.
 // `new Error([...])` would stringify to garbage; normalize so the red banner
@@ -102,6 +119,7 @@ async function deleteAccount(id, name) {
 
 // ── Modal ─────────────────────────────────────────────────────────────────────
 function openModal() {
+  revealCtl.hide()
   editMode.value    = false
   editId.value      = null
   activeTab.value   = 'alpaca'
@@ -115,6 +133,7 @@ function openModal() {
 }
 
 function openEditModal(acct) {
+  revealCtl.hide()
   editMode.value    = true
   editId.value      = acct.id
   activeTab.value   = acct.brokerage_type
@@ -135,6 +154,7 @@ function openEditModal(acct) {
 function closeModal() {
   if (submitting.value) return
   showModal.value = false
+  revealCtl.hide()
   // R16: clear test-suite state so stale results from a previous account
   // don't bleed into the next add/edit session.
   testResult.value = null
@@ -409,6 +429,13 @@ function statusDot(status) {
 }
 
 onMounted(fetchAccounts)
+onMounted(() => document.addEventListener('visibilitychange', onVisibilityChange))
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  revealCtl.hide()
+})
+// Every way the dialog closes (Cancel, the backdrop, the timed close after a save).
+watch(showModal, open => { if (!open) revealCtl.hide() })
 </script>
 
 <template>
@@ -577,15 +604,58 @@ onMounted(fetchAccounts)
                   class="ui-input" />
               </div>
               <div>
-                <label class="ui-field-label">API key ID</label>
+                <div class="mb-2 flex items-center justify-between gap-2">
+                  <label class="ui-field-label mb-0">API key ID</label>
+                  <button v-if="editMode" type="button" @click="revealCtl.toggle('keyId')"
+                    class="ui-icon-btn size-7 -my-1"
+                    :aria-label="reveal.values ? 'Hide the stored credentials' : 'Reveal the stored API key ID'"
+                    :title="reveal.values ? 'Hide' : 'Reveal the stored API key ID'"
+                    :aria-expanded="reveal.prompt === 'keyId' || !!reveal.values">
+                    <span class="material-symbols-outlined text-[18px]">{{ reveal.values ? 'visibility_off' : 'visibility' }}</span>
+                  </button>
+                </div>
                 <input v-model="alpacaForm.key" type="text" placeholder="PKXXXXXXXXXXXXXXXXXXXXXXXX"
                   class="ui-input font-mono" />
+                <BrokerageCredentialReveal v-if="editMode"
+                  label="API key ID"
+                  :prompt-open="reveal.prompt === 'keyId'"
+                  :revealed="!!reveal.values"
+                  :value="reveal.values ? reveal.values.keyId : ''"
+                  :busy="reveal.busy"
+                  :error="reveal.error"
+                  :copy-label="copyLabel(reveal, 'keyId')"
+                  v-model:password="reveal.password"
+                  @submit="revealCtl.submit(editId)"
+                  @cancel="revealCtl.hide()"
+                  @copy="revealCtl.copy('keyId')" />
               </div>
               <div>
-                <label class="ui-field-label">Secret key<span v-if="editMode" class="text-slate-500 ml-1">(leave blank to keep existing)</span></label>
+                <div class="mb-2 flex items-center justify-between gap-2">
+                  <label class="ui-field-label mb-0">Secret key<span v-if="editMode" class="text-slate-500 ml-1">(leave blank to keep existing)</span></label>
+                  <button v-if="editMode" type="button" @click="revealCtl.toggle('secret')"
+                    class="ui-icon-btn size-7 -my-1"
+                    :aria-label="reveal.values ? 'Hide the stored credentials' : 'Reveal the stored secret key'"
+                    :title="reveal.values ? 'Hide' : 'Reveal the stored secret key'"
+                    :aria-expanded="reveal.prompt === 'secret' || !!reveal.values">
+                    <span class="material-symbols-outlined text-[18px]">{{ reveal.values ? 'visibility_off' : 'visibility' }}</span>
+                  </button>
+                </div>
                 <input v-model="alpacaForm.secret" type="password"
                   :placeholder="editMode ? 'Leave blank to keep existing secret' : '••••••••••••••••••••••••••••••••••••••••'"
                   class="ui-input font-mono" />
+                <BrokerageCredentialReveal v-if="editMode"
+                  label="Secret key"
+                  :prompt-open="reveal.prompt === 'secret'"
+                  :revealed="!!reveal.values"
+                  :value="reveal.values ? reveal.values.secret : ''"
+                  :busy="reveal.busy"
+                  :error="reveal.error"
+                  :copy-label="copyLabel(reveal, 'secret')"
+                  :note="reveal.values && !reveal.values.encryptedAtRest ? LEGACY_PLAINTEXT_NOTE : ''"
+                  v-model:password="reveal.password"
+                  @submit="revealCtl.submit(editId)"
+                  @cancel="revealCtl.hide()"
+                  @copy="revealCtl.copy('secret')" />
               </div>
               <div class="flex items-center gap-3">
                 <button type="button" @click="alpacaForm.paper = !alpacaForm.paper"
@@ -663,15 +733,58 @@ onMounted(fetchAccounts)
                   class="ui-input" />
               </div>
               <div>
-                <label class="ui-field-label">API key</label>
+                <div class="mb-2 flex items-center justify-between gap-2">
+                  <label class="ui-field-label mb-0">API key</label>
+                  <button v-if="editMode" type="button" @click="revealCtl.toggle('keyId')"
+                    class="ui-icon-btn size-7 -my-1"
+                    :aria-label="reveal.values ? 'Hide the stored credentials' : 'Reveal the stored API key'"
+                    :title="reveal.values ? 'Hide' : 'Reveal the stored API key'"
+                    :aria-expanded="reveal.prompt === 'keyId' || !!reveal.values">
+                    <span class="material-symbols-outlined text-[18px]">{{ reveal.values ? 'visibility_off' : 'visibility' }}</span>
+                  </button>
+                </div>
                 <input v-model="binanceusForm.key" type="text" placeholder="Binance.US API key"
                   class="ui-input font-mono" />
+                <BrokerageCredentialReveal v-if="editMode"
+                  label="API key"
+                  :prompt-open="reveal.prompt === 'keyId'"
+                  :revealed="!!reveal.values"
+                  :value="reveal.values ? reveal.values.keyId : ''"
+                  :busy="reveal.busy"
+                  :error="reveal.error"
+                  :copy-label="copyLabel(reveal, 'keyId')"
+                  v-model:password="reveal.password"
+                  @submit="revealCtl.submit(editId)"
+                  @cancel="revealCtl.hide()"
+                  @copy="revealCtl.copy('keyId')" />
               </div>
               <div>
-                <label class="ui-field-label">Secret key<span v-if="editMode" class="text-slate-500 ml-1">(leave blank to keep existing)</span></label>
+                <div class="mb-2 flex items-center justify-between gap-2">
+                  <label class="ui-field-label mb-0">Secret key<span v-if="editMode" class="text-slate-500 ml-1">(leave blank to keep existing)</span></label>
+                  <button v-if="editMode" type="button" @click="revealCtl.toggle('secret')"
+                    class="ui-icon-btn size-7 -my-1"
+                    :aria-label="reveal.values ? 'Hide the stored credentials' : 'Reveal the stored secret key'"
+                    :title="reveal.values ? 'Hide' : 'Reveal the stored secret key'"
+                    :aria-expanded="reveal.prompt === 'secret' || !!reveal.values">
+                    <span class="material-symbols-outlined text-[18px]">{{ reveal.values ? 'visibility_off' : 'visibility' }}</span>
+                  </button>
+                </div>
                 <input v-model="binanceusForm.secret" type="password"
                   :placeholder="editMode ? 'Leave blank to keep existing secret' : '••••••••••••••••••••••••••••••••••••••••'"
                   class="ui-input font-mono" />
+                <BrokerageCredentialReveal v-if="editMode"
+                  label="Secret key"
+                  :prompt-open="reveal.prompt === 'secret'"
+                  :revealed="!!reveal.values"
+                  :value="reveal.values ? reveal.values.secret : ''"
+                  :busy="reveal.busy"
+                  :error="reveal.error"
+                  :copy-label="copyLabel(reveal, 'secret')"
+                  :note="reveal.values && !reveal.values.encryptedAtRest ? LEGACY_PLAINTEXT_NOTE : ''"
+                  v-model:password="reveal.password"
+                  @submit="revealCtl.submit(editId)"
+                  @cancel="revealCtl.hide()"
+                  @copy="revealCtl.copy('secret')" />
               </div>
               <div class="flex items-center gap-3">
                 <button type="button" @click="binanceusForm.paper = !binanceusForm.paper"
