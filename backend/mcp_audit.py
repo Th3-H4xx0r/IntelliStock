@@ -61,6 +61,8 @@ OUTCOMES = frozenset({
     "client_created", "client_updated", "client_removed", "client_registered",
     # Public exposure: a client refused by its tier at the gate, and the operator's public sign-in switch.
     "tier", "public_exposure_confirmed", "public_exposure_withdrawn",
+    # POST /brokerages/{id}/reveal-credentials (api/brokerage_reveal.py), a human-only route.
+    "credentials_revealed", "credentials_reveal_refused", "credentials_reveal_limited",
 })
 
 
