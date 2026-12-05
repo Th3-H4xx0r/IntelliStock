@@ -57,7 +57,7 @@ final class BrokeragesModel {
     }
 
     /// The row subtitle: the old card badge (`Alpaca · Paper|Live`, else the
-    /// type) then the account number, e.g. "Alpaca · Paper · PA3IBY5S84PG".
+    /// type) then the account number, e.g. "Alpaca · Paper · PA3SHAREDPP0".
     nonisolated static func rowSubtitle(_ account: Brokerage) -> String {
         var parts = [typeLabel(account.brokerageType)]
         if account.brokerageType == "alpaca" { parts.append(account.paper ? "Paper" : "Live") }

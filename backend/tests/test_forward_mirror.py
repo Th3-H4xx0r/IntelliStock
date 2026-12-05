@@ -157,8 +157,12 @@ def _status_obj(v):
     return types.SimpleNamespace(value=v)
 
 
+ACCOUNT = "PA3F14PAPER0"      # a stand-in: the code holds no account number
+SWING = "PA3SWINGPAP0"
+
+
 class FakeClient:
-    def __init__(self, now, positions=(), account_number=fm.DEFAULT_ACCOUNT_NUMBER, equity=10000.0, multiplier=2,
+    def __init__(self, now, positions=(), account_number=ACCOUNT, equity=10000.0, multiplier=2,
                  fractionable=None, open_orders=(), fail_submit=(), fail_poll=False, final_status="filled"):
         self.now = now
         self.positions = list(positions)
@@ -225,6 +229,7 @@ def _mirror(store, client, clock, nxt=HOLD, last=dt.date(2026, 11, 6), advance=N
             clock[0] += advance
         return last, nxt
 
+    kw.setdefault("account_number", ACCOUNT)
     m = fm.Mirror(store=store, client=client, prices_fn=lambda syms: {s: 100.0 for s in syms},
                   brokerage_id=fm.DEFAULT_BROKERAGE_ID, frozen_dir="/nope", data_dir="/nope", next_fn=next_fn,
                   now_fn=lambda: clock[0], sleep_fn=lambda s: None, **kw)
@@ -455,6 +460,7 @@ def test_after_a_rejected_leg_a_hold_inside_the_band_does_not_rebalance_the_book
 
 def _executor(store, client, clock, **kw):
     """An executor has no rule of its own: no ``next_fn`` is injected."""
+    kw.setdefault("account_number", ACCOUNT)
     return fm.Mirror(store=store, client=client, prices_fn=lambda syms: {s: 100.0 for s in syms},
                      brokerage_id=fm.DEFAULT_BROKERAGE_ID, frozen_dir="/nope", data_dir="/nope",
                      now_fn=lambda: clock[0], sleep_fn=lambda s: None, role="executor",
@@ -579,13 +585,42 @@ def test_the_executor_and_a_full_mirror_share_the_at_most_once_state(store):
     assert len(client.submitted) == 4
 
 
-@pytest.mark.parametrize("kw", [dict(account_number="PA37JPXGU196"),
+@pytest.mark.parametrize("kw", [dict(account_number=SWING, forbidden_accounts={SWING}),
+                                dict(account_number=SWING.lower() + " ", forbidden_accounts={SWING}),
                                 dict(brokerage_id="1169c5e6-3308-438b-a6ed-406b55328d51")])
 def test_the_off_limits_account_cannot_be_configured(store, kw):
     args = dict(store=store, client=None, prices_fn=None, brokerage_id=fm.DEFAULT_BROKERAGE_ID,
-                frozen_dir="/nope", data_dir="/nope")
+                frozen_dir="/nope", data_dir="/nope", account_number=ACCOUNT)
     with pytest.raises(fm.MirrorRefused, match="off limits"):
         fm.Mirror(**{**args, **kw})
+
+
+def test_no_account_number_is_refused(store):
+    with pytest.raises(fm.MirrorRefused, match="no account number"):
+        fm.Mirror(store=store, client=None, prices_fn=None, brokerage_id=fm.DEFAULT_BROKERAGE_ID,
+                  frozen_dir="/nope", data_dir="/nope")
+
+
+def test_the_account_comes_from_the_brokerage_row_and_the_off_limits_row_names_its_own(store):
+    off_limits = next(iter(fm.FORBIDDEN_BROKERAGE_IDS))
+    store.insert("BrokerageAccounts", [
+        {"id": fm.DEFAULT_BROKERAGE_ID, "alpaca_account_number": " " + ACCOUNT.lower()},
+        {"id": off_limits, "alpaca_account_number": SWING},
+        {"id": "same-account-other-row", "alpaca_account_number": SWING}])
+    assert fm.resolve_accounts(store, fm.DEFAULT_BROKERAGE_ID) == (ACCOUNT, frozenset({SWING}))
+    assert fm.resolve_accounts(store, fm.DEFAULT_BROKERAGE_ID, "pa0ther00000")[0] == "PA0THER00000"
+    number, forbidden = fm.resolve_accounts(store, "same-account-other-row")
+    assert number in forbidden                      # build() refuses it
+    assert fm.resolve_accounts(store, "no-such-row") == ("", frozenset({SWING}))
+
+
+def test_a_live_account_that_is_off_limits_is_refused_at_boot(store):
+    clock = _at(20, 40)
+    m = _mirror(store, FakeClient(lambda: clock[0], account_number=SWING), clock,
+                account_number=SWING.lower())
+    m.forbidden_accounts = frozenset({SWING})
+    with pytest.raises(fm.MirrorRefused, match="off limits"):
+        m.check_account()
 
 
 def test_the_service_role_comes_from_the_environment(monkeypatch):

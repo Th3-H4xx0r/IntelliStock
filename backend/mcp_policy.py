@@ -145,6 +145,8 @@ class McpConfig:
     cap_concurrent_backtests: int
     max_body_bytes: int
     approval_exec_stale_s: int
+    #: Brokerage rows whose account is protected under any row that carries it.
+    protected_brokerages: frozenset[str] = frozenset()
 
     @property
     def usable(self) -> bool:
@@ -163,7 +165,9 @@ class McpConfig:
             port=_env_int(env, "MCP_API_PORT", 8012),
             allowed_cidr=_env_cidr(env, "MCP_ALLOWED_CIDR", "172.31.250.10/32"),
             protected_instances=_env_set(env, "MCP_PROTECTED_INSTANCES", "f14-paper,swing-paper"),
-            protected_accounts=_env_set(env, "MCP_PROTECTED_ACCOUNTS", "PA37JPXGU196", upper=True),
+            protected_accounts=_env_set(env, "MCP_PROTECTED_ACCOUNTS", "", upper=True),
+            protected_brokerages=_env_set(env, "MCP_PROTECTED_BROKERAGES",
+                                          "1169c5e6-3308-438b-a6ed-406b55328d51"),
             approval_ttl_s=_env_int(env, "MCP_APPROVAL_TTL_S", 900),
             cap_cost_per_day=_env_int(env, "MCP_CAP_COST_PER_DAY", 20),
             cap_approvals_per_day=_env_int(env, "MCP_CAP_APPROVALS_PER_DAY", 50),
@@ -380,10 +384,20 @@ def _resolve_money_state(policy: dict, path_params: Mapping[str, str], body: obj
 
     if base in ("live", "unknown"):
         return base
-    protected = (not touched_instances.isdisjoint(cfg.protected_instances)
-                 or any(_account_number(brokerages.get(b)) in cfg.protected_accounts
-                        for b in touched_brokerages))
-    return "protected" if protected else base
+    # An account is protected by number, or by being the one stored on a protected
+    # brokerage row: the same account under another row is then protected too.
+    if (not touched_instances.isdisjoint(cfg.protected_instances)
+            or not touched_brokerages.isdisjoint(cfg.protected_brokerages)):
+        return "protected"
+    numbers = {_account_number(brokerages.get(b)) for b in touched_brokerages} - {""}
+    if not numbers:
+        return base
+    if numbers & cfg.protected_accounts:
+        return "protected"
+    # Read only when an account was touched; a failed read raises, which the
+    # caller turns into "unknown".
+    stored = {_account_number(store.get(_BROKERAGES, b)) for b in cfg.protected_brokerages}
+    return "protected" if numbers & stored else base
 
 
 def resolve_money_state(policy: dict, path_params: Mapping[str, str], body: object,

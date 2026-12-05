@@ -44,7 +44,7 @@ The gate's contract is pinned in `backend/tests/test_nexus_pit_capture.py`.
 |---|---|
 | instance | `alpaca-paper-pit` |
 | strategy doc | **182** (`Nexus Only — PAPER PIT capture`) |
-| brokerage | `bf78ad0c-…` — Alpaca **paper**, account `PA3IBY5S84PG` |
+| brokerage | `bf78ad0c-…` — Alpaca **paper**, account `PA3SHAREDPP0` |
 | cadence | 900s, matching `alpaca-main` |
 
 ### Why a separate strategy doc, not a second instance on 179

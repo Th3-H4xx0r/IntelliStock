@@ -1,4 +1,4 @@
-# INTELLISTOCK_SCHEMA: {"strategy": "strategy_f14", "weight": 1.0, "execution_position": 10, "decision_phase": "pre", "execution_scope": "run_once", "conditions": {}, "config": {"strategy_f14_enabled": false, "brokerage_id": "b0d7dc67-f12b-4959-83db-0d324c6bc517", "account_number": "PA3TRLBV6ZNZ", "instance_id": "f14-paper", "dry_run": false, "act_minutes": 25}}
+# INTELLISTOCK_SCHEMA: {"strategy": "strategy_f14", "weight": 1.0, "execution_position": 10, "decision_phase": "pre", "execution_scope": "run_once", "conditions": {}, "config": {"strategy_f14_enabled": false, "brokerage_id": "b0d7dc67-f12b-4959-83db-0d324c6bc517", "account_number": "", "instance_id": "f14-paper", "dry_run": false, "act_minutes": 25}}
 # INTELLISTOCK_DESCRIPTION: F14_F paper mirror — holds the frozen forward-test book (SPY / MTUM / IWD / DBMF, IEF when the rule says so, 1.4-2.0x gross on margin) on the TMasters Swing paper account. The rule itself runs in the f14-mirror service, which publishes one signal a day; this lane rebalances to it 25 to 3 minutes before the close. PAPER ONLY; it has no backtest.
 """Strategy F14 lane: the F14_F paper mirror as an IntelliStock strategy.
 

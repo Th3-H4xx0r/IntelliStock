@@ -19,7 +19,7 @@
 - Datastore (CLAUDE.md): all DB access goes through `from db import store` (`get / run / filter / insert / update / replace_if / delete / count / sql`), and no module opens a connection. DDL lives only in `backend/db/schema.py`: no `CREATE INDEX` at a call site, and never SQL `BETWEEN`. Timestamps are fixed-width ISO strings `%Y-%m-%dT%H:%M:%S.%fZ`, so bytewise `COLLATE "C"` order is chronological. Every new module binds `store` at module level, so a test can `monkeypatch.setattr(module, "store", store)`.
 - Human (JWT) callers see no behaviour change except the two the contract mandates: `GET /health` gains `"mcp_schema_hash"`, and a request bearing `MCP_SERVICE_TOKEN` on the public listener gets 401. Real money trades through this API (instance `alpaca-main`).
 - The contract is binding. Task 17 writes this plan's additive changes back into the contract file, in the same PR.
-- Defaults (contract §7): `MCP_ENABLED` false; `MCP_API_PORT` 8012; `MCP_ALLOWED_CIDR` 172.31.250.0/24; `MCP_SERVICE_TOKEN` at least 32 bytes; `MCP_PROTECTED_INSTANCES` f14-paper,swing-paper; `MCP_PROTECTED_ACCOUNTS` PA37JPXGU196; `MCP_APPROVAL_TTL_S` 900; `MCP_CAP_COST_PER_DAY` 20, `MCP_CAP_APPROVALS_PER_DAY` 50, `MCP_CAP_CALLS_PER_MIN` 60, `MCP_CAP_WRITES_PER_MIN` 10, `MCP_CAP_CONCURRENT_BACKTESTS` 1.
+- Defaults (contract §7): `MCP_ENABLED` false; `MCP_API_PORT` 8012; `MCP_ALLOWED_CIDR` 172.31.250.0/24; `MCP_SERVICE_TOKEN` at least 32 bytes; `MCP_PROTECTED_INSTANCES` f14-paper,swing-paper; `MCP_PROTECTED_ACCOUNTS` PA3SWINGPAP0; `MCP_APPROVAL_TTL_S` 900; `MCP_CAP_COST_PER_DAY` 20, `MCP_CAP_APPROVALS_PER_DAY` 50, `MCP_CAP_CALLS_PER_MIN` 60, `MCP_CAP_WRITES_PER_MIN` 10, `MCP_CAP_CONCURRENT_BACKTESTS` 1.
 - Fixed values (spec/contract): device activation delay 600 s; decision `ts` skew 60 s; idempotency TTL 86400 s; approval result cap 262144 bytes. Idempotency-Key must match `^[A-Za-z0-9._:-]{1,128}$`. Every hash in this plan (body_sha256, args, schema) is the sha256 hex of `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`.
 - No new dependencies. `cryptography>=41` is already in `backend/requirements.txt`, and anyio comes with Starlette. Do not edit `docker-compose.yml`: build D owns `mcp_net` and the mcp service, and the api reads `MCP_*` from `.env` through its existing `env_file`.
 - Secrets: the service token, Authorization headers and secret-named request fields never reach a log line or an McpAudit row.
@@ -185,7 +185,7 @@ def test_config_defaults():
     assert cfg.enabled is False and cfg.service_token is None and cfg.port == 8012
     assert str(cfg.allowed_cidr) == "172.31.250.0/24"
     assert cfg.protected_instances == frozenset({"f14-paper", "swing-paper"})
-    assert cfg.protected_accounts == frozenset({"PA37JPXGU196"})
+    assert cfg.protected_accounts == frozenset({"PA3SWINGPAP0"})
     assert (cfg.approval_ttl_s, cfg.cap_cost_per_day, cfg.cap_approvals_per_day, cfg.cap_calls_per_min,
             cfg.cap_writes_per_min, cfg.cap_concurrent_backtests) == (900, 20, 50, 60, 10, 1)
     assert (cfg.max_body_bytes, cfg.approval_exec_stale_s) == (1048576, 600)
@@ -210,8 +210,8 @@ def test_bad_ints_fall_back_and_zero_is_allowed():
     assert McpConfig.from_env({"MCP_CAP_COST_PER_DAY": "0"}).cap_cost_per_day == 0
 
 def test_protected_accounts_are_normalised():
-    assert McpConfig.from_env({"MCP_PROTECTED_ACCOUNTS": " pa37jpxgu196 , PA3X ,"}).protected_accounts == \
-        frozenset({"PA37JPXGU196", "PA3X"})
+    assert McpConfig.from_env({"MCP_PROTECTED_ACCOUNTS": " pa3swingpap0 , PA3X ,"}).protected_accounts == \
+        frozenset({"PA3SWINGPAP0", "PA3X"})
 
 def test_canonical_request_sha256_follows_the_contract():
     body = {"b": "é", "a": 1}
@@ -304,9 +304,9 @@ any exception anywhere -> "unknown"
   | id | fields |
   |---|---|
   | b-live | `alpaca_paper: False`, `alpaca_account_number: "LIVE123"` |
-  | b-paper | `alpaca_paper: True`, `alpaca_account_number: "PA3IBY5S84PG"` |
-  | b-f14 | `alpaca_paper: True`, `alpaca_account_number: "PA3TRLBV6ZNZ"` |
-  | b-swing | `alpaca_paper: True`, `alpaca_account_number: " pa37jpxgu196 "` |
+  | b-paper | `alpaca_paper: True`, `alpaca_account_number: "PA3SHAREDPP0"` |
+  | b-f14 | `alpaca_paper: True`, `alpaca_account_number: "PA3F14PAPER0"` |
+  | b-swing | `alpaca_paper: True`, `alpaca_account_number: " pa3swingpap0 "` |
   | b-kalshi-live | `kalshi_environment: "live"` |
   | b-kalshi-demo | `kalshi_environment: "demo"` |
   | b-odd | no flags |
@@ -319,7 +319,7 @@ any exception anywhere -> "unknown"
   | paper-1 | b-paper | 201 | |
   | f14-paper | b-f14 | 207 | |
   | swing-paper | b-swing | 202 | |
-  | other-on-pa37 | b-swing | 204 | |
+  | other-on-swing | b-swing | 204 | |
   | no-broker | none | 205 | |
   | kalshi-real | b-kalshi-live | | kalshi, `kalshi_config {"live_enabled": True, "paper_mode": False}` |
   | kalshi-dry | b-kalshi-live | | kalshi, `{"live_enabled": False, "paper_mode": True}` |
@@ -336,7 +336,7 @@ CFG = McpConfig.from_env({})
 
 @pytest.mark.parametrize("iid,expected", [
     ("alpaca-main", "live"), ("paper-1", "paper"), ("no-broker", "none"), ("missing", "unknown"),
-    ("f14-paper", "protected"), ("swing-paper", "protected"), ("other-on-pa37", "protected"),
+    ("f14-paper", "protected"), ("swing-paper", "protected"), ("other-on-swing", "protected"),
     ("kalshi-real", "live"), ("kalshi-dry", "paper"), ("kalshi-demo", "paper"), ("odd-1", "unknown")])
 def test_instance_target(store, monkeypatch, iid, expected):
     use_store(monkeypatch, store); seed_money_fixture(store)

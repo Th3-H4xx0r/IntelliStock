@@ -83,13 +83,13 @@ def use_store(monkeypatch, store) -> None:
 def seed_money_fixture(store) -> None:
     """Brokerages, instances and strategies covering every money state (test_mcp_money_state).
 
-    b-swing carries PA37JPXGU196 untrimmed and lower-case, so a match has to normalize it.
+    b-swing carries PA3SWINGPAP0 untrimmed and lower-case, so a match has to normalize it.
     """
     store.insert("BrokerageAccounts", [
         {"id": "b-live", "alpaca_paper": False, "alpaca_account_number": "LIVE123"},
-        {"id": "b-paper", "alpaca_paper": True, "alpaca_account_number": "PA3IBY5S84PG"},
-        {"id": "b-f14", "alpaca_paper": True, "alpaca_account_number": "PA3TRLBV6ZNZ"},
-        {"id": "b-swing", "alpaca_paper": True, "alpaca_account_number": " pa37jpxgu196 "},
+        {"id": "b-paper", "alpaca_paper": True, "alpaca_account_number": "PA3SHAREDPP0"},
+        {"id": "b-f14", "alpaca_paper": True, "alpaca_account_number": "PA3F14PAPER0"},
+        {"id": "b-swing", "alpaca_paper": True, "alpaca_account_number": " pa3swingpap0 "},
         {"id": "b-kalshi-live", "kalshi_environment": "live"},
         {"id": "b-kalshi-demo", "kalshi_environment": "demo"},
         {"id": "b-odd"},
@@ -99,7 +99,7 @@ def seed_money_fixture(store) -> None:
         {"id": "paper-1", "brokerage_id": "b-paper", "strategy_id": 201},
         {"id": "f14-paper", "brokerage_id": "b-f14", "strategy_id": 207},
         {"id": "swing-paper", "brokerage_id": "b-swing", "strategy_id": 202},
-        {"id": "other-on-pa37", "brokerage_id": "b-swing", "strategy_id": 204},
+        {"id": "other-on-swing", "brokerage_id": "b-swing", "strategy_id": 204},
         {"id": "no-broker", "strategy_id": 205},
         {"id": "kalshi-real", "brokerage_id": "b-kalshi-live", "kind": "kalshi",
          "kalshi_config": {"live_enabled": True, "paper_mode": False}},

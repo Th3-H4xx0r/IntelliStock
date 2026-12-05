@@ -23,7 +23,7 @@ not fixable with daily price triggers (ht_crash_cap.txt: 24 variants, no change)
 
 ## Where it runs
 - Instance `strategy-ht-paper`, document "Strategy HT paper (TQQQ stepped 0.375)", brokerage
-  "Alpaca Paper" bf78ad0c-3073-4aac-97a5-a29c7b043404 (PA3IBY5S84PG), shared with lab
+  "Alpaca Paper" bf78ad0c-3073-4aac-97a5-a29c7b043404 (PA3SHAREDPP0), shared with lab
   instances, so the instance runs in clean-room mode with its own $10,000 baseline. Granularity
   86400 like alpaca-main. Universe QQQ / TQQQ / BIL. Never alpaca-main; never the F14 mirror's
   account (the swing account was the operator's first choice and was ruled out for that reason).

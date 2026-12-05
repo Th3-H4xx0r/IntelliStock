@@ -69,18 +69,43 @@ MIRROR = "f14-paper"
 TABLE = "ForwardMirrorLedger"
 STATE_ID = f"{MIRROR}|state"
 
-# The "TMasters Swing" paper account PA3TRLBV6ZNZ (stored in IntelliStock as
-# the "Alpaca Crypto Paper" brokerage). 2026-11-09: the operator ruled that
-# PA37JPXGU196 ("Swing Trade Paper", 1169c5e6...) must not be touched, so the
+# The mirror's paper account is the one stored on the DEFAULT_BROKERAGE_ID row.
+# 2026-11-09: the operator ruled that the "Swing Trade Paper" account (row
+# 1169c5e6...) must not be touched, so the
 # mirror is pinned back here; it refuses with `unauthorized` until this row's
 # API keys are regenerated in Alpaca and saved in the web UI. The shared
-# "Alpaca Paper" row (PA3IBY5S84PG) hosts strategy-ht-paper and must never be
+# "Alpaca Paper" row hosts strategy-ht-paper and must never be
 # traded from here.
 DEFAULT_BROKERAGE_ID = "b0d7dc67-f12b-4959-83db-0d324c6bc517"
-DEFAULT_ACCOUNT_NUMBER = "PA3TRLBV6ZNZ"
-#: Operator ruling 2026-11-09: never bind anything to this account, whatever the config says.
-FORBIDDEN_ACCOUNT_NUMBERS = frozenset({"PA37JPXGU196"})
+#: "" = the account number stored on the brokerage row. Account numbers are
+#: deployment data: none is written in this repository.
+DEFAULT_ACCOUNT_NUMBER = ""
+#: Operator ruling 2026-11-09: never bind anything to this brokerage row or to the
+#: account stored on it, whatever the config says (see ``resolve_accounts``).
 FORBIDDEN_BROKERAGE_IDS = frozenset({"1169c5e6-3308-438b-a6ed-406b55328d51"})
+
+
+def _acct(value) -> str:
+    return str(value or "").strip().upper()
+
+
+#: Further off-limits account numbers, as a comma list in F14_MIRROR_FORBIDDEN_ACCOUNTS.
+FORBIDDEN_ACCOUNT_NUMBERS = frozenset(
+    _acct(n) for n in (os.environ.get("F14_MIRROR_FORBIDDEN_ACCOUNTS") or "").split(",") if _acct(n))
+
+
+def resolve_accounts(store, brokerage_id: str, account_number: str = ""):
+    """(the mirror's account number, every off-limits account number).
+
+    An empty ``account_number`` means the one stored on the brokerage row. The
+    off-limits set is the configured numbers plus the number stored on each
+    FORBIDDEN_BROKERAGE_IDS row, so the account stays refused under any row."""
+    def stored(bid):
+        row = store.get("BrokerageAccounts", bid)
+        return _acct(row.get("alpaca_account_number")) if isinstance(row, dict) else ""
+
+    forbidden = (frozenset(FORBIDDEN_ACCOUNT_NUMBERS) | frozenset(stored(b) for b in FORBIDDEN_BROKERAGE_IDS)) - {""}
+    return _acct(account_number) or stored(brokerage_id), forbidden
 #: The instance that hosts the ``strategy_f14`` lane (scripts/f14_instance_setup.py).
 DEFAULT_INSTANCE_ID = "f14-paper"
 ROLES = ("full", "signal", "executor")
@@ -345,11 +370,16 @@ class Mirror:
                  next_fn: Optional[Callable] = None,
                  now_fn: Callable = lambda: dt.datetime.now(dt.timezone.utc), sleep_fn: Callable = time.sleep,
                  role: str = "full", own_instance_id: Optional[str] = None,
-                 act_minutes: float = ACT_MINUTES):
+                 act_minutes: float = ACT_MINUTES, forbidden_accounts=frozenset()):
         if role not in ROLES:
             raise ValueError(f"unknown mirror role {role!r}")
-        if account_number in FORBIDDEN_ACCOUNT_NUMBERS or brokerage_id in FORBIDDEN_BROKERAGE_IDS:
+        account_number = _acct(account_number)
+        self.forbidden_accounts = (frozenset(FORBIDDEN_ACCOUNT_NUMBERS)
+                                   | frozenset(_acct(a) for a in forbidden_accounts)) - {""}
+        if account_number in self.forbidden_accounts or brokerage_id in FORBIDDEN_BROKERAGE_IDS:
             raise MirrorRefused("that account is off limits")
+        if not account_number:
+            raise MirrorRefused("no account number: none is configured and the brokerage row stores none")
         self.role = role
         # The one instance allowed to run on this brokerage: the lane's own host.
         # ``full`` trades by itself, so it tolerates none.
@@ -410,9 +440,11 @@ class Mirror:
     # -- safety ------------------------------------------------------------
     def check_account(self):
         acct = self.client.get_account()
-        number = str(getattr(acct, "account_number", "") or "")
+        number = _acct(getattr(acct, "account_number", ""))
         if not number.startswith("PA"):
             raise MirrorRefused("account is not an Alpaca paper account")
+        if number in self.forbidden_accounts:
+            raise MirrorRefused("that account is off limits")
         if number != self.account_number:
             raise MirrorRefused(f"account {number} is not the pinned mirror account")
         if getattr(acct, "trading_blocked", False) or getattr(acct, "account_blocked", False):
@@ -766,7 +798,7 @@ def _with_timeout(client, seconds: int = 30):
     return client
 
 
-def build(*, brokerage_id: str, account_number: str, role: str = "full", dry_run: bool = False,
+def build(*, brokerage_id: str, account_number: str = "", role: str = "full", dry_run: bool = False,
           own_instance_id: Optional[str] = None, frozen_dir: str = "/frozen", data_dir: str = "/data",
           act_minutes: float = ACT_MINUTES) -> Mirror:
     """A mirror over the real store and the brokerage row's own Alpaca paper keys."""
@@ -778,7 +810,10 @@ def build(*, brokerage_id: str, account_number: str, role: str = "full", dry_run
     from alpaca.trading.client import TradingClient
 
     bid = brokerage_id
-    if account_number in FORBIDDEN_ACCOUNT_NUMBERS or bid in FORBIDDEN_BROKERAGE_IDS:
+    if bid in FORBIDDEN_BROKERAGE_IDS:
+        raise MirrorRefused("that account is off limits")
+    account_number, forbidden = resolve_accounts(store, bid, account_number)
+    if account_number in forbidden:
         raise MirrorRefused("that account is off limits")
     creds = resolve_alpaca_brokerage_credentials(store.get("BrokerageAccounts", bid), expected_brokerage_id=bid)
     if creds.paper is not True:
@@ -796,7 +831,7 @@ def build(*, brokerage_id: str, account_number: str, role: str = "full", dry_run
 
     return Mirror(store=store, client=client, prices_fn=prices, brokerage_id=bid, frozen_dir=frozen_dir,
                   data_dir=data_dir, account_number=account_number, dry_run=dry_run, role=role,
-                  own_instance_id=own_instance_id, act_minutes=act_minutes)
+                  own_instance_id=own_instance_id, act_minutes=act_minutes, forbidden_accounts=forbidden)
 
 
 def env_role() -> str:

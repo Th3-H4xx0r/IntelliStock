@@ -21,7 +21,7 @@ from strategy_ht import DEFAULTS  # noqa: E402
 
 DOC_NAME = "Strategy HT paper (TQQQ stepped 0.375)"
 INSTANCE_ID = "strategy-ht-paper"
-#: "Alpaca Paper" (PA3IBY5S84PG), the shared paper account; chosen by the operator 2026-11-09.
+#: "Alpaca Paper", the shared paper account; chosen by the operator 2026-11-09.
 BROKERAGE_ID = "bf78ad0c-3073-4aac-97a5-a29c7b043404"
 F14_MIRROR_BROKERAGE_ID = "1169c5e6-3308-438b-a6ed-406b55328d51"
 PROTECTED_DOC_IDS = frozenset({"200", "201"})

@@ -5,11 +5,11 @@
     python3 scripts/f14_instance_setup.py --start    # ...and start it
 
 The instance runs the `strategy_f14` lane (backend/strategies/strategy_f14.py)
-on the "TMasters Swing" paper account PA3TRLBV6ZNZ, stored in IntelliStock as
+on the "TMasters Swing" paper account, stored in IntelliStock as
 the "Alpaca Crypto Paper" brokerage. The `f14-mirror` compose service must be in
 its `signal` role (the compose default) or the lane has nothing to trade from.
 
-Idempotent. Refuses docs 200/201 and the off-limits PA37JPXGU196 brokerage, and
+Idempotent. Refuses docs 200/201 and the off-limits brokerage, and
 never touches alpaca-main. Runbook: docs/runbooks/f14-paper-mirror.md
 """
 from __future__ import annotations
@@ -24,10 +24,10 @@ sys.path.insert(0, os.path.join(_ROOT, "scripts"))
 DOC_NAME = "F14 paper mirror (frozen forward test)"
 INSTANCE_ID = "f14-paper"           # forward_mirror.DEFAULT_INSTANCE_ID: the signal service tolerates only this one
 INSTANCE_NAME = "F14 paper mirror"
-#: "Alpaca Crypto Paper" row = the operator's "TMasters Swing" account PA3TRLBV6ZNZ.
+#: "Alpaca Crypto Paper" row = the operator's "TMasters Swing" account.
 BROKERAGE_ID = "b0d7dc67-f12b-4959-83db-0d324c6bc517"
-ACCOUNT_NUMBER = "PA3TRLBV6ZNZ"
-OFF_LIMITS_BROKERAGE_ID = "1169c5e6-3308-438b-a6ed-406b55328d51"    # PA37JPXGU196
+ACCOUNT_NUMBER = ""              # "" = the number stored on the brokerage row
+OFF_LIMITS_BROKERAGE_ID = "1169c5e6-3308-438b-a6ed-406b55328d51"
 PROTECTED_DOC_IDS = frozenset({"200", "201"})
 INITIAL_VALUE = 10000.0
 #: Alpaca instances are clean-room regardless; setting it makes the launcher
@@ -77,7 +77,7 @@ def main(call=None, argv=None) -> int:
     if call is None:
         from _api import call as call  # noqa: PLW0127
     if BROKERAGE_ID == OFF_LIMITS_BROKERAGE_ID:
-        raise SystemExit("REFUSING: PA37JPXGU196 is off limits.")
+        raise SystemExit("REFUSING: that brokerage is off limits.")
 
     _, docs = call("GET", "/strategies")
     existing = next((d for d in _rows(docs) if d.get("name") == DOC_NAME), None)

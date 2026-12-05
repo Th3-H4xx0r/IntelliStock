@@ -463,8 +463,8 @@ actively dangerous with nexus's negative measured selection alpha.
 |---|---|---|---|
 | `alpaca-main` | **False** | **None** ⚠️ | REAL MONEY. Refuses to launch until `initial_value` is set |
 | `main` | False | 6434.48 | retired Robinhood, do not start |
-| `test` | True | 10000 | crypto soak, Alpaca paper `PA3TRLBV6ZNZ`, running clean |
-| `alpaca-paper-pit` | True | 6000 | PIT capture, doc-182, Alpaca paper `PA3IBY5S84PG` |
+| `test` | True | 10000 | crypto soak, Alpaca paper `PA3F14PAPER0`, running clean |
+| `alpaca-paper-pit` | True | 6000 | PIT capture, doc-182, Alpaca paper `PA3SHAREDPP0` |
 
 - **doc-179 (real money) UNTOUCHED** — no `core_*`, no `min_hold_*`, no `rank_band_*`.
   ⚠️ It DOES have `residual_sleeve_enabled=True` with `core_sleeve_enabled` **absent** —
