@@ -235,4 +235,6 @@ def test_outcomes_cover_the_gate_vocabulary():
             "admin_command_failed"} <= OUTCOMES
     # The OAuth client registry.
     assert {"client_created", "client_updated", "client_removed", "client_registered"} <= OUTCOMES
-    assert len(OUTCOMES) == 33
+    # POST /brokerages/{id}/reveal-credentials (api/brokerage_reveal.py).
+    assert {"credentials_revealed", "credentials_reveal_refused", "credentials_reveal_limited"} <= OUTCOMES
+    assert len(OUTCOMES) == 36

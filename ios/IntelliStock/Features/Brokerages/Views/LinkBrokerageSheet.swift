@@ -13,12 +13,15 @@ struct LinkBrokerageSheet: View {
 
     @Environment(AppServices.self) private var services
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var form: LinkBrokerageFormModel?
+    /// Edit mode on an Alpaca or Binance.US account: reveal the stored key ID and secret.
+    @State private var reveal: BrokerageCredentialRevealModel?
 
     var body: some View {
         Group {
             if let form {
-                LinkBrokerageForm(form: form, onSubmitted: finish, onClose: { dismiss() })
+                LinkBrokerageForm(form: form, reveal: reveal, onSubmitted: finish, onClose: { dismiss() })
             } else {
                 DS.Surface.card
             }
@@ -28,6 +31,22 @@ struct LinkBrokerageSheet: View {
             if form == nil {
                 let services = services
                 form = LinkBrokerageFormModel(editAccount: editAccount, repository: { services.brokerageRepository })
+                if let account = editAccount, BrokerageCredentialRevealModel.supports(account.brokerageType) {
+                    reveal = BrokerageCredentialRevealModel(
+                        brokerageId: account.id,
+                        repository: { services.brokerageRepository },
+                        biometrics: services.biometrics
+                    )
+                }
+            }
+        }
+        // Revealed credentials never outlive the sheet or the foreground.
+        .onDisappear { reveal?.hide() }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background: reveal?.sceneEnteredBackground()
+            case .inactive: reveal?.sceneBecameInactive()
+            default: break
             }
         }
     }
@@ -42,6 +61,7 @@ struct LinkBrokerageSheet: View {
 
 private struct LinkBrokerageForm: View {
     @Bindable var form: LinkBrokerageFormModel
+    let reveal: BrokerageCredentialRevealModel?
     let onSubmitted: () async -> Void
     let onClose: () -> Void
 
@@ -126,8 +146,9 @@ private struct LinkBrokerageForm: View {
         DSField("Account name") {
             FormTextField("e.g. My paper trading", text: $form.alpacaName)
         }
-        DSField("API key ID") {
+        DSField("API key ID", accessory: { revealButton(.keyId, label: "API key ID") }) {
             FormTextField("PKXXXXXXXXXXXXXXXXXXXXXXXX", text: $form.alpacaKey, mono: true)
+            revealArea(.keyId, label: "API key ID")
         }
         secretField(text: $form.alpacaSecret)
         FormToggle(
@@ -157,6 +178,8 @@ private struct LinkBrokerageForm: View {
                     Text("(leave blank to keep existing)")
                         .foregroundStyle(DS.Text.muted)
                 }
+                Spacer(minLength: 0)
+                revealButton(.secret, label: "secret key")
             }
             .font(DS.Font.body)
             FormTextField(
@@ -165,6 +188,29 @@ private struct LinkBrokerageForm: View {
                 mono: true,
                 secure: true
             )
+            revealArea(.secret, label: "Secret key", showsAtRestNote: true)
+        }
+    }
+
+    // MARK: Reveal stored credentials (edit mode)
+
+    /// The eye beside a credential's label; nothing when this sheet cannot reveal.
+    @ViewBuilder
+    private func revealButton(_ field: BrokerageCredentialRevealModel.Field, label: String) -> some View {
+        if let reveal {
+            // Negative padding keeps the label row its usual height.
+            BrokerageRevealButton(reveal: reveal, field: field, label: label)
+                .padding(.vertical, -8)
+        }
+    }
+
+    /// The prompt or the revealed value under a credential field. Never bound to `form`,
+    /// so Save cannot submit a revealed secret.
+    @ViewBuilder
+    private func revealArea(_ field: BrokerageCredentialRevealModel.Field, label: String,
+                            showsAtRestNote: Bool = false) -> some View {
+        if let reveal {
+            BrokerageRevealArea(reveal: reveal, field: field, label: label, showsAtRestNote: showsAtRestNote)
         }
     }
 
@@ -188,8 +234,9 @@ private struct LinkBrokerageForm: View {
         DSField("Account name") {
             FormTextField("e.g. Binance.US paper", text: $form.binanceName)
         }
-        DSField("API key") {
+        DSField("API key", accessory: { revealButton(.keyId, label: "API key") }) {
             FormTextField("Binance.US API key", text: $form.binanceKey, mono: true)
+            revealArea(.keyId, label: "API key")
         }
         secretField(text: $form.binanceSecret)
         FormToggle(
