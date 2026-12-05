@@ -146,7 +146,7 @@ private struct BrokerageSheetTarget: Identifiable {
 }
 
 /// One account — the web's brokerage row: the name over "Alpaca · Paper ·
-/// PA3IBY5S84PG", the status as a dot and a word (active live, expired
+/// PA3SHAREDPP0", the status as a dot and a word (active live, expired
 /// failed, anything else amber), and a refresh error in 12 pt loss red
 /// under it. The last-refreshed time is in the edit sheet.
 private struct BrokerageAccountRow: View {

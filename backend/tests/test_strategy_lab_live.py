@@ -126,7 +126,7 @@ class OldAdapter(FakeAdapter):
 PAPER_INSTANCE = {"id": IID, "brokerage_id": BID}
 PAPER_BROKERAGE = {"id": BID, "brokerage_type": "alpaca", "alpaca_paper": True,
                    "alpaca_base_url": "https://paper-api.alpaca.markets",
-                   "alpaca_account_number": "PA3IBY5S84PG"}
+                   "alpaca_account_number": "PA3SHAREDPP0"}
 
 
 @pytest.fixture

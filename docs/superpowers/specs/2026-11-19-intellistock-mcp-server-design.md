@@ -193,11 +193,11 @@ requests per day; 60 calls/min, 10 writes/min. Over a cap → 429 with the reset
 Numbers are config, not code.
 
 **Protected paper targets.** Some paper targets must not change without the operator:
-f14-paper runs a frozen forward test, and Alpaca account PA37JPXGU196 belongs to the
+f14-paper runs a frozen forward test, and Alpaca account PA3SWINGPAP0 belongs to the
 swing-paper instance only. A config list (MCP_PROTECTED_INSTANCES,
 MCP_PROTECTED_ACCOUNTS — account numbers, not names) makes money-class routes on those
 targets, and edits to strategy documents they use, require approval exactly as if
-they were live. Defaults: instances f14-paper and swing-paper; account PA37JPXGU196.
+they were live. Defaults: instances f14-paper and swing-paper; account PA3SWINGPAP0.
 
 **Audit.** Table McpAudit, one row per MCP call, allowed or not: ts, client, user,
 operation_id, method, path, args sha256 + redacted summary, idempotency key, outcome,
@@ -390,7 +390,7 @@ Separate PRs, each merged by the operator outside market hours:
 The operator went autonomous mid-design; these were decided by the designer and are
 listed for review: sign-in from the operator's own devices (ACL admits them); 120 s
 refresh-reuse grace for Jarvis's multi-process token file; protected paper targets
-(f14-paper, swing-paper, PA37JPXGU196) gated like live; app-update upload/rollback
+(f14-paper, swing-paper, PA3SWINGPAP0) gated like live; app-update upload/rollback
 never exposed; a cost flag with a daily budget for paid jobs; signed (Secure Enclave)
 approvals rather than UI-only Face ID.
 

@@ -52,7 +52,7 @@ class Rig:
         self.store = OrderLifecycleStore(InMemoryLifecycleBackend())
         self.ns = broker_fns()
         self.service = LiveOrderService(
-            account_id="PA3IBY5S84PG", instance_id=IID,
+            account_id="PA3SHAREDPP0", instance_id=IID,
             snapshot_provider=self._snapshot, transport=self.adapter.submit_order,
             lookup_by_client_id=self.adapter.get_order_by_client_id, lifecycle_store=self.store)
 
@@ -300,7 +300,7 @@ def test_the_live_tick_flattens_an_unpriced_leg_at_nav_zero(live_world):
 PAPER_INSTANCE = {"id": IID, "brokerage_id": "bk"}
 PAPER_BROKERAGE = {"id": "bk", "brokerage_type": "alpaca", "alpaca_paper": True,
                    "alpaca_base_url": "https://paper-api.alpaca.markets",
-                   "alpaca_account_number": "PA3IBY5S84PG"}
+                   "alpaca_account_number": "PA3SHAREDPP0"}
 REAL_INSTANCE = {"id": "alpaca-main", "brokerage_id": "live"}
 REAL_BROKERAGE = {"id": "live", "brokerage_type": "alpaca", "alpaca_paper": False,
                   "alpaca_base_url": "https://api.alpaca.markets", "alpaca_account_number": "123456789"}

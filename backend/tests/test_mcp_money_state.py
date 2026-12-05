@@ -20,7 +20,8 @@ from mcp_policy import (
 P_INST = {"class": "money", "target": {"instance": "instance_id"}}
 P_BROK = {"class": "money", "target": {"brokerage": "brokerage_id"}}
 P_STRAT = {"class": "money", "target": {"strategy": "strategy_id"}}
-CFG = McpConfig.from_env({})
+# b-swing is the protected row: its account is protected under any row that carries it.
+CFG = McpConfig.from_env({"MCP_PROTECTED_BROKERAGES": "b-swing"})
 
 
 @pytest.fixture
@@ -32,7 +33,7 @@ def seeded(store, monkeypatch):
 
 @pytest.mark.parametrize("iid,expected", [
     ("alpaca-main", "live"), ("paper-1", "paper"), ("no-broker", "none"), ("missing", "unknown"),
-    ("f14-paper", "protected"), ("swing-paper", "protected"), ("other-on-pa37", "protected"),
+    ("f14-paper", "protected"), ("swing-paper", "protected"), ("other-on-swing", "protected"),
     ("kalshi-real", "live"), ("kalshi-dry", "paper"), ("kalshi-demo", "paper"), ("odd-1", "unknown")])
 def test_instance_target(seeded, iid, expected):
     assert resolve_money_state(P_INST, {"instance_id": iid}, None, CFG) == expected
@@ -117,14 +118,26 @@ def test_live_and_unknown_outrank_protected(seeded):
 
 
 def test_protection_follows_config(seeded):
-    cfg = McpConfig.from_env({"MCP_PROTECTED_INSTANCES": "", "MCP_PROTECTED_ACCOUNTS": ""})
+    cfg = McpConfig.from_env({"MCP_PROTECTED_INSTANCES": "", "MCP_PROTECTED_ACCOUNTS": "",
+                              "MCP_PROTECTED_BROKERAGES": ""})
     assert resolve_money_state(P_INST, {"instance_id": "f14-paper"}, None, cfg) == "paper"
-    assert resolve_money_state(P_INST, {"instance_id": "other-on-pa37"}, None, cfg) == "paper"
+    assert resolve_money_state(P_INST, {"instance_id": "other-on-swing"}, None, cfg) == "paper"
 
 
 def test_store_failure_is_unknown(seeded, monkeypatch):
     monkeypatch.setattr(mcp_policy.store, "run", Mock(side_effect=RuntimeError("db down")))
     assert resolve_money_state(P_INST, {"instance_id": "paper-1"}, None, CFG) == "unknown"
+
+
+def test_a_protected_rows_account_is_protected_under_another_row(seeded):
+    seeded.insert("BrokerageAccounts", {"id": "b-swing-twin", "alpaca_paper": True,
+                                        "alpaca_account_number": "PA3SWINGPAP0"})
+    body = {"brokerage_id": "b-swing-twin"}
+    assert resolve_money_state(P_INST, {"instance_id": "paper-1"}, body, CFG) == "protected"
+    unprotected = McpConfig.from_env({"MCP_PROTECTED_BROKERAGES": ""})
+    assert resolve_money_state(P_INST, {"instance_id": "paper-1"}, body, unprotected) == "paper"
+    by_number = McpConfig.from_env({"MCP_PROTECTED_BROKERAGES": "", "MCP_PROTECTED_ACCOUNTS": "pa3swingpap0"})
+    assert resolve_money_state(P_INST, {"instance_id": "paper-1"}, body, by_number) == "protected"
 
 
 def test_brokerage_read_failure_is_unknown(seeded, monkeypatch):

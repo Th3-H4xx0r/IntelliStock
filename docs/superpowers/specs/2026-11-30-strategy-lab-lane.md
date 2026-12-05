@@ -214,7 +214,7 @@ Read from the code on main c6df8df2 (line numbers are this branch's).
   GET /v2/account on 2026-07-06 (docs.alpaca.markets changelog 2026-06-03),
   so the adapter reads 0 and the block is in practice inert for every lane;
   it is left unchanged outside this lane. The paper account itself
-  (PA3IBY5S84PG, read 2026-12-02 through GET /instances/strategy-ht-paper/
+  (PA3SHAREDPP0, read 2026-12-02 through GET /instances/strategy-ht-paper/
   live-state) shows equity $9,576 and buying_power $26,882, which is 4x
   (equity minus maintenance margin on its BIL): the new intraday framework,
   not the old 2x for a sub-$25k account. The app exposes no PDT field.

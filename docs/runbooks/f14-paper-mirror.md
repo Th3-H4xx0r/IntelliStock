@@ -2,8 +2,8 @@
 
 The `f14-mirror` compose service (`backend/forward_mirror.py`) trades the frozen
 forward-test rule F14_F_live (`research/forward-test-2026-11/`) on one Alpaca
-**paper** account: "TMasters Swing", `PA3TRLBV6ZNZ`, stored as the "Alpaca Crypto
-Paper" brokerage (`b0d7dc67…`). PA37JPXGU196 ("Swing Trade Paper") is OFF LIMITS by
+**paper** account: "TMasters Swing", `PA3F14PAPER0`, stored as the "Alpaca Crypto
+Paper" brokerage (`b0d7dc67…`). PA3SWINGPAP0 ("Swing Trade Paper") is OFF LIMITS by
 operator ruling (2026-11-09). The mirror refuses with `unauthorized` until the
 `b0d7dc67…` row's API keys are regenerated in Alpaca and saved in the web UI.
 
@@ -114,7 +114,7 @@ The mirror refuses (`MirrorRefused`, a `refused` or boot row) if any of these
 holds:
 
 - the brokerage row is not `alpaca_paper: true`;
-- the account number isn't the pinned `PA3TRLBV6ZNZ`
+- the account number isn't the pinned `PA3F14PAPER0`
   (`F14_MIRROR_ACCOUNT_NUMBER`);
 - the account has an open order whose client id doesn't start with `f14m-`;
 - the account holds anything outside SPY/IEF/MTUM/IWD/DBMF;

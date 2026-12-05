@@ -299,7 +299,7 @@ The operator asked for both of these on 2026-10-02.
 ### Brokerages · Models · Token Usage · Agent Runs · Nexus · Learning · Notifications
 
 - **Brokerages:**
-  - rows: brand logo, name, subtitle "Alpaca · Paper · PA3IBY5S84PG", trailing status dot;
+  - rows: brand logo, name, subtitle "Alpaca · Paper · PA3SHAREDPP0", trailing status dot;
   - tap: an edit sheet; swipe: Remove (confirmation kept); `+` toolbar: Link Brokerage;
   - no eyebrow/headline block.
 - **Models:**

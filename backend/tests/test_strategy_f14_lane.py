@@ -11,7 +11,7 @@ if _BACKEND not in sys.path:
     sys.path.insert(0, _BACKEND)
 
 import forward_mirror as fm  # noqa: E402
-from test_forward_mirror import HOLD, FakeClient, _at  # noqa: E402
+from test_forward_mirror import ACCOUNT, HOLD, SWING, FakeClient, _at  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "strategy_f14_lane_under_test", os.path.join(_BACKEND, "strategies", "strategy_f14.py"))
@@ -31,6 +31,8 @@ def rig(store, monkeypatch):
 
     def build(**kw):
         built.append(kw)
+        # What fm.build does with the brokerage rows: "" means the row's own number.
+        kw = {**kw, "account_number": kw.get("account_number") or ACCOUNT, "forbidden_accounts": {SWING}}
         return fm.Mirror(store=store, client=client, prices_fn=lambda syms: {s: 100.0 for s in syms},
                          frozen_dir="/nope", data_dir="/nope", now_fn=lambda: clock[0],
                          sleep_fn=lambda s: None, **kw)
@@ -65,14 +67,14 @@ def test_the_schema_header_ships_disabled_and_pinned_to_the_allowed_account():
     assert schema["strategy"] == "strategy_f14" and schema["execution_scope"] == "run_once"
     assert schema["config"] == lane.DEFAULTS
     assert schema["config"]["strategy_f14_enabled"] is False
-    assert schema["config"]["account_number"] == "PA3TRLBV6ZNZ"
+    assert schema["config"]["account_number"] == ""      # the brokerage row names the account
 
 
 def test_it_always_returns_nothing_to_the_broker_and_trades_through_the_mirror(rig):
     _signal(rig.store)
     assert _run() == {}
     assert len(rig.client.submitted) == 4                   # the initial sync, sent by the mirror
-    assert rig.built == [dict(brokerage_id=fm.DEFAULT_BROKERAGE_ID, account_number="PA3TRLBV6ZNZ",
+    assert rig.built == [dict(brokerage_id=fm.DEFAULT_BROKERAGE_ID, account_number="",
                               role="executor", own_instance_id="f14-paper", dry_run=False, act_minutes=25.0)]
     assert any("StrategyF14 acted" in line for line in rig.lines)
     assert any(line.startswith("[f14] ") for line in rig.lines)     # the mirror's own lines reach the instance log
@@ -108,7 +110,7 @@ def test_a_refused_boot_is_retried_on_the_next_tick(rig):
     rig.client.account.account_number = "PA0THER00000"
     assert _run() == {}
     assert rig.client.submitted == [] and lane._mirrors == {}
-    rig.client.account.account_number = "PA3TRLBV6ZNZ"
+    rig.client.account.account_number = ACCOUNT
     assert _run() == {}
     assert len(rig.client.submitted) == 4
 
@@ -122,6 +124,6 @@ def test_an_unexpected_error_never_reaches_the_broker(rig):
 
 def test_the_off_limits_account_is_refused_even_if_configured(rig):
     _signal(rig.store)
-    assert _run(config={**ON, "account_number": "PA37JPXGU196"}) == {}
+    assert _run(config={**ON, "account_number": SWING}) == {}
     assert rig.client.submitted == []
     assert any("off limits" in line for line in rig.lines)

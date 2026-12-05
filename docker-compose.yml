@@ -495,7 +495,7 @@ services:
 
   f14-mirror:
     # Forward-test paper mirror (backend/forward_mirror.py): runs the frozen
-    # F14_F rule for the "TMasters Swing" paper account (PA3TRLBV6ZNZ), never any other.
+    # F14_F rule for the "TMasters Swing" paper account, never any other.
     # Since 2026-11-11 it only publishes the daily signal; the f14-paper
     # instance's strategy_f14 lane places the orders (see F14_MIRROR_ROLE).
     # It refuses to trade unless every file in the read-only frozen dir matches

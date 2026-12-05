@@ -64,7 +64,8 @@ def test_config_defaults():
     assert cfg.enabled is False and cfg.service_token is None and cfg.port == 8012
     assert str(cfg.allowed_cidr) == "172.31.250.10/32"
     assert cfg.protected_instances == frozenset({"f14-paper", "swing-paper"})
-    assert cfg.protected_accounts == frozenset({"PA37JPXGU196"})
+    assert cfg.protected_accounts == frozenset()         # no account number lives in the code
+    assert cfg.protected_brokerages == frozenset({"1169c5e6-3308-438b-a6ed-406b55328d51"})
     assert (cfg.approval_ttl_s, cfg.cap_cost_per_day, cfg.cap_approvals_per_day, cfg.cap_calls_per_min,
             cfg.cap_writes_per_min, cfg.cap_concurrent_backtests) == (900, 20, 50, 60, 10, 1)
     assert (cfg.max_body_bytes, cfg.approval_exec_stale_s) == (1048576, 600)
@@ -110,8 +111,8 @@ def test_bad_ints_fall_back_and_zero_is_allowed():
 
 
 def test_protected_accounts_are_normalised():
-    assert McpConfig.from_env({"MCP_PROTECTED_ACCOUNTS": " pa37jpxgu196 , PA3X ,"}).protected_accounts == \
-        frozenset({"PA37JPXGU196", "PA3X"})
+    assert McpConfig.from_env({"MCP_PROTECTED_ACCOUNTS": " pa3swingpap0 , PA3X ,"}).protected_accounts == \
+        frozenset({"PA3SWINGPAP0", "PA3X"})
 
 
 def test_canonical_request_sha256_follows_the_contract():
