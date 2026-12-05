@@ -29,8 +29,9 @@ backfill_queue_recheck_entry_extension : True
 Writes a timestamped backup next to the other scripts/doc*_backup_*.json files
 before touching anything, and re-reads to verify.
 """
-import os
 from __future__ import annotations
+
+import os
 
 import datetime as _dt
 import json
