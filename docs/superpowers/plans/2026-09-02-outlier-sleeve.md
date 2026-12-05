@@ -1469,7 +1469,7 @@ git commit -m "feat(broker): admit the outlier sleeve beside strategy_eb — com
 - [ ] **Step 1: Build the features and export the peers (one-time, ~10 minutes)**
 
 ```bash
-cd /Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/.claude/worktrees/main-session
+cd <repo>/.claude/worktrees/main-session
 set -a; . ../../../.env; set +a
 export PG_DSN="host=server7 port=5432 user=intellistock dbname=IntelliStock password=$POSTGRES_PASSWORD"
 python3 scripts/export_outlier_peers.py

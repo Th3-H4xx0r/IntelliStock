@@ -19,7 +19,7 @@
 - Run `python3 scripts/strategy_xs_sync_schema.py` after any `DEFAULTS` change; a test asserts the header matches.
 - Follow the surrounding comment style: explain WHY, with the measurement that settles it. Do not add comments that restate the code.
 - Datastore rules from `CLAUDE.md` apply. No module outside `backend/db/` opens a connection.
-- Before editing any existing symbol, run `mcp__gitnexus__impact({target, direction: "upstream", repo: "/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/.claude/worktrees/main-session"})` and report the risk. Stop on HIGH/CRITICAL.
+- Before editing any existing symbol, run `mcp__gitnexus__impact({target, direction: "upstream", repo: "<repo>/.claude/worktrees/main-session"})` and report the risk. Stop on HIGH/CRITICAL.
 - Do not commit `bt*.json` or `scripts/_deploy_then_*.sh` — pre-existing untracked artifacts, leave them alone.
 
 ---

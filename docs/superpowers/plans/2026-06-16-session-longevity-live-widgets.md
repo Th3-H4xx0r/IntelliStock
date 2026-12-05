@@ -114,7 +114,7 @@ def test_renewed_token_if_stale_returns_none_when_fresh():
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock && python -m pytest tests/test_auth_token.py -v`
+Run: `cd <repo> && python -m pytest tests/test_auth_token.py -v`
 Expected: FAIL — `token_needs_refresh` / `renewed_token_if_stale` not defined, and lifetime test fails (currently 24h).
 
 - [ ] **Step 3: Edit `create_access_token` (default 720h + `iat`)**
@@ -251,7 +251,7 @@ def get_current_user(
 
 - [ ] **Step 5: Verify the app imports cleanly**
 
-Run: `cd /Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock && python -c "import sys; sys.path.insert(0,'backend'); import auth_utils; print('auth_utils ok')"`
+Run: `cd <repo> && python -c "import sys; sys.path.insert(0,'backend'); import auth_utils; print('auth_utils ok')"`
 Expected: prints `auth_utils ok` (no import error). Full `import api.main` may need a DB/env; if it errors on config, confirm the error is unrelated to our edits (syntax/NameError would be ours).
 
 - [ ] **Step 6: Run the auth test suite again (no regressions)**
@@ -305,7 +305,7 @@ void main() {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/mobile && flutter test test/core/network/auth_interceptor_test.dart`
+Run: `cd <repo>/mobile && flutter test test/core/network/auth_interceptor_test.dart`
 Expected: FAIL — `refreshedTokenFromHeaders` undefined.
 
 - [ ] **Step 3: Add the helper + `onResponse` to `api_client.dart`**
@@ -723,7 +723,7 @@ installRefreshedTokenCapture()
 
 - [ ] **Step 3: Verify the web build compiles**
 
-Run: `cd /Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/frontend && npm run build`
+Run: `cd <repo>/frontend && npm run build`
 Expected: build succeeds with no errors referencing `auth.js` / `main.js`.
 
 - [ ] **Step 4: Commit (web — cherry-pickable to main)**

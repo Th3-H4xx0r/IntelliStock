@@ -24,7 +24,7 @@ planner budget crowd-out, not from filled reinforcement lots.
 ## Reproduction commands
 
 ```bash
-cd /Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock
+cd <repo>
 mkdir -p /tmp/intellistock-anchor-analysis
 python3 scripts/pull_backtest_logs.py 584712 --out /tmp/intellistock-anchor-analysis/584712.log
 python3 scripts/pull_backtest_logs.py 633644 --out /tmp/intellistock-anchor-analysis/633644.log

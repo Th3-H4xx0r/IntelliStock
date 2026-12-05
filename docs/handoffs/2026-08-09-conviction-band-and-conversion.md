@@ -69,7 +69,7 @@ python3 scripts/reset_backtest_event_state.py --instance v2-let-run-core --apply
 python3 scripts/run_validation_backtest.py <start> <end> --cash 6000 --granularity 3600 \
         --instance v2-let-run-core
 ```
-Runs execute REMOTELY on `intellistock-api.pkrishna.dev`. `pull_backtest_logs.py <id> --filter RE
+Runs execute REMOTELY on `api.intellistock.example.com`. `pull_backtest_logs.py <id> --filter RE
 --stdout` is free. **Never push while a run is in flight** — it auto-deploys and kills the run.
 
 Why the reset matters: `GraphNexusActiveEvents` AND the `turnover_ledger` (inside

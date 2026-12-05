@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-19-intellistock-mcp-server-design.md` (§5.1, §6; §2 anti-goals) and the binding interface contract `docs/superpowers/specs/2026-11-19-intellistock-mcp-contract.md` (§1–§7). Executors read both.
 
-**Branch / base:** `feat/mcp-api-gate` in worktree `/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/.worktrees/mcp-api-gate`, stacked on `fix/api-hardening-mcp-prereqs` (plan `docs/superpowers/plans/2026-11-19-mcp-api-hardening.md`), which is itself cut from origin/main 4420fea6 (wheel-regrade PR #188 merged: 255 `@app` routes + 6 `app_updates` router routes = 261; 159 tables).
+**Branch / base:** `feat/mcp-api-gate` in worktree `<repo>/.worktrees/mcp-api-gate`, stacked on `fix/api-hardening-mcp-prereqs` (plan `docs/superpowers/plans/2026-11-19-mcp-api-hardening.md`), which is itself cut from origin/main 4420fea6 (wheel-regrade PR #188 merged: 255 `@app` routes + 6 `app_updates` router routes = 261; 159 tables).
 
 ## Global Constraints
 

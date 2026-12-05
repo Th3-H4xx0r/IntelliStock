@@ -219,7 +219,7 @@ Expected: FAIL — the triage document does not exist.
 - [ ] **Step 3: Generate the raw inventory**
 
 ```bash
-cd /Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock
+cd <repo>
 for f in $(grep -rl "rethinkdb\|r\.db(" scripts backend/scripts --include='*.py' | sort); do
   echo "$(grep -c "r\.db(" "$f") $f"
 done

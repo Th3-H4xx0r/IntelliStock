@@ -152,8 +152,8 @@ import Testing
     @Test func cardHelpers() {
         // The row subtitle carries the old badge (title-cased) and the number.
         #expect(BrokeragesModel.rowSubtitle(Brokerage(json: ["brokerage_type": "alpaca", "paper": true])) == "Alpaca · Paper")
-        #expect(BrokeragesModel.rowSubtitle(Brokerage(json: ["brokerage_type": "alpaca", "paper": false, "account_number": "165399789"]))
-            == "Alpaca · Live · 165399789")
+        #expect(BrokeragesModel.rowSubtitle(Brokerage(json: ["brokerage_type": "alpaca", "paper": false, "account_number": "123456789"]))
+            == "Alpaca · Live · 123456789")
         #expect(BrokeragesModel.rowSubtitle(Brokerage(json: ["brokerage_type": "binanceus"])) == "Binance.US")
         #expect(BrokeragesModel.rowSubtitle(Brokerage(json: ["brokerage_type": "kalshi", "alpaca_account_number": "K1"])) == "Kalshi · K1")
         #expect(BrokeragesModel.statusLabel("active") == "Active")

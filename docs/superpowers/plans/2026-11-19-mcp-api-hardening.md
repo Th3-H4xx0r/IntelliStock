@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-19-intellistock-mcp-server-design.md` (§7 items 1, 3, 4), bound by `docs/superpowers/specs/2026-11-19-intellistock-mcp-contract.md` (§2 listeners, §4 verify-password limiter key).
 
-**Branch:** `fix/api-hardening-mcp-prereqs`, cut from `origin/main` at or after `4420fea6` (wheel-regrade PR #188 merged; Task 1, Step 0). Worktree: `/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/.worktrees/mcp-api-gate` (written `<WT>` below).
+**Branch:** `fix/api-hardening-mcp-prereqs`, cut from `origin/main` at or after `4420fea6` (wheel-regrade PR #188 merged; Task 1, Step 0). Worktree: `<repo>/.worktrees/mcp-api-gate` (written `<WT>` below).
 
 **Scope:** in: §7.1, §7.3, §7.4. Out: §7.2 (chatbot lockdown, its own PR, owns `backend/chatbot/claude_cli_provider.py`), §7.5 (approval compare-and-swap), and the §7 "noted, not in scope" items. This PR adds no routes, no `x-mcp` annotations (build C classifies routes, including #188's regrade and wheel-scan routes) and no tables, so the schema table-count test stays at 159. It leaves #188's three swing/wheel routes untouched.
 

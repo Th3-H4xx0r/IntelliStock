@@ -129,7 +129,7 @@ No config/knob changes on doc 200. Lab doc 201 before→after: vts_enabled True/
 - Two B0 rows exist in the short-window doc: bt 906467 (contaminated, == V1) and bt 630425 (clean). Use the latter.
 
 ## Environment State
-- Tools / services: IntelliStock API https://intellistock-api.pkrishna.dev via scripts/_api.py (source .env); Postgres read-only @ server7 (psycopg, POSTGRES_PASSWORD); Alpaca paper account behind instance strategy-eb (no per-instance orders/account API route — use live-state + live-logs); no local Docker; Jarvis MCP + GitNexus MCP available (GitNexus queries erroring).
+- Tools / services: IntelliStock API https://api.intellistock.example.com via scripts/_api.py (source .env); Postgres read-only @ server7 (psycopg, POSTGRES_PASSWORD); Alpaca paper account behind instance strategy-eb (no per-instance orders/account API route — use live-state + live-logs); no local Docker; Jarvis MCP + GitNexus MCP available (GitNexus queries erroring).
 - Active processes: None (verified: no run_more/run_aa/eb_short_window processes; GET /backtests shows nothing running).
 - Environment variables: POSTGRES_PASSWORD, PG_DSN, APCA_API_KEY_ID / APCA_API_SECRET_KEY (instance-side), RETHINKDB_* (retained), GITNEXUS_MAX_FILE_SIZE (set to 2048 when indexing).
 - Resume commands:

@@ -5,10 +5,11 @@ backtest window) -> hold EW basket (buy non-held once, hold; sell all on flip).
 Bear -> delegate to the REAL shipped Meanrev with bear_gate_ma=1200 through the
 REAL PortfolioEmulator (Binance.US 0.02%). Fast harness says mean +27, bears
 2022/OOS/tgt/fullrec positive, chop -23. This decides go/no-go."""
+import os
 import sys, json, datetime as dt
 import numpy as np
 
-sys.path.insert(0, "/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/backend")
+sys.path.insert(0, os.path.expanduser("~/PranavFiles/coding-projects/IntelliStock/backend"))
 from portfolio_emulator import PortfolioEmulator
 from strategies.crypto.meanrev import Meanrev
 
@@ -18,7 +19,7 @@ MR_WINDOW = 1400        # slice fed to Meanrev (in-strategy 1200h gate live)
 PREFETCH = 2160         # 90 calendar days of hourly bars before window start
 SW_MA, CF_MA = 4800, 1200
 
-TMP = "/Users/pranavkrishna/.claude/jobs/a2a5a542/tmp"
+TMP = os.path.expanduser("~/.claude/jobs/a2a5a542/tmp")
 REC8 = f"{TMP}/bars_cache.json"
 MEGA = f"{TMP}/bars_mega.json"
 

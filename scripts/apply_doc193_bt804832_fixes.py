@@ -29,6 +29,7 @@ backfill_queue_recheck_entry_extension : True
 Writes a timestamped backup next to the other scripts/doc*_backup_*.json files
 before touching anything, and re-reads to verify.
 """
+import os
 from __future__ import annotations
 
 import datetime as _dt
@@ -36,7 +37,7 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/Users/pranavkrishna/.claude/jobs/126c171e/tmp")
+sys.path.insert(0, os.path.expanduser("~/.claude/jobs/126c171e/tmp"))
 from rdb import conn, r  # noqa: E402
 
 DOC_ID = 193

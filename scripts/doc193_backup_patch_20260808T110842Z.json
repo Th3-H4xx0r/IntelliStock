@@ -109,7 +109,7 @@
    "63": 0.25
   },
   "neo4j_password": "<optional>",
-  "neo4j_uri": "bolt://100.95.106.23:7687",
+  "neo4j_uri": "bolt://100.64.0.10:7687",
   "neo4j_user": "<optional>",
   "nexus_portfolio_pct": 0.95,
   "num_articles_for_llm": 30,
@@ -517,7 +517,7 @@
      "42": 0.25,
      "63": 0.25
     },
-    "neo4j_uri": "bolt://100.95.106.23:7687",
+    "neo4j_uri": "bolt://100.64.0.10:7687",
     "neo4j_user": "neo4j",
     "new_entry_reserved_budget_pct": 0.1,
     "nexus_discovery_bootstrap_enabled": true,

@@ -5,7 +5,7 @@
 Evidence base: four research reports (repo inventory + live DB read, PostgreSQL/JSONB,
 MongoDB/FerretDB/CouchDB, hybrid-and-dismissals), all dated 2026-08-21/22. `file:line`
 citations are from the repo inventory and were verified against the live DB at
-`100.95.106.23:28015` (read-only). URLs are in §9.
+`100.64.0.10:28015` (read-only). URLs are in §9.
 
 ---
 

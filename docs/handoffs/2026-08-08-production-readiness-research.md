@@ -2,7 +2,7 @@
 
 Read-only research. No code changed, nothing pushed, no backtest started.
 Every claim below is a quote or a line reference from the tree at
-`/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock` as of this session.
+`<repo>` as of this session.
 
 ---
 

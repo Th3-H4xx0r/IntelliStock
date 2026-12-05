@@ -30,7 +30,21 @@ from datetime import date
 from pathlib import Path
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_PRIMARY = Path("/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock")
+def _primary_checkout():
+    """The main checkout (where .env lives), also when this runs from a git worktree."""
+    import os as _os, subprocess as _sp
+    if _os.environ.get("INTELLISTOCK_PRIMARY"):
+        return Path(_os.environ["INTELLISTOCK_PRIMARY"])
+    here = Path(__file__).resolve().parent.parent
+    try:
+        common = _sp.check_output(["git", "-C", str(here), "rev-parse", "--path-format=absolute",
+                                   "--git-common-dir"], text=True, stderr=_sp.DEVNULL).strip()
+        return Path(common).parent
+    except Exception:
+        return here
+
+
+_PRIMARY = _primary_checkout()
 sys.path.insert(0, os.path.join(_ROOT, "scripts"))
 sys.path.insert(0, os.path.join(_ROOT, "backend"))
 

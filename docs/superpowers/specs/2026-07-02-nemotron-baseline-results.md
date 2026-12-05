@@ -46,7 +46,7 @@ the linked doc. Market-data creds come from the instance's
 "alpaca-main", [], start, end, granularity_sec=86400)` against **prod
 RethinkDB** (`get_conn()`, repo-root `.env` `RETHINKDB_HOST`). This is the exact
 code path behind `POST /backtests`; it inserts a queue row and is **not** a
-live-trading action. The prod API (`https://intellistock-api.pkrishna.dev`) is
+live-trading action. The prod API (`https://api.intellistock.example.com`) is
 up but auth-gated (401); the direct DB insert avoids needing an API token and
 does not restart/reconfigure any server. Empty `stocks` = pure-discovery mode
 (Nexus discovers its own tickers, matching live). `granularity_sec=86400` (daily
@@ -71,7 +71,7 @@ Two June-2026 replays (`2026-06-01 → 2026-07-01`, current config, `alpaca-main
 were queued. Observations:
 
 - **`992271`** — claimed in <20 s, ran the Nexus graph-build/macro phase
-  (discovered 106 symbols; prod Neo4j reachable at `bolt://100.95.106.23:7687`
+  (discovered 106 symbols; prod Neo4j reachable at `bolt://100.64.0.10:7687`
   via Tailscale), then **stopped at ~255 s, progress 0**, no error line, queue
   `run` flipped False. Cause: almost certainly **concurrency starvation** — it
   was killed mid-graph-build once the second high-difficulty run started. The
