@@ -108,7 +108,8 @@ def test_a_document_of_allow_listed_lanes_only_turns_it_off():
     from backend.backtest_bar_snapshot import NO_REWIND_LANES, snapshot_enabled
     assert NO_REWIND_LANES == {
         "strategy_lab", "strategy_ht", "strategy_eb", "strategy_x",
-        "strategy_xs", "strategy_hx", "strategy_pairs", "outlier_sleeve"}
+        "strategy_xs", "strategy_hx", "strategy_pairs", "strategy_vwap_cross",
+        "outlier_sleeve"}
     for name in NO_REWIND_LANES:
         assert snapshot_enabled([_spec(name)]) is False, name
     assert snapshot_enabled([_spec("strategy_eb"), _spec("strategy_x"),

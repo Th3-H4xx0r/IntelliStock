@@ -28,12 +28,15 @@ _FLAG = "backtest_bar_snapshot_enabled"
 # engines/{nexus_graph,ai_backtest}_engine. None of those is reachable from
 # these modules: their whole static import closure, function-level imports
 # included, is strategy_x, strategy_x_bear, strategy_eb, strategy_lab/ht/xs/
-# hx/pairs, outlier_sleeve, outlier_features, intellistock_logger and db.*.
+# hx/pairs/vwap_cross, outlier_sleeve, outlier_features, intellistock_logger
+# and db.*. strategy_vwap_cross runs at 1-minute steps, where the per-bar
+# emulator deep copy would cost the most.
 # (The broker's credit preflight raises insufficient_credits, which takes the
 # clean-stop path and never reads the snapshot.)
 NO_REWIND_LANES = frozenset({
     "strategy_lab", "strategy_ht", "strategy_eb", "strategy_x",
-    "strategy_xs", "strategy_hx", "strategy_pairs", "outlier_sleeve",
+    "strategy_xs", "strategy_hx", "strategy_pairs", "strategy_vwap_cross",
+    "outlier_sleeve",
 })
 
 
