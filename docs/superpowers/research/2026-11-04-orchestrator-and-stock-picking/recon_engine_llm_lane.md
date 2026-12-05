@@ -1,6 +1,6 @@
 # Recon: engine, LLM and data plumbing for a "deep research trend picker" lane
 
-Agent: recon · 2026-11-05 · read-only. Repo at `3d2e9249` on branch `fix/eb-cold-start-targets`. I edited no code, posted no backtests, and changed no docs or instances. I ran read-only Postgres queries (`default_transaction_read_only=on`) against server7.
+Agent: recon · 2026-11-05 · read-only. Repo at `3d2e9249` on branch `fix/eb-cold-start-targets`. I edited no code, posted no backtests, and changed no docs or instances. I ran read-only Postgres queries (`default_transaction_read_only=on`) against prodhost.
 Builds on `orch/research/07_intellistock_architecture.md` (cited as **[07]**) and does not repeat it.
 
 ## 0. Bottom line

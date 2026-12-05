@@ -5,7 +5,7 @@ Date: 2026-11-19 · Branch: feat/mcp-server · Status: draft for approval
 ## 1. Intent
 
 The operator wants their Jarvis agent (jarvis-copilot, a Hermes-agent fork running on
-the same Tailscale network as server7) to do anything the operator can do in
+the same Tailscale network as prodhost) to do anything the operator can do in
 IntelliStock, on the operator's behalf, through MCP.
 
 Two properties matter more than any feature:
@@ -26,7 +26,7 @@ Goals
   backup), built to the MCP authorization spec so it can go public later unchanged.
 - Live-money and irreversible actions wait for a Face ID-signed approval in the
   IntelliStock iOS app; everything else runs at once.
-- Tailscale-only deployment on server7.
+- Tailscale-only deployment on prodhost.
 
 Non-goals (this round)
 - Public-internet exposure (the sign-in is ready for it; the route is not added).
@@ -97,7 +97,7 @@ Anti-goals (failure even if it "works")
 
 ## 5. Architecture
 
-    Jarvis (tailnet) ──HTTPS──▶ tailscale serve :8443 on server7
+    Jarvis (tailnet) ──HTTPS──▶ tailscale serve :8443 on prodhost
                                    │ 127.0.0.1:8090
                                    ▼
                            intellistock-mcp container
@@ -207,7 +207,7 @@ status, latency, approval_id. Retained one year.
 
 **Transport.** Streamable HTTP at /mcp, stateless JSON responses (no sessions).
 TransportSecuritySettings set explicitly: allowed_hosts and allowed_origins = the
-server7 tailnet HTTPS origin. Container port published as 127.0.0.1:8090 only;
+prodhost tailnet HTTPS origin. Container port published as 127.0.0.1:8090 only;
 tailscale serve --https=8443 fronts it with the tailnet certificate. No Traefik labels.
 Networks: mcp_net only (it cannot reach Postgres, Neo4j or RethinkDB).
 
@@ -223,7 +223,7 @@ Networks: mcp_net only (it cannot reach Postgres, Neo4j or RethinkDB).
   can be turned on there, each new client waiting for approval: contract §9.
 - Login: IntelliStock username + password, verified by the API over the MCP listener
   (POST /internal/mcp/verify-password, existing bcrypt + limiter), then a passkey
-  assertion (WebAuthn, user verification required, RP ID = server7's tailnet name), or
+  assertion (WebAuthn, user verification required, RP ID = prodhost's tailnet name), or
   a TOTP code as the backup (±1 step, a used step is never accepted twice).
 - Enrollment: no open bootstrap. An admin CLI inside the container
   (python -m mcp_server.admin enroll <username>) prints a single-use enrollment link
@@ -354,8 +354,8 @@ Separate PRs, each merged by the operator outside market hours:
    approvals, idempotency, caps, audit, internal schema route.
 4. MCP server package, image, compose service, mcp_net, admin CLI.
 5. iOS approvals screen, device registration, signed decisions, push category.
-6. Deploy: tailscale serve on server7, Tailscale ACL (the Jarvis node and the
-   operator's own devices may reach server7:8443), enroll, add the server to Jarvis
+6. Deploy: tailscale serve on prodhost, Tailscale ACL (the Jarvis node and the
+   operator's own devices may reach prodhost:8443), enroll, add the server to Jarvis
    config.yaml with auth: oauth and a pinned client_id / redirect_port.
 
 ## 9. Verification
@@ -370,7 +370,7 @@ Separate PRs, each merged by the operator outside market hours:
 - End to end on a local stack (FakeStore or scripts/dev_pg.sh): Jarvis-equivalent MCP
   SDK client signs in, lists tools, reads, starts a paper backtest, requests a live
   action, a test device approves, the action executes once.
-- On server7 after deploy: a live-gated action from real Jarvis that the operator
+- On prodhost after deploy: a live-gated action from real Jarvis that the operator
   denies, then one they approve on a paper account.
 
 ## 10. Known friction
@@ -378,10 +378,10 @@ Separate PRs, each merged by the operator outside market hours:
 - Jarvis runs headless and only starts an OAuth flow from an interactive terminal. The
   sign-in (about once every 30 days) is: ssh into the Jarvis host with a TTY, run its
   MCP login, open the printed URL on the operator's Mac or iPhone (which load the
-  sign-in page straight from server7's tailnet origin, so the passkey RP ID matches),
+  sign-in page straight from prodhost's tailnet origin, so the passkey RP ID matches),
   and carry only the final redirect back with the ssh -L port forward Jarvis prints.
   The Tailscale ACL therefore admits the Jarvis node AND the operator's own devices to
-  server7:8443 — nothing else.
+  prodhost:8443 — nothing else.
 - Passkeys are bound to the tailnet hostname; going public later means enrolling a
   passkey once more for the new hostname.
 

@@ -17,7 +17,7 @@ This session: (1) the pre-registered **VIX term-structure re-entry (VTS) was kil
 ## Architecture & Carried-Forward Context (still true)
 - Strategy EB = pure module `backend/strategy_eb.py` (DEFAULTS, eb_core_weight, eb_trend_state, eb_should_trade, eb_targets, strategy_eb_universe) + wrapper `backend/strategies/strategy_eb.py` (run_once: reserve, VTS block, sweep, decision row/log). Docs: 200 = paper live (instance `strategy-eb`), 201 = lab (instance `strategy-eb-lab`, EB + outlier_sleeve lane). Doc 200 carries graph_nexus_analysis as its second lane; that lane difference is why lab-doc controls run ~1pp off doc 200 (not code).
 - Engine truth: backtests via POST /backtests (granularity is SECONDS; "86400" daily; equity_cost_tiers "etf-liquid"; $6,000 start). SPY-TR convention = engine SPY price × 1.0125^years. Beat rates and the 25 regime windows are fixed in `scripts/outlier_engine_test.py` (REGIME_WINDOWS, BASE = bil25 per-window return/DD).
-- Store: Postgres 17 @ server7 through backend/db (store.get/insert/insert_bulk…); research reads use psycopg read-only with POSTGRES_PASSWORD; BacktestSteps(kind=pv|trade|log) holds paths.
+- Store: Postgres 17 @ prodhost through backend/db (store.get/insert/insert_bulk…); research reads use psycopg read-only with POSTGRES_PASSWORD; BacktestSteps(kind=pv|trade|log) holds paths.
 - Deploy: backend auto-deploys from **main**; a push RESTARTS instances and KILLS in-flight backtests. `scripts/check_deployed_code.py` fingerprints 11 files incl. both EB files (fixed 5f03c4d).
 - Standing user rules: NEVER post backtests in parallel (one at a time, wait for finished); all subagents on model "opus"; pre-register thresholds and never move them; never edit doc 200 without the user; no pushes within 30 min of 08:30 CDT or while a backtest runs.
 
@@ -129,7 +129,7 @@ No config/knob changes on doc 200. Lab doc 201 before→after: vts_enabled True/
 - Two B0 rows exist in the short-window doc: bt 906467 (contaminated, == V1) and bt 630425 (clean). Use the latter.
 
 ## Environment State
-- Tools / services: IntelliStock API https://api.intellistock.example.com via scripts/_api.py (source .env); Postgres read-only @ server7 (psycopg, POSTGRES_PASSWORD); Alpaca paper account behind instance strategy-eb (no per-instance orders/account API route — use live-state + live-logs); no local Docker; Jarvis MCP + GitNexus MCP available (GitNexus queries erroring).
+- Tools / services: IntelliStock API https://api.intellistock.example.com via scripts/_api.py (source .env); Postgres read-only @ prodhost (psycopg, POSTGRES_PASSWORD); Alpaca paper account behind instance strategy-eb (no per-instance orders/account API route — use live-state + live-logs); no local Docker; Jarvis MCP + GitNexus MCP available (GitNexus queries erroring).
 - Active processes: None (verified: no run_more/run_aa/eb_short_window processes; GET /backtests shows nothing running).
 - Environment variables: POSTGRES_PASSWORD, PG_DSN, APCA_API_KEY_ID / APCA_API_SECRET_KEY (instance-side), RETHINKDB_* (retained), GITNEXUS_MAX_FILE_SIZE (set to 2048 when indexing).
 - Resume commands:

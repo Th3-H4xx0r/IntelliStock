@@ -1026,7 +1026,7 @@ Expected: exit 0, no output.
 - [ ] **Step 4: Hand off** via superpowers:finishing-a-development-branch (push and open a PR; **never merge**, because the operator merges outside market hours). The PR body carries the "Behaviour changes" list, the "Decisions" list and the deploy notes below, and ends with the attribution line from the session's system reminder.
 
 **Deploy notes (PR body; the operator runs these, read-only except the env edit):**
-1. Find Traefik's address on server7. Run `docker inspect dokploy-traefik --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}'` and `docker network inspect dokploy-network --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'`. Set `FORWARDED_ALLOW_IPS` in the stack env to Traefik's IP if it is stable, otherwise to the subnet.
+1. Find Traefik's address on prodhost. Run `docker inspect dokploy-traefik --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}'` and `docker network inspect dokploy-network --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'`. Set `FORWARDED_ALLOW_IPS` in the stack env to Traefik's IP if it is stable, otherwise to the subnet.
 2. Confirm `docker exec intellistock-api printenv CLAUDE_CLI_MCP_CALLBACK_URL` is empty or loopback.
 3. If a custom LLM gateway must be testable with a saved or server key, add its host to `LLM_BASE_URL_ALLOWLIST`.
 4. Merge outside market hours, because the merge redeploys alpaca-main.

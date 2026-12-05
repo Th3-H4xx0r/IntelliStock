@@ -67,7 +67,7 @@ def maxdd(x):
 
 def path_and_trades(bid):
     import psycopg
-    dsn = (f"host=server7 port=5432 user=intellistock dbname=IntelliStock "
+    dsn = (f"host=prodhost port=5432 user=intellistock dbname=IntelliStock "
            f"password={os.environ['POSTGRES_PASSWORD']} options=-c\\ default_transaction_read_only=on")
     with psycopg.connect(dsn) as c, c.cursor() as cur:
         cur.execute('select doc from "BacktestSteps" where backtest_id=%s and kind=%s and doc is not null order by seq',

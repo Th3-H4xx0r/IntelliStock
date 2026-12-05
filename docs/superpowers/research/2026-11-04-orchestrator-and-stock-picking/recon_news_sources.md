@@ -92,7 +92,7 @@ span got 429 on all 6 attempts, so whether it works or what resolution it return
 25 themes × 2 modes × 6 years ≈ **300 calls ≈ 2–3 h** with backoff. Throttling is IP-level and bursty, so the job
 must resume from the last successful call.
 
-## 3. SEC EDGAR (User-Agent `IntelliStock research krishnatechpranav@gmail.com`)
+## 3. SEC EDGAR (User-Agent `IntelliStock research 47548266+Th3-H4xx0r@users.noreply.github.com`)
 
 | Endpoint | Finding |
 |---|---|
@@ -122,7 +122,7 @@ agreement), 2.02 (results), 5.02 (executive changes), 7.01/8.01 (Reg FD/other).
 
 ## 5. What the repo ingests today, and its PIT problems
 
-- `GraphNexusNewsRaw` (Postgres@server7): **51,527 rows**. 34,575 are Alpaca (2021-11 → 2026-11) and 16,952 are google_news
+- `GraphNexusNewsRaw` (Postgres@prodhost): **51,527 rows**. 34,575 are Alpaca (2021-11 → 2026-11) and 16,952 are google_news
   (2010 → 2026). 23 distinct `instance_id`s. Before 2025 it is sparse: Alpaca had 100 rows in 2021, 187 in 2023, and 539 in 2024, which are backtest
   spot-pulls. Alpaca's median is 69 rows per day it has; Google's median is 33.
 - **Alpaca truncation:** `_fetch_alpaca_news_all` (`backend/strategies/graph_nexus_analysis.py:16703`) sends a

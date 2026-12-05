@@ -18,7 +18,7 @@ Read-only. There is no API endpoint for ledger rows, so this reads through
 ``default_transaction_read_only=on``: any write the process attempted would
 be refused by Postgres. (``PGOPTIONS`` cannot do it: ``db.pool`` passes an
 explicit ``options`` that overrides the environment.) Credentials come from
-the primary checkout's .env (``POSTGRES_*``), host defaulting to server7;
+the primary checkout's .env (``POSTGRES_*``), host defaulting to prodhost;
 nothing is printed but the journal.
 """
 from __future__ import annotations
@@ -61,7 +61,7 @@ def read_only_store(*, load_env: bool = True):
 
         _load_dotenv(_PRIMARY)
         _load_dotenv(Path(_ROOT))
-    os.environ.setdefault("POSTGRES_HOST", "server7")
+    os.environ.setdefault("POSTGRES_HOST", "prodhost")
     from db import pool, store
 
     if pool._pool is not None:

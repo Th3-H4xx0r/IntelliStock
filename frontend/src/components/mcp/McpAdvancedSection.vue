@@ -66,7 +66,7 @@
               type="text"
               autocomplete="off"
               spellcheck="false"
-              placeholder="server7:8443"
+              placeholder="prodhost:8443"
               class="ui-input"
               :class="issues.extra_allowed_hosts ? 'border-loss/50' : ''"
               :aria-invalid="!!issues.extra_allowed_hosts"

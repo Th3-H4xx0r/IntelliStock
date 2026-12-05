@@ -727,7 +727,7 @@ def test_linear_camel_split_matches_the_old_regexes(seed):
 # --- security review 2026-12-01 --------------------------------------------
 
 @pytest.mark.parametrize("text, expected", [
-    ("postgresql://intelli:Sup3rS3cretPw@server7:5432/intellistock", "postgresql://#@server7:5432/intellistock"),
+    ("postgresql://intelli:Sup3rS3cretPw@prodhost:5432/intellistock", "postgresql://#@prodhost:5432/intellistock"),
     ("DATABASE_URL=postgresql://u:passw0rd123@h/db tier=1", "DATABASE_URL=postgresql://#@h/db tier=1"),
     ("redis://:hunter2hunter2@redis:6379/0", "redis://#@redis:6379/0"),
     ("could not connect to https://admin:Sup3rS3cretPw@example.com/x now",

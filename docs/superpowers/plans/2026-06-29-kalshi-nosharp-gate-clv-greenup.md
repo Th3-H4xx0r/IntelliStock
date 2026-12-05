@@ -6,7 +6,7 @@
 
 **Architecture:** Four narrow changes. **P1** adds a higher edge bar for markets with no sharp line (pure, in `strategy/candidates.py`, threaded from `orchestrator.plan_and_allocate`, configured via a new `no_sharp_edge_threshold` cap). **P2** is a prod DB config edit (bankroll/Kelly/per-bet-cap) — no code. **P3** stamps a rolling closing reference (`sharp_close_prob` + `pre_settle_mid_cents`) onto open placed decisions each tick so `reconcile.settle_and_learn` can grade true CLV (pure helper in `reconcile.py` + thin DB writer in `db.py` + one call site in `engine.run_instance`). **P4** lets the in-play take-profit fire on single-contract positions (pure, `live/live_decision.py`).
 
-**Tech Stack:** Python 3.14, pytest, RethinkDB (prod at Tailscale `server7` 100.64.0.10:28015, DB `IntelliStock`). Trades are PAPER (`paper_mode=ON`) — nothing is submitted to the exchange. Honor CLAUDE.md: run `gitnexus_impact` before editing each symbol; `gitnexus_detect_changes` before committing.
+**Tech Stack:** Python 3.14, pytest, RethinkDB (prod at Tailscale `prodhost` 100.64.0.10:28015, DB `IntelliStock`). Trades are PAPER (`paper_mode=ON`) — nothing is submitted to the exchange. Honor CLAUDE.md: run `gitnexus_impact` before editing each symbol; `gitnexus_detect_changes` before committing.
 
 **Context for the changes (verified against source):**
 - Sizing is `kelly_fraction × edge/(1−price) × bankroll` (`risk.py`, `capital/planner.py`). At the live $54 bankroll trades are sub-$3; P2 fixes that.
