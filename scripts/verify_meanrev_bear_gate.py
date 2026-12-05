@@ -43,7 +43,7 @@ CASH = 10_000.0
 WINDOW = 1400   # bars fed per step: > bear_gate_ma+100 so the in-strategy gate is live
 GATE = 1200     # 50d in hours
 
-_TMP = "/Users/pranavkrishna/.claude/jobs/a2a5a542/tmp"
+_TMP = os.path.expanduser("~/.claude/jobs/a2a5a542/tmp")
 MEGA = os.environ.get("MEGA_CACHE", f"{_TMP}/bars_mega.json")
 REC8 = os.environ.get("REC8_CACHE", f"{_TMP}/bars_cache.json")
 

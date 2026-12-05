@@ -11,10 +11,10 @@ struct McpSettingsWireTests {
     @Test func decodesTheFullContractBody() throws {
         let s = McpFixtures.settings()
         #expect(s.enabled)
-        #expect(s.publicBase == "https://server7.tail1234.ts.net:8443")
+        #expect(s.publicBase == "https://prodhost.tail1234.ts.net:8443")
         #expect(s.publicReach == .private && s.registryMigrated)
-        #expect(s.rpId == "server7.tail1234.ts.net")
-        #expect(s.extraAllowedHosts == ["server7:8443"])
+        #expect(s.rpId == "prodhost.tail1234.ts.net")
+        #expect(s.extraAllowedHosts == ["prodhost:8443"])
         #expect(s.chatbotApprovalTtlMin == 30)
         #expect(s.source("public_base") == .app)
         #expect(s.source("jarvis_callback_port") == .env)
@@ -303,8 +303,8 @@ struct McpSettingsChangeTests {
     @Test func anUntouchedDraftChangesNothing() throws {
         let s = McpFixtures.settings()
         let draft = McpSettingsDraft(s)
-        #expect(draft.publicBase == "https://server7.tail1234.ts.net:8443")
-        #expect(draft.extraHosts == "server7:8443" && draft.approvalTtl == "30")
+        #expect(draft.publicBase == "https://prodhost.tail1234.ts.net:8443")
+        #expect(draft.extraHosts == "prodhost:8443" && draft.approvalTtl == "30")
         #expect(try draft.change(from: s).get().isEmpty)
         #expect(McpSettingsDraft(McpFixtures.blank).approvalTtl == "" && McpSettingsDraft(McpFixtures.blank).publicBase == "")
     }
@@ -329,7 +329,7 @@ struct McpSettingsChangeTests {
         #expect(try draft.change(from: s).get() == McpSettingsChange(extraAllowedHosts: .some(["a:1", "b", "c"])))
 
         draft = McpSettingsDraft(s)
-        draft.extraHosts = " server7:8443 , "
+        draft.extraHosts = " prodhost:8443 , "
         #expect(try draft.change(from: s).get().isEmpty)
         draft.extraHosts = ""
         #expect(try draft.change(from: s).get() == McpSettingsChange(extraAllowedHosts: .some([])))
@@ -411,7 +411,7 @@ struct McpClientWireTests {
     @Test func decodesTheClientRegistry() throws {
         let s = McpFixtures.settings()
         #expect(!s.dcrEnabled && s.source("dcr_enabled") == .default)
-        #expect(s.mcpUrl == "https://server7.tail1234.ts.net:8443/mcp")
+        #expect(s.mcpUrl == "https://prodhost.tail1234.ts.net:8443/mcp")
         #expect(s.supportsClients)
         #expect(s.clients.map(\.clientId) == ["jarvis", "claude-code", "dcr_7f3a9c"])
 
@@ -428,13 +428,13 @@ struct McpClientWireTests {
 
         let claude = s.clients[1]
         #expect(!claude.builtin && claude.origin == .operator && claude.loopbackAnyPort && claude.enabled)
-        #expect(claude.addCommand == "claude mcp add --transport http --client-id claude-code intellistock https://server7.tail1234.ts.net:8443/mcp")
+        #expect(claude.addCommand == "claude mcp add --transport http --client-id claude-code intellistock https://prodhost.tail1234.ts.net:8443/mcp")
         #expect(claude.createdBy == "pranav" && claude.approvedBy == "pranav")
         #expect(claude.createdAt == date("2026-12-01T10:00:00Z") && claude.approvedAt == date("2026-12-01T10:00:00Z"))
         #expect(claude.lastUsedAt == nil && claude.activeSessions == 0)
         #expect(claude.preset == "claude-code" && claude.logo == "claudecode" && claude.monogram == "CC")
         #expect(claude.setupSteps.map(\.code) == [
-            "claude mcp add --transport http --client-id claude-code --callback-port 8766 intellistock https://server7.tail1234.ts.net:8443/mcp",
+            "claude mcp add --transport http --client-id claude-code --callback-port 8766 intellistock https://prodhost.tail1234.ts.net:8443/mcp",
             "claude mcp login intellistock",
         ])
 
@@ -479,7 +479,7 @@ struct McpClientWireTests {
         let other = McpFixtures.preset("other")
         #expect(other.isOther && !other.registerable && other.clientId.isEmpty && other.registration == "manual")
         #expect(!other.canConnect && other.logo == "modelcontextprotocol" && other.monogram == "+")
-        #expect(other.steps.first == McpSetupStep(text: "Point the app at this server:", code: "https://server7.tail1234.ts.net:8443/mcp"))
+        #expect(other.steps.first == McpSetupStep(text: "Point the app at this server:", code: "https://prodhost.tail1234.ts.net:8443/mcp"))
 
         // Each app finds the card it came from.
         #expect(s.preset(for: s.clients[0])?.key == "jarvis")
@@ -658,7 +658,7 @@ struct McpClientWireTests {
 
     @Test(arguments: [
         "http://localhost/callback", "http://localhost:33418/callback", "http://127.0.0.1/cb", "http://[::1]:8080/a/b",
-        "https://server7.tail1234.ts.net:8443/oauth/callback", "https://h.example/", "http://localhost/a.b_c~d-e",
+        "https://prodhost.tail1234.ts.net:8443/oauth/callback", "https://h.example/", "http://localhost/a.b_c~d-e",
         "HTTP://LOCALHOST:33418/Callback", "https://[::1]/cb", "http://localhost/a/.b/c",
     ])
     func validRedirectUris(uri: String) {

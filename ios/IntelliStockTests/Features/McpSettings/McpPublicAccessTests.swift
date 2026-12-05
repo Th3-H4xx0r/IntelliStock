@@ -84,7 +84,7 @@ struct McpPublicAccessTests {
 
         let priv = McpPublicFixtures.privateSettings
         #expect(mcpPublicMode(priv) == .private && mcpPublicMode(priv).label == "Private network")
-        #expect(mcpPublicModeLine(priv) == "Only your private network reaches server7.tail1234.ts.net:8443")
+        #expect(mcpPublicModeLine(priv) == "Only your private network reaches prodhost.tail1234.ts.net:8443")
         let noAddress = McpSettings(json: McpFixtures.settingsJSON([
             "public_base": nil, "exposure": McpPublicFixtures.exposure(inForce: "private"),
         ]))
@@ -173,10 +173,10 @@ struct McpPublicAccessTests {
     @Test func theSuggestionNeedsAPublicDnsName() {
         #expect(McpPublicAddress.suggestion(apiHost: "api.pranav.dev") == "https://intellistock-mcp.pranav.dev")
         #expect(McpPublicAddress.suggestion(apiHost: "intellistock.app") == "https://intellistock-mcp.intellistock.app")
-        #expect(McpPublicAddress.suggestion(apiHost: "server7.tail1234.ts.net") == nil)
+        #expect(McpPublicAddress.suggestion(apiHost: "prodhost.tail1234.ts.net") == nil)
         #expect(McpPublicAddress.suggestion(apiHost: "100.64.0.7") == nil)
         #expect(McpPublicAddress.suggestion(apiHost: "localhost") == nil)
-        #expect(McpPublicAddress.suggestion(apiHost: "server7") == nil)
+        #expect(McpPublicAddress.suggestion(apiHost: "prodhost") == nil)
         #expect(McpPublicAddress.suggestion(apiHost: "s1a2b3c4.stub.test") == nil)
         #expect(McpPublicAddress.suggestion(apiHost: nil) == nil)
     }
@@ -210,10 +210,10 @@ struct McpPublicAccessTests {
         var funnel = McpPublicFixtures.exposure().orderedObjectValue
         funnel["declared"] = "public"
         let declared = McpExposure(json: .object(funnel))
-        #expect(mcpInitialGuide(g, exposure: declared, address: "https://server7.tail1234.ts.net")?.key == "tailscale_funnel")
+        #expect(mcpInitialGuide(g, exposure: declared, address: "https://prodhost.tail1234.ts.net")?.key == "tailscale_funnel")
         #expect(mcpFunnelAddressWarning(g.guide("tailscale_funnel"), address: McpPublicFixtures.base)
                 == "Tailscale Funnel serves only this machine's .ts.net name. Go back and use it as the address")
-        #expect(mcpFunnelAddressWarning(g.guide("tailscale_funnel"), address: "https://server7.tail1234.ts.net") == nil)
+        #expect(mcpFunnelAddressWarning(g.guide("tailscale_funnel"), address: "https://prodhost.tail1234.ts.net") == nil)
         #expect(mcpFunnelAddressWarning(g.guide("caddy"), address: McpPublicFixtures.base) == nil)
     }
 

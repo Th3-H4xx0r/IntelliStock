@@ -566,7 +566,7 @@ def test_docker_launcher_uses_the_configured_network(monkeypatch):
 
 
 class _DokployApi:
-    """The API container as Dokploy runs it on server7 (2026-11-06): Traefik's
+    """The API container as Dokploy runs it on prodhost (2026-11-06): Traefik's
     ingress network listed first, the compose project's network -- the only
     one Postgres is on -- second."""
     def __init__(self, labels=True):
@@ -600,7 +600,7 @@ def test_docker_launcher_joins_the_app_network_not_the_platform_ingress(monkeypa
 
 def test_docker_launcher_skips_a_configured_network_that_does_not_exist(monkeypatch):
     # The backtest engine's INSTANCE_DOCKER_NETWORK=intellistockv4_default does
-    # not exist on server7; the job must fall through to the app network.
+    # not exist on prodhost; the job must fall through to the app network.
     monkeypatch.setenv("INSTANCE_DOCKER_NETWORK", "intellistockv4_default")
     monkeypatch.setenv("HOSTNAME", "self-container")
     fake = _FakeDocker()

@@ -387,7 +387,7 @@ _SUBSCRIPTION_CONFLICTING_ENV = (
 # A long-lived subscription token (``claude setup-token``) for servers. Every
 # container mounts the operator's ``~/.claude`` read-only, so the ~8 h OAuth
 # access token is refreshed in a throwaway copy and the rotated refresh token
-# is never saved: on server7 the stored login died on 2026-07-21 and every
+# is never saved: on prodhost the stored login died on 2026-07-21 and every
 # claude-cli call reported "Not logged in" from then on. A token in
 # ``~/.claude/oauth_token`` reaches every spawn through the same mount; an
 # explicit ``CLAUDE_CODE_OAUTH_TOKEN`` in the environment wins over the file.

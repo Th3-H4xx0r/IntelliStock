@@ -10,12 +10,12 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-19-intellistock-mcp-server-design.md` §5.2 (this build), bound by `docs/superpowers/specs/2026-11-19-intellistock-mcp-contract.md` (§2 headers, §3 gate responses, §4 internal endpoints, §5 approvals, §7 environment and compose). Both live on branch `feat/mcp-api-gate` (worktree `.worktrees/mcp-api-gate`); read them there.
 
-**Worktree / branch:** `/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/.worktrees/mcp-server`, branch `feat/mcp-server` from `origin/main` (26cd7546). All paths below are relative to it.
+**Worktree / branch:** `<repo>/.worktrees/mcp-server`, branch `feat/mcp-server` from `origin/main` (26cd7546). All paths below are relative to it.
 
 **Commands used throughout**
 
 ```bash
-WT=/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/.worktrees/mcp-server
+WT=<repo>/.worktrees/mcp-server
 VENV=/private/tmp/claude-501/-Users-pranavkrishna-PranavFiles-coding-projects-IntelliStock/cf6633d1-163c-4834-b8fe-14b2a96194bc/scratchpad/venv-mcp
 T="$VENV/bin/python -m pytest -q -p no:cacheprovider"      # run from $WT
 # If the scratchpad venv is gone: uv venv --python 3.12 $VENV && uv pip install --python $VENV/bin/python --require-hashes -r backend/mcp_server/requirements-test.txt

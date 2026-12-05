@@ -19,7 +19,14 @@ import subprocess
 import sys
 import urllib.request
 
-API = "https://intellistock-api.pkrishna.dev"
+# The API address comes from INTELLISTOCK_API_URL (.env), the same as scripts/_api.py.
+import os  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _api import API  # noqa: E402
+
+if not API:
+    sys.exit("INTELLISTOCK_API_URL is not set (see .env.example).")
 
 # Repo-relative paths. The container sees these without the `backend/` prefix
 # (the image is built with `context: ./backend`), which is why the API keys its

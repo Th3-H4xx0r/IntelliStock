@@ -101,7 +101,7 @@ nonisolated enum McpPublicFixtures {
                              totp: Bool = false, passkeys: Int = 0, failures: Int? = 0, now: Date = Date()) -> JSON {
         var status = McpFixtures.full["status"].orderedObjectValue
         status["rp_id"] = .string(host)
-        status["passkeys_by_rp_id"] = ["server7.tail1234.ts.net": 1, "intellistock-mcp.example.com": .int(passkeys)]
+        status["passkeys_by_rp_id"] = ["prodhost.tail1234.ts.net": 1, "intellistock-mcp.example.com": .int(passkeys)]
         status["failures_last_hour"] = failures.map(JSON.int) ?? .null
         status["recent_auth"] = .array(recentAuth(now: now))
         status["sessions"] = [["id": "a1b2c3d4e5f6", "username": "pranav", "client_id": "claude-code", "client_name": "Claude Code",

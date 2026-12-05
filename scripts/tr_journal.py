@@ -18,7 +18,7 @@ Read-only. There is no API endpoint for ledger rows, so this reads through
 ``default_transaction_read_only=on``: any write the process attempted would
 be refused by Postgres. (``PGOPTIONS`` cannot do it: ``db.pool`` passes an
 explicit ``options`` that overrides the environment.) Credentials come from
-the primary checkout's .env (``POSTGRES_*``), host defaulting to server7;
+the primary checkout's .env (``POSTGRES_*``), host defaulting to prodhost;
 nothing is printed but the journal.
 """
 from __future__ import annotations
@@ -30,7 +30,21 @@ from datetime import date
 from pathlib import Path
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_PRIMARY = Path("/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock")
+def _primary_checkout():
+    """The main checkout (where .env lives), also when this runs from a git worktree."""
+    import os as _os, subprocess as _sp
+    if _os.environ.get("INTELLISTOCK_PRIMARY"):
+        return Path(_os.environ["INTELLISTOCK_PRIMARY"])
+    here = Path(__file__).resolve().parent.parent
+    try:
+        common = _sp.check_output(["git", "-C", str(here), "rev-parse", "--path-format=absolute",
+                                   "--git-common-dir"], text=True, stderr=_sp.DEVNULL).strip()
+        return Path(common).parent
+    except Exception:
+        return here
+
+
+_PRIMARY = _primary_checkout()
 sys.path.insert(0, os.path.join(_ROOT, "scripts"))
 sys.path.insert(0, os.path.join(_ROOT, "backend"))
 
@@ -47,7 +61,7 @@ def read_only_store(*, load_env: bool = True):
 
         _load_dotenv(_PRIMARY)
         _load_dotenv(Path(_ROOT))
-    os.environ.setdefault("POSTGRES_HOST", "server7")
+    os.environ.setdefault("POSTGRES_HOST", "prodhost")
     from db import pool, store
 
     if pool._pool is not None:

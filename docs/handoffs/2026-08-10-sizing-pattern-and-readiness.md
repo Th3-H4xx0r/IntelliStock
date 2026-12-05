@@ -407,7 +407,7 @@ global only once it has survived a second session.
 ```
 IntelliStock deploy coupling (operator-confirmed 2026-08-10, stated twice — "it will interrupt a
 run for code changes all the time"):
-ANY push to origin/main AUTO-DEPLOYS to intellistock-api.pkrishna.dev and RESTARTS the backend
+ANY push to origin/main AUTO-DEPLOYS to api.intellistock.example.com and RESTARTS the backend
 container. It fires on EVERY push, including docs-only and test-only commits. A backtest in flight is
 killed unrecoverably and must be relaunched from scratch, including
 scripts/reset_backtest_event_state.py --apply (a partial run leaves GraphNexusActiveEvents and the

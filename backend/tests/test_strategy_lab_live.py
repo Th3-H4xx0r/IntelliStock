@@ -187,7 +187,7 @@ def test_the_flag_off_refuses_every_live_tick_and_leaves_the_cache(world, capsys
     ({"alpaca_base_url": "https://api.alpaca.markets"}, "base URL"),
     ({"alpaca_base_url": ""}, "base URL"),
     ({"alpaca_base_url": "http://paper-api.alpaca.markets"}, "base URL"),
-    ({"alpaca_account_number": "165399789"}, "paper account number"),
+    ({"alpaca_account_number": "123456789"}, "paper account number"),
     ({"brokerage_type": "robinhood"}, "not an Alpaca"),
 ])
 def test_anything_but_an_alpaca_paper_brokerage_is_refused(world, capsys, patch, why):

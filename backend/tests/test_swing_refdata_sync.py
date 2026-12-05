@@ -300,7 +300,7 @@ class Broken:
 
     def __getattr__(self, name):
         def fail(*_a, **_k):
-            raise ConnectionError("server7 unreachable")
+            raise ConnectionError("prodhost unreachable")
         return fail
 
 
@@ -308,7 +308,7 @@ def test_an_unreachable_store_never_raises_into_the_engine():
     logs = Logs()
     symbols = prep(Broken(), fetch=Fetch(all_pages()), log=logs)
     assert symbols == sorted(EXTRAS)
-    assert "server7 unreachable" in logs.text("yellow")
+    assert "prodhost unreachable" in logs.text("yellow")
 
 
 def test_an_interrupt_is_not_swallowed(store):

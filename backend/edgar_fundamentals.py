@@ -68,7 +68,7 @@ __all__ = [
 
 #: SEC requires a descriptive User-Agent with a contact address and returns 403
 #: without one. Configurable so a deployment declares its own contact.
-_DEFAULT_UA = "IntelliStock research (contact: krishnatechpranav@gmail.com)"
+_DEFAULT_UA = "IntelliStock research (contact: 47548266+Th3-H4xx0r@users.noreply.github.com)"
 
 #: SEC's published fair-access ceiling is 10 requests/second. Stay well under —
 #: a backtest sweeping a 200-name universe is not latency-sensitive and a 403

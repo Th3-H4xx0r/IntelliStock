@@ -303,7 +303,7 @@ PAPER_BROKERAGE = {"id": "bk", "brokerage_type": "alpaca", "alpaca_paper": True,
                    "alpaca_account_number": "PA3IBY5S84PG"}
 REAL_INSTANCE = {"id": "alpaca-main", "brokerage_id": "live"}
 REAL_BROKERAGE = {"id": "live", "brokerage_type": "alpaca", "alpaca_paper": False,
-                  "alpaca_base_url": "https://api.alpaca.markets", "alpaca_account_number": "165399789"}
+                  "alpaca_base_url": "https://api.alpaca.markets", "alpaca_account_number": "123456789"}
 ROWS = {("Instances", IID): PAPER_INSTANCE, ("BrokerageAccounts", "bk"): PAPER_BROKERAGE,
         ("Instances", "alpaca-main"): REAL_INSTANCE, ("BrokerageAccounts", "live"): REAL_BROKERAGE}
 

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Swift 6 / SwiftUI on iOS 26; Security (`SecKey`, Secure Enclave), LocalAuthentication, CryptoKit (SHA-256, `SecureEnclave.isAvailable`, test-side ECDSA verification); Swift Testing; XcodeGen synced folders.
 
-**Spec:** `/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/.worktrees/mcp-api-gate/docs/superpowers/specs/2026-11-19-intellistock-mcp-server-design.md` (§5.1 "Approval gate", "Device registration", "Push"; §5.3 iOS) and the binding contract `/Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/.worktrees/mcp-api-gate/docs/superpowers/specs/2026-11-19-intellistock-mcp-contract.md` (§5 Approvals). This is build (E) of the spec's delivery list (§8 item 5). It needs no backend change; end-to-end use needs build (C) deployed.
+**Spec:** `<repo>/.worktrees/mcp-api-gate/docs/superpowers/specs/2026-11-19-intellistock-mcp-server-design.md` (§5.1 "Approval gate", "Device registration", "Push"; §5.3 iOS) and the binding contract `<repo>/.worktrees/mcp-api-gate/docs/superpowers/specs/2026-11-19-intellistock-mcp-contract.md` (§5 Approvals). This is build (E) of the spec's delivery list (§8 item 5). It needs no backend change; end-to-end use needs build (C) deployed.
 
 ## Global Constraints
 
@@ -158,7 +158,7 @@ Shared files touched (minimal, each named in its task):
 - [ ] **Step 1: Create the worktree and carry the plan**
 
   ```bash
-  cd /Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock
+  cd <repo>
   git fetch origin && git worktree add .worktrees/ios-mcp-approvals -b feat/ios-mcp-approvals origin/main
   mkdir -p .worktrees/ios-mcp-approvals/docs/superpowers/plans
   cp .worktrees/mcp-api-gate/docs/superpowers/plans/2026-11-19-mcp-ios-approvals.md .worktrees/ios-mcp-approvals/docs/superpowers/plans/

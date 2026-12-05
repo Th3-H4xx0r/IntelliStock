@@ -38,9 +38,8 @@ representing the IntelliStock project or its community.
 ## Reporting
 
 If you experience or witness behaviour that violates this Code of
-Conduct, please report it privately to the project maintainer:
-
-**krishnatechpranav@gmail.com**
+Conduct, please report it privately to the project maintainer
+through the repository's **Security** tab ("Report a vulnerability").
 
 All reports will be reviewed and investigated promptly and fairly.
 The maintainer is obligated to respect the privacy and safety of the

@@ -193,7 +193,7 @@ def test_an_unreadable_cache_falls_back_to_the_per_symbol_path(monkeypatch):
 
     class Unreadable:
         def get_all(self, *_a, **_k):
-            raise RuntimeError("server7 unreachable")
+            raise RuntimeError("prodhost unreachable")
 
     urls, logs = [], Logs()
 

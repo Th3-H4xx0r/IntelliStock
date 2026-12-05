@@ -804,7 +804,7 @@ struct McpServerView: View {
             DSField("Extra allowed hosts", help: Self.withEnv("Comma-separated host[:port]", s.source(McpSignInField.extraHosts.rawValue))) {
                 useServerValue(model, .extraHosts, s)
             } content: {
-                FormTextField("server7:8443", text: $model.draft.extraHosts, mono: true)
+                FormTextField("prodhost:8443", text: $model.draft.extraHosts, mono: true)
             }
             if model.draft.removesServerHosts(s) {
                 FormNote("Saving removes the hosts set in the server environment.")

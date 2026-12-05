@@ -869,7 +869,7 @@ def insert_bulk(table: str, docs, *, conflict: str = "replace",
     One ``INSERT ... VALUES (...),(...)`` statement per ``chunk`` rows: one
     round trip instead of the four per row that ``insert`` needs for ReQL's
     partial-success semantics (measured 2026-09-02: 11 rows/s through
-    ``insert`` against server7, ~30 hours for the 1.18M-row outlier feature
+    ``insert`` against prodhost, ~30 hours for the 1.18M-row outlier feature
     build). The price is that a bad document fails its whole chunk -- no
     per-row savepoint -- so this is for callers that own the data end to end
     (scripts/build_outlier_features.py); everything else keeps ``insert``.

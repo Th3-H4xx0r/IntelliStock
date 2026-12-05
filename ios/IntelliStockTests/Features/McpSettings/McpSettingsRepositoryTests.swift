@@ -15,12 +15,12 @@ struct McpSettingsRepositoryTests {
 
     @Test func putSendsOnlyTheChangeAndThePassword() async throws {
         let stub = DataStub(json: McpFixtures.fullText)
-        let change = McpSettingsChange(enabled: true, publicBase: .some("https://server7.tail1234.ts.net:8443"))
+        let change = McpSettingsChange(enabled: true, publicBase: .some("https://prodhost.tail1234.ts.net:8443"))
         let s = try await McpSettingsRepository(client: stub.client).update(change, password: "pw")
         let r = try #require(stub.last)
         #expect(r.method == "PUT" && r.path == "/mcp/settings")
         #expect(r.value(forHTTPHeaderField: "Content-Type") == "application/json")
-        #expect(r.bodyBytes == #"{"enabled":true,"public_base":"https://server7.tail1234.ts.net:8443","password":"pw"}"#)
+        #expect(r.bodyBytes == #"{"enabled":true,"public_base":"https://prodhost.tail1234.ts.net:8443","password":"pw"}"#)
         #expect(!r.bodyBytes.contains("jarvis"))
         #expect(s.enabled)
     }
@@ -40,11 +40,11 @@ struct McpSettingsRepositoryTests {
     }
 
     @Test func enrollmentLinkPostsUsernameAndPassword() async throws {
-        let stub = DataStub(status: 201, json: #"{"link": "https://server7.tail1234.ts.net:8443/enroll?t=mcpen_abc", "username": "pranav", "expires_at": "2026-12-02T17:10:00.000000Z"}"#)
+        let stub = DataStub(status: 201, json: #"{"link": "https://prodhost.tail1234.ts.net:8443/enroll?t=mcpen_abc", "username": "pranav", "expires_at": "2026-12-02T17:10:00.000000Z"}"#)
         let link = try await McpSettingsRepository(client: stub.client).createEnrollmentLink(username: "pranav", password: "pw")
         #expect(stub.last?.method == "POST" && stub.last?.path == "/mcp/settings/enrollment-link")
         #expect(stub.last?.bodyBytes == #"{"username":"pranav","password":"pw"}"#)
-        #expect(link.link == "https://server7.tail1234.ts.net:8443/enroll?t=mcpen_abc" && link.username == "pranav")
+        #expect(link.link == "https://prodhost.tail1234.ts.net:8443/enroll?t=mcpen_abc" && link.username == "pranav")
         #expect(link.expiresAt == DartDateTime.tryParse("2026-12-02T17:10:00Z"))
     }
 

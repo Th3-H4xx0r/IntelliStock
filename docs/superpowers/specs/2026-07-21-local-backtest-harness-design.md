@@ -11,7 +11,7 @@
 - **`broker.py` is a script, not a function** — its backtest loop and the ~2,400-line fill/sizing/cap/sleeve logic run at module scope. The only faithful way to run it is as a **subprocess**: `python broker.py <instance> backtest <start> <end> <granularity> <key> <secret> [symbols…] --initial-cash <c> --backtest-id <id>` (exactly how `engines/backtest_engine.py:617` launches it, minus Docker).
 - **Determinism** is `PYTHONHASHSEED=0` + `BACKTEST_SEED` (env) + the model-keyed sentiment cache (forced on in backtest). Note: the official engine itself is only ~95% reproducible (uncached overlay LLM at temp > 0), so the fidelity target is "within the engine's own noise band", not byte-identity.
 - **Do NOT change doc-179's model.** The sentiment/history caches are model-keyed; changing the SaaS model invalidates them and forces a costly nemotron historic-lookback rebuild. The local harness uses `claude-cli`, where any rebuild is free — so it never touches the SaaS config.
-- **Infra state:** RethinkDB (`100.95.106.23:28015`) currently times out (Tailscale down). The harness preflights reachability and runs when infra is up.
+- **Infra state:** RethinkDB (`100.64.0.10:28015`) currently times out (Tailscale down). The harness preflights reachability and runs when infra is up.
 
 ## 2. Architecture
 

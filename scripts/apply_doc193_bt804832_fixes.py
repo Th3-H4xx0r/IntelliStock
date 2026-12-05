@@ -31,12 +31,14 @@ before touching anything, and re-reads to verify.
 """
 from __future__ import annotations
 
+import os
+
 import datetime as _dt
 import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/Users/pranavkrishna/.claude/jobs/126c171e/tmp")
+sys.path.insert(0, os.path.expanduser("~/.claude/jobs/126c171e/tmp"))
 from rdb import conn, r  # noqa: E402
 
 DOC_ID = 193

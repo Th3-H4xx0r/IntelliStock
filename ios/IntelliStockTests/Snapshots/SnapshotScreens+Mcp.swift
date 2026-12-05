@@ -47,7 +47,7 @@ struct SnapshotScreensMcp {
                 (400, #"{"detail": "public_base must be https://host[:port]", "errors": ["public_base must be https://host[:port]", "extra_allowed_hosts entries must be host[:port]"]}"#)
             case ("GET", "/mcp/approval-devices"): (200, devices)
             case ("POST", "/mcp/settings/enrollment-link"):
-                (201, #"{"link": "https://server7.tail1234.ts.net:8443/enroll?t=mcpen_7Qm2kV9xLr4", "username": "pranav", "expires_at": "\#(Date().addingTimeInterval(600).formatted(.iso8601))"}"#)
+                (201, #"{"link": "https://prodhost.tail1234.ts.net:8443/enroll?t=mcpen_7Qm2kV9xLr4", "username": "pranav", "expires_at": "\#(Date().addingTimeInterval(600).formatted(.iso8601))"}"#)
             case ("POST", "/mcp/settings/lockouts/clear"): (403, wrongPassword)
             case ("POST", "/mcp/settings/clients"): (403, wrongPassword)
             case ("PUT", let path) where path.hasPrefix("/mcp/settings/clients/"): (403, wrongPassword)

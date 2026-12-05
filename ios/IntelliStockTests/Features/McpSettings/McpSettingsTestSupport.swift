@@ -16,14 +16,14 @@ nonisolated enum McpFixtures {
     static let fullText = #"""
     {
       "enabled": true,
-      "public_base": "https://server7.tail1234.ts.net:8443",
+      "public_base": "https://prodhost.tail1234.ts.net:8443",
       "public_reach": "private",
-      "rp_id": "server7.tail1234.ts.net",
+      "rp_id": "prodhost.tail1234.ts.net",
       "jarvis_client_id": "jarvis",
       "jarvis_callback_port": 8765,
       "jarvis_redirect_uri": "http://127.0.0.1:8765/callback",
       "registry_migrated": true,
-      "extra_allowed_hosts": ["server7:8443"],
+      "extra_allowed_hosts": ["prodhost:8443"],
       "chatbot_approval_ttl_min": 30,
       "sources": {"enabled": "app", "public_base": "app", "jarvis_client_id": "default",
                   "jarvis_callback_port": "env", "extra_allowed_hosts": "app", "chatbot_approval_ttl_min": "default",
@@ -52,22 +52,22 @@ nonisolated enum McpFixtures {
       "updated_at": "2026-12-02T16:30:00.000000Z",
       "updated_by": "pranav",
       "dcr_enabled": false,
-      "mcp_url": "https://server7.tail1234.ts.net:8443/mcp",
+      "mcp_url": "https://prodhost.tail1234.ts.net:8443/mcp",
       "clients": [
         {"client_id": "jarvis", "name": "Jarvis", "redirect_uris": ["http://127.0.0.1:8765/callback"], "enabled": true,
          "status": "approved", "origin": "migrated", "builtin": false, "loopback_any_port": true,
          "created_at": "2026-12-01T09:00:00.000000Z", "created_by": null, "approved_at": "2026-12-01T09:00:00.000000Z", "approved_by": null,
          "last_used_at": "2026-12-02T16:55:00.000000Z", "active_sessions": 1, "add_command": null,
          "preset": "jarvis", "logo": "jarvis", "monogram": "J",
-         "setup_steps": [{"text":"In Jarvis, open Integrations › MCP servers › Add server. Name it intellistock and enter the address:","code":"https://server7.tail1234.ts.net:8443/mcp"},{"text":"Set Access to Sign in. Under Advanced, enter the client ID:","code":"jarvis"},{"text":"Set the callback port to 8765 (any free port works), save, then open the server and tap Sign in.","code":null}]},
+         "setup_steps": [{"text":"In Jarvis, open Integrations › MCP servers › Add server. Name it intellistock and enter the address:","code":"https://prodhost.tail1234.ts.net:8443/mcp"},{"text":"Set Access to Sign in. Under Advanced, enter the client ID:","code":"jarvis"},{"text":"Set the callback port to 8765 (any free port works), save, then open the server and tap Sign in.","code":null}]},
         {"client_id": "claude-code", "name": "Claude Code", "redirect_uris": ["http://localhost/callback"], "enabled": true,
          "status": "approved", "origin": "operator", "builtin": false, "loopback_any_port": true,
          "created_at": "2026-12-01T10:00:00.000000Z", "created_by": "pranav",
          "approved_at": "2026-12-01T10:00:00.000000Z", "approved_by": "pranav",
          "last_used_at": null, "active_sessions": 0,
-         "add_command": "claude mcp add --transport http --client-id claude-code intellistock https://server7.tail1234.ts.net:8443/mcp",
+         "add_command": "claude mcp add --transport http --client-id claude-code intellistock https://prodhost.tail1234.ts.net:8443/mcp",
          "preset": "claude-code", "logo": "claudecode", "monogram": "CC",
-         "setup_steps": [{"text":"In a terminal, add the server:","code":"claude mcp add --transport http --client-id claude-code --callback-port 8766 intellistock https://server7.tail1234.ts.net:8443/mcp"},{"text":"Sign in: run /mcp in Claude Code and choose intellistock, or run:","code":"claude mcp login intellistock"}]},
+         "setup_steps": [{"text":"In a terminal, add the server:","code":"claude mcp add --transport http --client-id claude-code --callback-port 8766 intellistock https://prodhost.tail1234.ts.net:8443/mcp"},{"text":"Sign in: run /mcp in Claude Code and choose intellistock, or run:","code":"claude mcp login intellistock"}]},
         {"client_id": "dcr_7f3a9c", "name": "Raycast", "redirect_uris": ["http://127.0.0.1:61234/callback"], "enabled": false,
          "status": "pending", "origin": "dcr", "builtin": false, "loopback_any_port": true,
          "created_at": "2026-12-02T16:50:00.000000Z", "created_by": null, "approved_at": null, "approved_by": null,
@@ -99,7 +99,7 @@ nonisolated enum McpFixtures {
           "steps": [
             {
               "text": "In a terminal, add the server:",
-              "code": "claude mcp add --transport http --client-id claude-code --callback-port 8766 intellistock https://server7.tail1234.ts.net:8443/mcp"
+              "code": "claude mcp add --transport http --client-id claude-code --callback-port 8766 intellistock https://prodhost.tail1234.ts.net:8443/mcp"
             },
             {
               "text": "Sign in: run /mcp in Claude Code and choose intellistock, or run:",
@@ -130,11 +130,11 @@ nonisolated enum McpFixtures {
           "steps": [
             {
               "text": "In a terminal, add the server:",
-              "code": "codex mcp add intellistock --url https://server7.tail1234.ts.net:8443/mcp --oauth-client-id codex"
+              "code": "codex mcp add intellistock --url https://prodhost.tail1234.ts.net:8443/mcp --oauth-client-id codex"
             },
             {
               "text": "Or add it to ~/.codex/config.toml:",
-              "code": "[mcp_servers.intellistock]\nurl = \"https://server7.tail1234.ts.net:8443/mcp\"\nscopes = [\"mcp\"]\noauth_resource = \"https://server7.tail1234.ts.net:8443/mcp\"\n\n[mcp_servers.intellistock.oauth]\nclient_id = \"codex\""
+              "code": "[mcp_servers.intellistock]\nurl = \"https://prodhost.tail1234.ts.net:8443/mcp\"\nscopes = [\"mcp\"]\noauth_resource = \"https://prodhost.tail1234.ts.net:8443/mcp\"\n\n[mcp_servers.intellistock.oauth]\nclient_id = \"codex\""
             },
             {
               "text": "Codex prints the callback address it signs in with (http://127.0.0.1:<port>/callback/…). Add it to this app's redirect URIs under Connected apps; the port doesn't matter.",
@@ -169,7 +169,7 @@ nonisolated enum McpFixtures {
           "steps": [
             {
               "text": "In Claude, open Customize › Connectors, then + Add › Add custom connector, and enter:",
-              "code": "https://server7.tail1234.ts.net:8443/mcp"
+              "code": "https://prodhost.tail1234.ts.net:8443/mcp"
             },
             {
               "text": "Under OAuth client, choose Use your own OAuth client and enter the client ID:",
@@ -204,7 +204,7 @@ nonisolated enum McpFixtures {
           "steps": [
             {
               "text": "In ChatGPT, open Plugins, then + › Add custom MCP server, and enter:",
-              "code": "https://server7.tail1234.ts.net:8443/mcp"
+              "code": "https://prodhost.tail1234.ts.net:8443/mcp"
             },
             {
               "text": "Choose OAuth with static credentials and enter the client ID:",
@@ -243,7 +243,7 @@ nonisolated enum McpFixtures {
           "steps": [
             {
               "text": "Add the server to ~/.cursor/mcp.json:",
-              "code": "{\"mcpServers\": {\"intellistock\": {\"url\": \"https://server7.tail1234.ts.net:8443/mcp\", \"auth\": {\"CLIENT_ID\": \"cursor\", \"scopes\": [\"mcp\"]}}}}"
+              "code": "{\"mcpServers\": {\"intellistock\": {\"url\": \"https://prodhost.tail1234.ts.net:8443/mcp\", \"auth\": {\"CLIENT_ID\": \"cursor\", \"scopes\": [\"mcp\"]}}}}"
             },
             {
               "text": "In Cursor's MCP settings, sign in to intellistock.",
@@ -275,7 +275,7 @@ nonisolated enum McpFixtures {
           "steps": [
             {
               "text": "Add the server to .mcp.json in your workspace (or ~/.copilot/mcp-config.json):",
-              "code": "{\"mcpServers\": {\"intellistock\": {\"type\": \"http\", \"url\": \"https://server7.tail1234.ts.net:8443/mcp\", \"oauthClientId\": \"vscode\", \"tools\": [\"*\"]}}}"
+              "code": "{\"mcpServers\": {\"intellistock\": {\"type\": \"http\", \"url\": \"https://prodhost.tail1234.ts.net:8443/mcp\", \"oauthClientId\": \"vscode\", \"tools\": [\"*\"]}}}"
             },
             {
               "text": "VS Code opens your browser to sign in the first time it connects, or choose Authenticate on the server.",
@@ -306,7 +306,7 @@ nonisolated enum McpFixtures {
           "steps": [
             {
               "text": "Add the server to ~/.gemini/settings.json:",
-              "code": "{\"mcpServers\": {\"intellistock\": {\"httpUrl\": \"https://server7.tail1234.ts.net:8443/mcp\", \"oauth\": {\"enabled\": true, \"clientId\": \"gemini-cli\", \"scopes\": [\"mcp\"], \"allowPrivateNetwork\": true}}}}"
+              "code": "{\"mcpServers\": {\"intellistock\": {\"httpUrl\": \"https://prodhost.tail1234.ts.net:8443/mcp\", \"oauth\": {\"enabled\": true, \"clientId\": \"gemini-cli\", \"scopes\": [\"mcp\"], \"allowPrivateNetwork\": true}}}}"
             },
             {
               "text": "In Gemini CLI, sign in:",
@@ -337,7 +337,7 @@ nonisolated enum McpFixtures {
           "steps": [
             {
               "text": "In Jarvis, open Integrations › MCP servers › Add server. Name it intellistock and enter the address:",
-              "code": "https://server7.tail1234.ts.net:8443/mcp"
+              "code": "https://prodhost.tail1234.ts.net:8443/mcp"
             },
             {
               "text": "Set Access to Sign in. Under Advanced, enter the client ID:",
@@ -370,7 +370,7 @@ nonisolated enum McpFixtures {
           "steps": [
             {
               "text": "Point the app at this server:",
-              "code": "https://server7.tail1234.ts.net:8443/mcp"
+              "code": "https://prodhost.tail1234.ts.net:8443/mcp"
             },
             {
               "text": "If the app asks for a client ID, add it here with Add app and the redirect URL the app shows, then enter the same client ID in the app.",
@@ -452,7 +452,7 @@ nonisolated final class FakeMcpSource: McpSettingsSource, @unchecked Sendable {
     private var _readError: (any Error)?
     private var _updateResult: McpSettings?
     private var _updateError: (any Error)?
-    private var _link = McpEnrollmentLink(json: ["link": "https://server7.tail1234.ts.net:8443/enroll?t=mcpen_x",
+    private var _link = McpEnrollmentLink(json: ["link": "https://prodhost.tail1234.ts.net:8443/enroll?t=mcpen_x",
                                                  "username": "pranav", "expires_at": "2026-12-02T17:10:00Z"])
     private var _linkError: (any Error)?
     private var _command: McpCommand?

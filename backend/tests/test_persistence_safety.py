@@ -66,7 +66,7 @@ def test_sanitize_is_case_insensitive_and_covers_provider_aliases():
 
 
 def test_sanitize_scans_string_values_under_safe_keys():
-    raw = {"notes": "conn is rethinkdb://svc_user:CANARY_DB_PASS@100.95.106.23:28015/app"}
+    raw = {"notes": "conn is rethinkdb://svc_user:CANARY_DB_PASS@100.64.0.10:28015/app"}
     encoded = json.dumps(sanitize_snapshot(raw), sort_keys=True)
     assert "CANARY_DB_PASS" not in encoded
 

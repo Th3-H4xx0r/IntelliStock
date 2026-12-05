@@ -1463,15 +1463,15 @@ git commit -m "feat(broker): admit the outlier sleeve beside strategy_eb — com
 - Create: `docs/superpowers/research/2026-09-02-outlier-sleeve-engine-test.md` (written by the test script; committed by the implementer)
 
 **Interfaces:**
-- Consumes: `scripts/_api.py: call(method, path, body=None) -> (status, json)`; Postgres read-only DSN from `.env` (`POSTGRES_PASSWORD`, host `server7`, user `intellistock`, db `IntelliStock`) for `BacktestSteps`; the two Task 3 scripts.
+- Consumes: `scripts/_api.py: call(method, path, body=None) -> (status, json)`; Postgres read-only DSN from `.env` (`POSTGRES_PASSWORD`, host `prodhost`, user `intellistock`, db `IntelliStock`) for `BacktestSteps`; the two Task 3 scripts.
 - Produces: Strategies doc "Strategy EB + Outlier Sleeve" (id printed and recorded in the research doc), instance `strategy-eb-lab` (`runCommand` never set true), the research doc with the §9 verdict.
 
 - [ ] **Step 1: Build the features and export the peers (one-time, ~10 minutes)**
 
 ```bash
-cd /Users/pranavkrishna/PranavFiles/coding-projects/IntelliStock/.claude/worktrees/main-session
+cd <repo>/.claude/worktrees/main-session
 set -a; . ../../../.env; set +a
-export PG_DSN="host=server7 port=5432 user=intellistock dbname=IntelliStock password=$POSTGRES_PASSWORD"
+export PG_DSN="host=prodhost port=5432 user=intellistock dbname=IntelliStock password=$POSTGRES_PASSWORD"
 python3 scripts/export_outlier_peers.py
 python3 scripts/build_outlier_features.py --start 2020-06-01 --end 2026-09-01
 ```
@@ -1602,7 +1602,7 @@ def maxdd(x):
 
 def path_and_trades(bid):
     import psycopg
-    dsn = (f"host=server7 port=5432 user=intellistock dbname=IntelliStock "
+    dsn = (f"host=prodhost port=5432 user=intellistock dbname=IntelliStock "
            f"password={os.environ['POSTGRES_PASSWORD']} options=-c\\ default_transaction_read_only=on")
     with psycopg.connect(dsn) as c, c.cursor() as cur:
         cur.execute('select doc from "BacktestSteps" where backtest_id=%s and kind=%s and doc is not null order by seq',

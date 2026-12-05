@@ -267,7 +267,7 @@ MCP_CAP_WRITES_PER_MIN=10, MCP_CAP_CONCURRENT_BACKTESTS=1), MCP_MAX_BODY_BYTES=1
 McpAudit and McpIdempotency). MCP_API_PORT must differ from API_PORT (§2).
 
 mcp service: MCP_API_BASE=http://api:8012, MCP_SERVICE_TOKEN (same value),
-MCP_PUBLIC_BASE=https://<server7 tailnet name>:8443, MCP_RP_ID=<server7 tailnet name>,
+MCP_PUBLIC_BASE=https://<prodhost tailnet name>:8443, MCP_RP_ID=<prodhost tailnet name>,
 MCP_DATA_DIR=/data, MCP_JARVIS_CLIENT_ID, MCP_JARVIS_REDIRECT_URI
 (http://127.0.0.1:<port>/callback), MCP_TOTP_ENC_KEY (32-byte base64). No Discord
 variables: alerts go through POST /internal/mcp/audit-event and the API relays them.

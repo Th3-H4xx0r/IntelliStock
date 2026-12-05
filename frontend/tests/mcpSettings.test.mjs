@@ -32,15 +32,15 @@ const HASH_B = 'c'.repeat(64)
 function payload(over = {}) {
   return {
     enabled: true,
-    public_base: 'https://server7.tail1234.ts.net:8443',
+    public_base: 'https://prodhost.tail1234.ts.net:8443',
     public_reach: 'private',
-    rp_id: 'server7.tail1234.ts.net',
+    rp_id: 'prodhost.tail1234.ts.net',
     // Deprecated: still sent for one release so older app builds keep working; ignored here.
     jarvis_client_id: 'jarvis',
     jarvis_callback_port: 8765,
     jarvis_redirect_uri: 'http://127.0.0.1:8765/callback',
     registry_migrated: true,
-    extra_allowed_hosts: ['server7:8443'],
+    extra_allowed_hosts: ['prodhost:8443'],
     chatbot_approval_ttl_min: null,
     sources: {},
     secrets: { service_token: 'env', totp_enc_key: 'generated' },
@@ -155,8 +155,8 @@ test('ago and waits', () => {
 
 test('draft from the payload: the address and comma-joined hosts only (the deprecated jarvis_* keys are ignored)', () => {
   assert.deepEqual(settingsDraft(payload()), {
-    public_base: 'https://server7.tail1234.ts.net:8443',
-    extra_allowed_hosts: 'server7:8443',
+    public_base: 'https://prodhost.tail1234.ts.net:8443',
+    extra_allowed_hosts: 'prodhost:8443',
   })
   const empty = settingsDraft(payload({ public_base: null, extra_allowed_hosts: [] }))
   assert.deepEqual(empty, { public_base: '', extra_allowed_hosts: '' })
@@ -180,7 +180,7 @@ test('changes hold only what changed, as the PUT spells it', () => {
   assert.equal(settingsDirty({ ...saved }, saved), false)
   assert.equal(settingsDirty({ ...saved }, null), false)
   // Re-spelling the same hosts is no change.
-  assert.deepEqual(settingsChanges({ ...saved, extra_allowed_hosts: ' server7:8443 ,' }, saved), {})
+  assert.deepEqual(settingsChanges({ ...saved, extra_allowed_hosts: ' prodhost:8443 ,' }, saved), {})
   assert.deepEqual(settingsChanges({ ...saved, extra_allowed_hosts: '' }, saved), { extra_allowed_hosts: [] })
   assert.deepEqual(settingsChanges({ ...saved, extra_allowed_hosts: 'a, b' }, saved), { extra_allowed_hosts: ['a', 'b'] })
   assert.deepEqual(settingsChanges({ ...saved, public_base: '' }, saved, { public_base: 'app' }), { public_base: null })
@@ -214,7 +214,7 @@ test('field checks mirror the contract', () => {
   assert.equal(issue('public_base', 'https://h/'), 'Host and port only, with no path, query or trailing slash')
   assert.equal(issue('public_base', 'https://h/mcp'), 'Host and port only, with no path, query or trailing slash')
   assert.equal(issue('public_base', 'https://h?x=1'), 'Host and port only, with no path, query or trailing slash')
-  assert.equal(issue('public_base', 'https://Server7'), 'Use lowercase')
+  assert.equal(issue('public_base', 'https://Prodhost'), 'Use lowercase')
   assert.equal(issue('public_base', 'https://h:443'), 'Leave out the default port :443')
   assert.equal(issue('public_base', 'https://'), 'Add the host name')
   assert.equal(issue('public_base', ''), '')
@@ -254,7 +254,7 @@ test('turning on asks for the address only when none is set; no callback port an
 test('the turn-on body carries the password, and the address only when it changed', () => {
   assert.deepEqual(enableBody(payload(), null, 'pw'), { enabled: true, password: 'pw' })
   assert.deepEqual(enableBody(payload({ public_base: null }), { public_base: 'https://h' }, 'pw'), { enabled: true, public_base: 'https://h', password: 'pw' })
-  assert.deepEqual(enableBody(payload(), { public_base: 'https://server7.tail1234.ts.net:8443' }, 'pw'), { enabled: true, password: 'pw' })
+  assert.deepEqual(enableBody(payload(), { public_base: 'https://prodhost.tail1234.ts.net:8443' }, 'pw'), { enabled: true, password: 'pw' })
   // A stray port from an old form is never sent.
   assert.equal('jarvis_callback_port' in enableBody(payload({ public_base: null }), { public_base: 'https://h', jarvis_callback_port: '9000' }, 'pw'), false)
   assert.deepEqual(disableBody(), { enabled: false })
@@ -719,15 +719,15 @@ test('public mode: private, pending until confirmed, then live', () => {
 
 test('address host keeps the port; the passkey host drops it', () => {
   assert.equal(addressHost('https://mcp.example.com'), 'mcp.example.com')
-  assert.equal(addressHost('https://server7.tail1234.ts.net:8443'), 'server7.tail1234.ts.net:8443')
-  assert.equal(addressHostname('https://server7.tail1234.ts.net:8443'), 'server7.tail1234.ts.net')
+  assert.equal(addressHost('https://prodhost.tail1234.ts.net:8443'), 'prodhost.tail1234.ts.net:8443')
+  assert.equal(addressHostname('https://prodhost.tail1234.ts.net:8443'), 'prodhost.tail1234.ts.net')
   assert.equal(addressHostname('https://[::1]:8443'), '[::1]')
   assert.equal(addressHost(null), '')
   assert.equal(addressHost('not a url'), '')
 })
 
 test('mode row helper names the host and the confirmation time', () => {
-  assert.equal(publicModeHelper(payload()), 'Only your private network reaches server7.tail1234.ts.net:8443')
+  assert.equal(publicModeHelper(payload()), 'Only your private network reaches prodhost.tail1234.ts.net:8443')
   assert.equal(publicModeHelper(payload({ public_base: null })), 'Set a public address first')
   assert.equal(publicModeHelper(publicPayload()), 'Sign-in on intellistock-mcp.example.net stays closed until you confirm')
   const live = publicPayload({ exposure: { public_confirmed: true, public_confirmed_at: '2026-12-02T15:00:00Z' } })
@@ -820,7 +820,7 @@ test('stepper steps and subtitle', () => {
 test('address step: prefilled only with a public (or declared public) address', () => {
   assert.equal(initialPublicAddress(publicPayload()), 'https://intellistock-mcp.example.net')
   assert.equal(initialPublicAddress(payload()), '')
-  assert.equal(initialPublicAddress({ ...payload(), exposure: { declared: 'public' } }), 'https://server7.tail1234.ts.net:8443')
+  assert.equal(initialPublicAddress({ ...payload(), exposure: { declared: 'public' } }), 'https://prodhost.tail1234.ts.net:8443')
   assert.equal(initialPublicAddress(payload({ public_base: null })), '')
   assert.equal(publicAddressIssue(''), 'Enter the public address')
   assert.equal(publicAddressIssue('http://x.example.com'), 'Start with https://')
@@ -837,7 +837,7 @@ test('suggested address only for a public DNS name', () => {
   assert.equal(suggestedPublicBase('app.example.com'), 'https://intellistock-mcp.example.com')
   assert.equal(suggestedPublicBase('intellistock.dash.pranav.dev'), 'https://intellistock-mcp.pranav.dev')
   assert.equal(suggestedPublicBase('example.com'), 'https://intellistock-mcp.example.com')
-  for (const h of ['localhost', 'server7', '192.168.1.20', '[::1]', '::1', 'server7.tail1234.ts.net', 'nas.local', 'pi.lan', 'db.internal', 'x.home.arpa', '']) {
+  for (const h of ['localhost', 'prodhost', '192.168.1.20', '[::1]', '::1', 'prodhost.tail1234.ts.net', 'nas.local', 'pi.lan', 'db.internal', 'x.home.arpa', '']) {
     assert.equal(isPublicDnsName(h), false, h)
     assert.equal(suggestedPublicBase(h), '', h)
   }
@@ -860,8 +860,8 @@ test('proxy guides: the initial choice', () => {
   assert.equal(guides.length, 5)
   assert.deepEqual(guideList(null), [])
   assert.equal(initialGuideKey(publicPayload({ exposure: { client_ip_header: 'x-real-ip' } }), guides, ''), 'nginx')
-  const funnel = publicPayload({ public_base: 'https://server7.tail1234.ts.net', exposure: { declared: 'public' } })
-  assert.equal(initialGuideKey(funnel, guides, 'https://server7.tail1234.ts.net'), 'tailscale_funnel')
+  const funnel = publicPayload({ public_base: 'https://prodhost.tail1234.ts.net', exposure: { declared: 'public' } })
+  assert.equal(initialGuideKey(funnel, guides, 'https://prodhost.tail1234.ts.net'), 'tailscale_funnel')
   assert.equal(initialGuideKey(publicPayload({ exposure: { declared: 'public' } }), guides, 'https://intellistock-mcp.example.net'), 'cloudflare')
   assert.equal(initialGuideKey(publicPayload(), guides, ''), 'cloudflare')
   assert.equal(initialGuideKey(publicPayload(), guides.filter(g => !g.recommended), ''), 'caddy')
@@ -898,7 +898,7 @@ test('proxy save body: only the changed fields; exposure only when it differs fr
 
 test('Tailscale Funnel needs the .ts.net address', () => {
   assert.equal(funnelWarning('tailscale_funnel', 'https://mcp.example.com'), "Tailscale Funnel serves only this machine's .ts.net name. Go back and use it as the address")
-  assert.equal(funnelWarning('tailscale_funnel', 'https://server7.tail1234.ts.net'), '')
+  assert.equal(funnelWarning('tailscale_funnel', 'https://prodhost.tail1234.ts.net'), '')
   assert.equal(funnelWarning('cloudflare', 'https://mcp.example.com'), '')
 })
 
@@ -909,7 +909,7 @@ test('proxy, passkey and confirm summary lines', () => {
   assert.deepEqual(proxyRowLine(publicPayload({ exposure: { trusted_proxies: [] } })), { text: 'Not set', tone: 'warn' })
   assert.deepEqual(passkeyRowLine(publicPayload({ status: { passkeys_by_rp_id: { 'intellistock-mcp.example.net': 2 } } })), { text: '2 passkeys for intellistock-mcp.example.net', tone: '' })
   assert.deepEqual(passkeyRowLine(publicPayload({ status: { passkeys_by_rp_id: { 'intellistock-mcp.example.net': 1 } } })), { text: '1 passkey for intellistock-mcp.example.net', tone: '' })
-  assert.deepEqual(passkeyRowLine(publicPayload({ status: { passkeys_by_rp_id: { 'server7.tail1234.ts.net': 1 } } })), { text: 'None for intellistock-mcp.example.net yet. Enrol yourself on the new address', tone: 'warn' })
+  assert.deepEqual(passkeyRowLine(publicPayload({ status: { passkeys_by_rp_id: { 'prodhost.tail1234.ts.net': 1 } } })), { text: 'None for intellistock-mcp.example.net yet. Enrol yourself on the new address', tone: 'warn' })
   assert.deepEqual(confirmSummary(publicPayload()), [
     { label: 'Address', value: 'https://intellistock-mcp.example.net', mono: true },
     { label: 'Passkey host', value: 'intellistock-mcp.example.net', mono: true },
