@@ -355,7 +355,10 @@ private struct TradeChartPlot: View {
             showsBaseline: false,
             levels: series.levels.map(TradeDetailChart.level),
             bands: series.bands.map(TradeDetailChart.band),
-            showsYAxis: true
+            showsYAxis: true,
+            // A thin contract's prints are days apart: the line breaks at a
+            // gap rather than drawing a price that never traded.
+            segments: kind == .contract ? series.runs : nil
         )
         .id(kind)
     }

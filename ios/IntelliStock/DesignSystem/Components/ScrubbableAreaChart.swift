@@ -88,6 +88,11 @@ struct ScrubbableAreaChart: View {
     var bands: [ScrubbableChartBand] = []
     /// Price gridlines and labels at the trailing edge (the web stock chart).
     var showsYAxis = false
+    /// Breaks in the line: point `i` belongs to run `segments[i]`. The line
+    /// and its fade are drawn per run, never across a break, and a run of a
+    /// single point shows as a dot. nil (or a count that does not match the
+    /// values) draws one unbroken line.
+    var segments: [Int]?
 
     @State private var selectedX: Double?
     @State private var scrub = ScrubController(onTick: {})
@@ -115,6 +120,7 @@ struct ScrubbableAreaChart: View {
         let span = timestamps[n - 1].timeIntervalSince(timestamps[0])
         let labels = evenlySpacedLabelIndices(n, 4).map { formatChartDateBySpan(timestamps[$0], span) }
         let sample = scrub.value.flatMap { $0.index < n ? $0 : nil }
+        let runs = segments.flatMap { $0.count == n ? $0 : nil }
 
         return VStack(spacing: 0) {
             Chart {
@@ -153,10 +159,13 @@ struct ScrubbableAreaChart: View {
                 }
 
                 ForEach(0..<n, id: \.self) { i in
+                    // One series per run, so a break is never bridged.
+                    let run = String(runs?[i] ?? 0)
                     AreaMark(
                         x: .value("Time", x(i)),
                         yStart: .value("Floor", bounds.min),
-                        yEnd: .value("Value", values[i])
+                        yEnd: .value("Value", values[i]),
+                        series: .value("Run", run)
                     )
                     // The faint same-hue fade under the line (web hero).
                     .foregroundStyle(LinearGradient(
@@ -166,10 +175,18 @@ struct ScrubbableAreaChart: View {
                     ))
                     .interpolationMethod(.monotone)
 
-                    LineMark(x: .value("Time", x(i)), y: .value("Value", values[i]))
+                    LineMark(x: .value("Time", x(i)), y: .value("Value", values[i]), series: .value("Run", run))
                         .foregroundStyle(lineColor)
                         .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                         .interpolationMethod(.monotone)
+                }
+                // A run of one point has no line to sit on: a dot instead.
+                if let runs {
+                    ForEach(loneRunIndices(runs), id: \.self) { i in
+                        PointMark(x: .value("Time", x(i)), y: .value("Value", values[i]))
+                            .foregroundStyle(lineColor)
+                            .symbolSize(20)
+                    }
                 }
 
                 // By position: two identical markers (same time, price and
@@ -285,6 +302,13 @@ struct ScrubbableAreaChart: View {
         let previous = scrub.value?.index
         scrub.update(index, hairline)
         if index != previous { onScrub?(index) }
+    }
+}
+
+/// The points whose run holds only them (no neighbour in the same run).
+private func loneRunIndices(_ runs: [Int]) -> [Int] {
+    runs.indices.filter { i in
+        (i == 0 || runs[i - 1] != runs[i]) && (i == runs.count - 1 || runs[i + 1] != runs[i])
     }
 }
 

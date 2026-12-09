@@ -18,6 +18,47 @@ nonisolated extension TradeSeriesPair {
     }
 }
 
+nonisolated extension TradeSeries {
+    /// The unbroken run each point belongs to, so the chart never joins
+    /// prints across a gap. The web's rule (`isGap` in tradeDetail.js):
+    /// inside one New York day, more than three bars missing; across days, a
+    /// weekday with no bar (two for daily bars, so a holiday is not a gap).
+    /// Nights and weekends are not gaps.
+    var runs: [Int] {
+        var newYork = Calendar(identifier: .gregorian)
+        newYork.timeZone = TimeZone(identifier: "America/New_York") ?? newYork.timeZone
+        let step: TimeInterval = switch timeframe.lowercased() {
+        case "5min": 300
+        case "30min": 1_800
+        case "1day": 86_400
+        default: 3_600
+        }
+        var out: [Int] = []
+        out.reserveCapacity(points.count)
+        var run = 0
+        for i in points.indices {
+            if i > 0, Self.isGap(points[i - 1].ts, points[i].ts, step: step, daily: isDaily, calendar: newYork) {
+                run += 1
+            }
+            out.append(run)
+        }
+        return out
+    }
+
+    static func isGap(_ a: Date, _ b: Date, step: TimeInterval, daily: Bool, calendar: Calendar) -> Bool {
+        let dayA = calendar.startOfDay(for: a)
+        let dayB = calendar.startOfDay(for: b)
+        if dayA == dayB { return !daily && b.timeIntervalSince(a) > 3 * step }
+        var weekdays = 0
+        var day = calendar.date(byAdding: .day, value: 1, to: dayA) ?? dayB
+        while day < dayB, weekdays <= 1 {
+            if !calendar.isDateInWeekend(day) { weekdays += 1 }
+            day = calendar.date(byAdding: .day, value: 1, to: day) ?? dayB
+        }
+        return weekdays > (daily ? 1 : 0)
+    }
+}
+
 /// One trade's screen: the trade, the chart shown, and the scrub.
 ///
 /// Loads once when the screen opens; pull to refresh asks again. A failed
