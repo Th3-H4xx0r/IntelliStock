@@ -20,6 +20,7 @@ nonisolated extension Route {
         case .cryptoInstance(let id): return "/crypto/instances/\(enc(id))"
         case .search: return "/search"
         case .stock(let route): return "/stock/\(enc(route.symbol))"
+        case .trade(let route): return "/brokerages/\(enc(route.brokerageId))/trades/\(enc(route.orderId))"
         case .agentRuns: return "/agent-runs"
         case .nexus: return "/nexus"
         case .learning: return "/learning"

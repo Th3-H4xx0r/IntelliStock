@@ -45,6 +45,18 @@ nonisolated struct StockRoute: Hashable, Sendable {
     }
 }
 
+/// One order's trade: the round trip the order belongs to, on the account
+/// that placed it (`/brokerages/{id}/trades/{order_id}`).
+nonisolated struct TradeRoute: Hashable, Sendable {
+    let brokerageId: String
+    let orderId: String
+
+    init(brokerageId: String, orderId: String) {
+        self.brokerageId = brokerageId
+        self.orderId = orderId
+    }
+}
+
 /// One case per pushable go_router route in `router.dart`. Tab roots are
 /// `AppTab`s, not routes; `/login` is a gate, not a destination.
 nonisolated enum Route: Hashable, Sendable {
@@ -62,6 +74,8 @@ nonisolated enum Route: Hashable, Sendable {
     case cryptoInstance(String)
     case search
     case stock(StockRoute)
+    /// The trade behind an order: `/brokerages/{id}/trades/{order_id}`.
+    case trade(TradeRoute)
     case agentRuns
     case nexus
     case learning
@@ -138,6 +152,8 @@ nonisolated enum Route: Hashable, Sendable {
         case 4:
             if parts[0] == "kalshi", parts[1] == "instances", parts[3] == "backtest" {
                 self = .kalshiBacktest(parts[2])
+            } else if parts[0] == "brokerages", parts[2] == "trades" {
+                self = .trade(TradeRoute(brokerageId: parts[1], orderId: parts[3]))
             } else {
                 return nil
             }
