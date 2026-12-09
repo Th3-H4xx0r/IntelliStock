@@ -453,3 +453,144 @@ def test_option_bars_stop_short_of_the_last_15_minutes(monkeypatch):
     assert td._ts(seen[0]["end"]) <= now - timedelta(minutes=15)
     assert reads.option_bars(ARES, "5Min", now - timedelta(minutes=5), now) == []
     assert len(seen) == 1
+
+
+# ── endpoint ────────────────────────────────────────────────────────────────
+
+ALPACA_ROW = {"id": "b1", "brokerage_type": "alpaca", "alpaca_paper": True,
+              "alpaca_base_url": "https://paper-api.alpaca.markets"}
+
+
+@pytest.fixture
+def client(monkeypatch):
+    from fastapi.testclient import TestClient
+    from api import main as api_main
+    import stock_credential_boundary
+
+    api_main._TRADE_DETAIL_CACHE.clear()
+    monkeypatch.setattr(td, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(
+        stock_credential_boundary, "resolve_alpaca_brokerage_credentials",
+        lambda row, expected_brokerage_id=None: SimpleNamespace(key="k", secret="s", data_feed="iex"),
+    )
+    monkeypatch.setattr(api_main.db_store, "get",
+                        lambda table, key: dict(ALPACA_ROW) if key == "b1" else None)
+    monkeypatch.setattr(api_main, "_trade_detail_decisions", lambda brokerage_id, instance_id: (
+        lambda symbol: [{"symbol": ARES, "side": "sell", "ts": "2026-12-03T15:25:00Z",
+                         "strategy": "Wheel", "reason": "IV rank high", "score": 81, "source": "swing"}]))
+    api_main.app.dependency_overrides[api_main.get_current_user] = lambda: {
+        "id": "test-user", "username": "test"}
+    yield TestClient(api_main.app), api_main
+    api_main.app.dependency_overrides.clear()
+    api_main._TRADE_DETAIL_CACHE.clear()
+
+
+def _stub_alpaca(monkeypatch, *, status=200):
+    import requests
+
+    fetch = _ares_fetch([_order("o-ares-try", ARES, "buy", 1, None, None,
+                                submitted="2026-12-05T15:00:00Z", intent="buy_to_close",
+                                limit=0.9, status="canceled", ended="2026-12-05T20:00:00Z")])
+    calls = []
+
+    def fake_get(url, headers=None, timeout=None, params=None):
+        params = dict(params or {})
+        calls.append((url, params))
+        assert headers == {"APCA-API-KEY-ID": "k", "APCA-API-SECRET-KEY": "s"}
+        if status != 200:
+            return _Resp({"message": "boom"}, status)
+        path = url.split(".markets", 1)[1]
+        if path.startswith("/v2/orders/"):
+            row = fetch.order(path.rsplit("/", 1)[1])
+            return _Resp(row, 200) if row else _Resp({"message": "order not found"}, 404)
+        if path == "/v2/orders":
+            return _Resp(fetch.orders(params["symbols"])[0])
+        if path == "/v2/account/activities":
+            return _Resp([])
+        if path.startswith("/v2/positions/"):
+            return _Resp({"message": "position does not exist"}, 404)
+        if path in ("/v2/stocks/bars", "/v1beta1/options/bars"):
+            sym = params["symbols"]
+            rows = fetch._option_bars if "options" in path else fetch._bars.get(sym, [])
+            return _Resp({"bars": {sym: rows}, "next_page_token": None})
+        raise AssertionError(f"unexpected GET {url}")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    return calls
+
+
+LEG_KEYS = {"order_id", "kind", "side", "label", "qty", "price", "amount", "at", "type", "limit_price",
+            "time_in_force", "submitted_at", "seconds_to_fill", "tapped"}
+ATTEMPT_KEYS = {"order_id", "side", "type", "status", "qty", "limit_price", "stop_price",
+                "time_in_force", "submitted_at", "ended_at", "tapped"}
+TRADE_KEYS = {"symbol", "underlying", "asset_class", "option", "title", "direction", "status",
+              "close_reason", "incomplete", "qty", "multiplier", "tapped_order_id", "opened_at",
+              "closed_at", "legs", "attempts", "pnl", "math", "context", "reasoning", "assigned",
+              "series", "notes"}
+PNL_KEYS = {"realized", "unrealized", "total", "pct", "pct_basis", "final"}
+MATH_KEYS = {"premium_collected", "breakeven", "collateral", "return_on_collateral_pct",
+             "annualized_pct", "days_held", "dte_at_open", "pct_of_max_profit",
+             "cushion_at_open_pct", "cushion_at_close_pct", "avg_entry_price", "avg_exit_price",
+             "cost_basis", "proceeds", "mark_price"}
+CONTEXT_KEYS = {"underlying_at_open", "underlying_at_close", "underlying_change_pct",
+                "spy_change_pct", "underlying_high", "underlying_low", "touched_strike"}
+SERIES_KEYS = {"symbol", "timeframe", "points", "markers", "levels", "bands"}
+
+
+def test_endpoint_json_has_exactly_the_contract_keys(client, monkeypatch):
+    c, _ = client
+    calls = _stub_alpaca(monkeypatch)
+    r = c.get(f"/brokerages/b1/trades/o-ares-close")
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {"brokerage_id", "supported", "kind", "trade"}
+    assert body["brokerage_id"] == "b1" and body["supported"] is True and body["kind"] == "trade"
+    t = body["trade"]
+    assert set(t) == TRADE_KEYS
+    assert set(t["option"]) == {"type", "strike", "expiration"}
+    assert set(t["pnl"]) == PNL_KEYS and set(t["math"]) == MATH_KEYS
+    assert set(t["context"]) == CONTEXT_KEYS
+    assert t["legs"] and all(set(l) == LEG_KEYS for l in t["legs"])
+    assert t["attempts"] and all(set(a) == ATTEMPT_KEYS for a in t["attempts"])
+    assert t["reasoning"] and all(set(x) == {"at", "side", "strategy", "reason", "score", "source"}
+                                  for x in t["reasoning"])
+    assert set(t["series"]) == {"underlying", "contract"}
+    for s in (t["series"]["underlying"], t["series"]["contract"]):
+        assert set(s) == SERIES_KEYS
+        assert s["points"] and all(set(p) == {"ts", "value"} for p in s["points"])
+        assert all(set(m) == {"ts", "value", "kind", "side", "label"} for m in s["markers"])
+        assert all(set(lv) == {"value", "label", "kind"} for lv in s["levels"])
+        assert all(set(b) == {"low", "high", "kind"} for b in s["bands"])
+    assert all(isinstance(n, str) for n in t["notes"])
+    assert t["pnl"]["realized"] == -120.0
+    # Read-only: every Alpaca call went through GET (requests.get) and nothing else.
+    assert calls and all(u.startswith("https://") for u, _ in calls)
+    # Cached: a second tap makes no Alpaca call.
+    n = len(calls)
+    assert c.get("/brokerages/b1/trades/o-ares-close").status_code == 200
+    assert len(calls) == n
+
+
+def test_endpoint_unknown_order_404(client, monkeypatch):
+    c, _ = client
+    _stub_alpaca(monkeypatch)
+    assert c.get("/brokerages/b1/trades/does-not-exist").status_code == 404
+    assert c.get("/brokerages/nope/trades/o-ares-close").status_code == 404
+
+
+def test_endpoint_non_alpaca_is_unsupported(client, monkeypatch):
+    c, api_main = client
+    monkeypatch.setattr(api_main.db_store, "get",
+                        lambda table, key: {"id": "k1", "brokerage_type": "kalshi"})
+    r = c.get("/brokerages/k1/trades/o-1")
+    assert r.status_code == 200
+    assert r.json() == {"brokerage_id": "k1", "supported": False, "kind": None, "trade": None}
+
+
+def test_endpoint_alpaca_failure_is_502_without_caching(client, monkeypatch):
+    c, api_main = client
+    _stub_alpaca(monkeypatch, status=500)
+    r = c.get("/brokerages/b1/trades/o-ares-close")
+    assert r.status_code == 502
+    assert r.json()["detail"] == "Couldn't load the trade from Alpaca"
+    assert api_main._TRADE_DETAIL_CACHE == {}

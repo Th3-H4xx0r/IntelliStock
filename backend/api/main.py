@@ -6429,6 +6429,84 @@ def api_brokerage_order_book(
     return {**body, "instance_id": instance_id}
 
 
+# ── Trade detail: tap an order row, see the whole trade ──────────────────────
+# Pairing and maths live in trade_detail.py (pure); this route resolves the
+# account, reads Alpaca with GETs only, and keeps each answer briefly.
+_TRADE_DETAIL_CACHE: dict = {}
+_TRADE_DETAIL_TTL_SETTLED = 600.0  # a closed trade, or an order that has ended
+_TRADE_DETAIL_TTL_OPEN = 30.0
+
+
+def _trade_detail_decisions(brokerage_id, instance_id):
+    """Reader of the bot's decisions on one symbol of this account, for the reasoning section."""
+    def read(symbol):
+        iid = instance_id
+        if iid is None:
+            try:
+                iid = _resolve_instance_for_brokerage(None, brokerage_id)
+            except Exception:
+                iid = None
+        res = action_list_bot_trade_decisions(None, brokerage_id, symbol, 1, 500, iid)
+        return (res or {}).get("events") or []
+    return read
+
+
+@app.get("/brokerages/{brokerage_id}/trades/{order_id}", response_class=JSONResponse,
+         operation_id="brokerage_trade_detail", openapi_extra=mcp_policy("read"))
+def api_brokerage_trade_detail(
+    brokerage_id: str = Path(description=_BROKERAGE_ID_ARG),
+    order_id: str = Path(description="Alpaca id of any order on the account, open or in history."),
+    current_user: dict = Depends(get_current_user),
+):
+    """The whole trade one order belongs to: its legs, profit, price chart series and the bot's reasoning.
+
+    Options pair from open to flat per contract, expiries and assignments
+    included; stocks match shares first in, first out. An order that never
+    filled opens the trade that was open when it was sent, or answers
+    `kind: "unfilled_order"`. Read-only: every Alpaca call is a GET. Only
+    Alpaca is supported; other brokerages answer `supported: false`.
+    """
+    import trade_detail
+    from stock_credential_boundary import resolve_alpaca_brokerage_credentials
+
+    brokerage_id, instance_id, row = _resolve_brokerage_ref(brokerage_id)
+    if str(row.get("brokerage_type") or "").strip().lower() != "alpaca":
+        return {"brokerage_id": brokerage_id, "supported": False, "kind": None, "trade": None}
+    oid = str(order_id or "").strip()
+    if not _ALPACA_ORDER_ID_RE.match(oid):
+        raise HTTPException(status_code=404, detail="order not found")
+
+    key = (str(brokerage_id), oid)
+    now = time.time()
+    hit = _TRADE_DETAIL_CACHE.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    try:
+        creds = resolve_alpaca_brokerage_credentials(row, expected_brokerage_id=brokerage_id)
+        reads = trade_detail.AlpacaReads(
+            key=creds.key, secret=creds.secret, base_url=row.get("alpaca_base_url"),
+            data_feed=getattr(creds, "data_feed", "iex"),
+            decisions=_trade_detail_decisions(brokerage_id, instance_id),
+        )
+        result = trade_detail.build_trade_detail(oid, reads)
+    except trade_detail.OrderNotFound:
+        raise HTTPException(status_code=404, detail="order not found")
+    except Exception as e:
+        import logging
+        logging.getLogger("uvicorn.error").warning(
+            "trade-detail: Alpaca read failed for %s: %s", brokerage_id, type(e).__name__)
+        raise HTTPException(status_code=502, detail="Couldn't load the trade from Alpaca")
+    body = {"brokerage_id": brokerage_id, "supported": True, "kind": result["kind"], "trade": result["trade"]}
+    trade = result["trade"]
+    settled = trade["status"] == "closed" or (
+        trade["status"] == "unfilled" and all(a["ended_at"] for a in trade["attempts"] if a["tapped"]))
+    if len(_TRADE_DETAIL_CACHE) > 500:
+        for stale in [k for k, (until, _) in _TRADE_DETAIL_CACHE.items() if until <= now]:
+            _TRADE_DETAIL_CACHE.pop(stale, None)
+    _TRADE_DETAIL_CACHE[key] = (now + (_TRADE_DETAIL_TTL_SETTLED if settled else _TRADE_DETAIL_TTL_OPEN), body)
+    return body
+
+
 # ── Manual orders (web and iOS position controls) ─────────────────────────────
 # The operator's own buy/sell from the stock page. Equities only, Alpaca only.
 # Validation is a pure function so it can be tested without HTTP.
