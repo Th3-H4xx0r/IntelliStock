@@ -162,7 +162,10 @@ export const openPut = wrap({
   pnl: { realized: 0, unrealized: 20, total: 20, pct: 40, pct_basis: 'premium', final: false },
   math: { ...nullMath, premium_collected: 50, mark_price: 0.3, days_held: 6 },
   context: { ...nullContext, underlying_at_open: 137.1, underlying_at_close: 136.2 },
-  series: { underlying: closedPutLoss.trade.series.underlying, contract: closedPutLoss.trade.series.contract },
+  series: {
+    underlying: { ...closedPutLoss.trade.series.underlying, markers: closedPutLoss.trade.series.underlying.markers.slice(0, 1) },
+    contract: { ...closedPutLoss.trade.series.contract, markers: closedPutLoss.trade.series.contract.markers.slice(0, 1) },
+  },
 })
 
 // 5. Stock FIFO lots: 25 shares out of two buys, sold in one order.
@@ -182,8 +185,15 @@ export const stockFifo = wrap({
   reasoning: [],
   assigned: null,
   series: {
-    underlying: { symbol: 'TQQQ', timeframe: '1Day', points: bars('2026-11-19T05:00:00Z', 24 * 60, [49, 50, 51, 52, 53, 54, 55]),
-      markers: [{ ts: '2026-11-20T15:00:00Z', value: 50, kind: 'open', side: 'buy', label: 'Bought 20 sh $50.00' }],
+    underlying: { symbol: 'TQQQ', timeframe: '1Day',
+      // Thanksgiving (Thu Nov 26) has no bar.
+      points: ['2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-27', '2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03']
+        .map((d, i) => ({ ts: `${d}T05:00:00Z`, value: [49, 50, 50.6, 52, 52.8, 53.5, 53.1, 54.2, 55, 54.6][i] })),
+      markers: [
+        { ts: '2026-11-20T15:00:00Z', value: 50, kind: 'open', side: 'buy', label: 'Bought 20 sh $50.00' },
+        { ts: '2026-11-24T15:00:00Z', value: 52, kind: 'add', side: 'buy', label: 'Bought 5 sh $52.00' },
+        { ts: '2026-12-02T15:30:00Z', value: 55, kind: 'close', side: 'sell', label: 'Sold 25 sh $55.00' },
+      ],
       levels: [{ value: 50.4, label: 'Avg entry $50.40', kind: 'entry' }], bands: [] },
     contract: null,
   },

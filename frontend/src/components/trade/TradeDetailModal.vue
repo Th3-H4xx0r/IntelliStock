@@ -92,8 +92,8 @@
                 </div>
               </div>
 
-              <div class="mt-5 h-[260px]">
-                <div v-if="model" role="img" :aria-label="chartLabel" class="h-full">
+              <div class="mt-5">
+                <div v-if="model" class="h-[260px]">
                   <VueApexCharts
                     :key="activeView"
                     type="line"
@@ -102,7 +102,7 @@
                     :series="chartSeries"
                   />
                 </div>
-                <div v-else class="h-full flex items-center justify-center rounded-lg border border-white/[0.06] text-sm text-slate-500 text-center px-6">
+                <div v-else class="h-20 flex items-center justify-center rounded-lg border border-white/[0.06] text-sm text-slate-500 text-center px-6">
                   No price history to chart for this trade
                 </div>
               </div>
@@ -214,9 +214,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import VueApexCharts from 'vue3-apexcharts'
 import { apiGet } from '../../composables/useDashboardData.js'
-import { fmtPrice, fmtUsd } from '../../utils/dashboardAnalytics.js'
+import { fmtUsd } from '../../utils/dashboardAnalytics.js'
 import { orderDetails } from '../../utils/orderBook.js'
-import { chartModel, timeAtIndex, tradeDetailPath, tradeLoadError, tradeView } from '../../utils/tradeDetail.js'
+import {
+  axisLabel, chartModel, fmtTradePrice, timeAtIndex, tradeDetailPath, tradeLoadError, tradeView,
+} from '../../utils/tradeDetail.js'
 
 const props = defineProps({
   brokerageId: { type: [String, Number], required: true },
@@ -306,13 +308,15 @@ const LABEL_STYLE = {
 function fmtAxis(v) {
   const n = Number(v)
   if (!Number.isFinite(n)) return ''
-  return Math.abs(n) >= 1000 ? fmtUsd(n).replace(/\.\d\d$/, '') : fmtPrice(n)
+  return Math.abs(n) >= 1000 ? fmtUsd(n).replace(/\.\d\d$/, '') : fmtTradePrice(Math.round(n * 100) / 100)
 }
 
 const chartOptions = computed(() => {
   const m = model.value
   if (!m) return {}
   const n = m.data.length
+  const ticks = Math.min(4, n - 1)
+  const step = (n - 1) / ticks
   const posSize = view.value?.positionSize || 0
   const contract = isContract.value
 
@@ -321,13 +325,19 @@ const chartOptions = computed(() => {
     y: b.y, y2: b.y2, fillColor: '#e5484d', opacity: 0.07, borderColor: 'transparent', borderWidth: 0, strokeDashArray: 0,
     label: { text: '' },
   }))
+  // Breakeven is labelled under its line: it sits just below the strike.
   const levels = m.levels.map(l => ({
     y: l.y,
     borderColor: l.kind === 'strike' ? 'rgba(237,237,237,0.5)' : 'rgba(237,237,237,0.3)',
     strokeDashArray: 4,
     borderWidth: 1,
     label: {
-      text: l.label, position: 'left', textAnchor: 'start', offsetX: 4, offsetY: -2, borderWidth: 0,
+      text: l.label,
+      position: m.levelSide,
+      textAnchor: m.levelSide === 'left' ? 'start' : 'end',
+      offsetX: m.levelSide === 'left' ? 4 : -4,
+      offsetY: l.kind === 'breakeven' ? 14 : -2,
+      borderWidth: 0,
       style: { ...LABEL_STYLE, background: 'transparent', color: '#a1a1aa', fontWeight: 400, padding: { left: 0, right: 0, top: 0, bottom: 0 } },
     },
   }))
@@ -347,6 +357,8 @@ const chartOptions = computed(() => {
         borderWidth: 1,
         borderRadius: 6,
         offsetY: x.below ? 36 + x.stack * 24 : -(6 + x.stack * 24),
+        textAnchor: x.anchor,
+        offsetX: x.anchor === 'start' ? -8 : x.anchor === 'end' ? 8 : 0,
         style: LABEL_STYLE,
       },
     }
@@ -361,6 +373,8 @@ const chartOptions = computed(() => {
       zoom: { enabled: false },
       animations: { enabled: false },
       parentHeightOffset: 0,
+      // ApexCharts' own chart description and arrow-key reading of the points.
+      accessibility: { enabled: true, description: chartLabel.value },
     },
     colors: [view.value?.color || '#a1a1aa'],
     stroke: { curve: 'straight', width: 2 },
@@ -371,15 +385,15 @@ const chartOptions = computed(() => {
       borderColor: 'rgba(255,255,255,0.05)',
       xaxis: { lines: { show: false } },
       yaxis: { lines: { show: true } },
-      padding: { left: 8, right: 8, top: 0, bottom: 0 },
+      padding: { left: 28, right: 8, top: 0, bottom: 0 },
     },
     annotations: { yaxis: [...bands, ...levels], points },
     xaxis: {
       type: 'numeric',
       min: 0,
       max: n - 1,
-      tickAmount: Math.min(4, n - 1),
-      labels: { style: AXIS, rotate: 0, hideOverlappingLabels: true, formatter: v => timeAtIndex(m, v) },
+      tickAmount: ticks,
+      labels: { style: AXIS, rotate: 0, hideOverlappingLabels: true, formatter: v => axisLabel(m, v, step) },
       axisBorder: { show: false },
       axisTicks: { show: false },
       crosshairs: { show: true, stroke: { color: 'rgba(237,237,237,0.25)', width: 1, dashArray: 0 } },
@@ -400,7 +414,7 @@ const chartOptions = computed(() => {
         const y = m.data[dataPointIndex]?.[1]
         if (y == null) return ''
         const worth = contract && posSize ? `<div class="text-slate-400">Position ${fmtUsd(y * posSize)}</div>` : ''
-        return `<div class="px-2.5 py-1.5 text-xs tabular-nums"><div class="text-slate-500">${timeAtIndex(m, dataPointIndex, { long: true })}</div><div class="text-slate-100">${fmtPrice(y)}</div>${worth}</div>`
+        return `<div class="px-2.5 py-1.5 text-xs tabular-nums"><div class="text-slate-500">${timeAtIndex(m, dataPointIndex, { long: true })}</div><div class="text-slate-100">${fmtTradePrice(y)}</div>${worth}</div>`
       },
     },
     legend: { show: false },

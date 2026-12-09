@@ -30,6 +30,18 @@ function qtyNumber(q) {
   return s.includes('.') ? s.replace(/\.?0+$/, '') : s
 }
 
+/**
+ * A price as a trader reads it: cents always, more only when it has them —
+ * `$0.50`, `$0.475`, `$130.00`. (fmtPrice pads every sub-dollar price to four places.)
+ */
+export function fmtTradePrice(v) {
+  const n = num(v)
+  if (n == null) return '—'
+  if (Math.abs(n) >= 1 || n === 0) return fmtPrice(n)
+  const s = Math.abs(n).toFixed(4).replace(/0{1,2}$/, '')
+  return `${n < 0 ? '\u2212' : ''}$${s}`
+}
+
 function unitOf(trade) {
   return trade?.asset_class === 'us_option' ? 'ct' : 'sh'
 }
@@ -171,7 +183,7 @@ export function positionLine(trade) {
     const parts = [a ? orderSideType(a) : null, qtyText(a?.qty ?? trade.qty, unit)].filter(Boolean)
     const limit = num(a?.limit_price)
     const line = parts.join(' · ')
-    return limit != null ? `${line} at ${fmtPrice(limit)}` : line
+    return limit != null ? `${line} at ${fmtTradePrice(limit)}` : line
   }
   return [sentence(trade.direction), qtyText(trade.qty, unit)].filter(Boolean).join(' · ')
 }
@@ -239,7 +251,7 @@ export function legRows(trade) {
     key: l.order_id ? `${l.order_id}-${i}` : `leg-${i}`,
     label: l.label || sentence(l.kind),
     qty: qtyText(l.qty, unit) || '—',
-    price: fmtPrice(num(l.price)),
+    price: fmtTradePrice(l.price),
     when: stampText(l.at) || '—',
     amount: fmtSignedUsd(num(l.amount)),
     tone: signClass(num(l.amount)),
@@ -256,7 +268,7 @@ function rows(list) {
 const pctPlain = v => (num(v) == null ? null : fmtPct(num(v), { signed: false }))
 const pctSigned = v => (num(v) == null ? null : fmtPct(num(v)))
 const usd = v => (num(v) == null ? null : fmtUsd(num(v)))
-const price = v => (num(v) == null ? null : fmtPrice(num(v)))
+const price = v => (num(v) == null ? null : fmtTradePrice(v))
 
 /** The maths: label/value pairs, nulls left out. */
 export function mathRows(trade) {
@@ -264,7 +276,7 @@ export function mathRows(trade) {
   const m = trade.math || {}
   const o = trade.option || null
   const assigned = trade.assigned && num(trade.assigned.shares) != null
-    ? `${qtyNumber(trade.assigned.shares)} sh at ${fmtPrice(num(trade.assigned.price))}`
+    ? `${qtyNumber(trade.assigned.shares)} sh at ${fmtTradePrice(trade.assigned.price)}`
     : null
   return rows([
     ['Strike', o ? price(o.strike) : null],
@@ -431,14 +443,15 @@ function weekdaysBetween(d1, d2) {
 
 /**
  * True when no prints between two bars is more than the market being shut:
- * a whole weekday with no bar, or, inside one day, more than three bars
- * missing. Overnight and weekends are not gaps.
+ * inside one day, more than three bars missing; across days, a weekday with
+ * no bar (two, for daily bars, so a market holiday is not a gap). Overnight
+ * and weekends are not gaps.
  */
 export function isGap(prevMs, nextMs, timeframe) {
   const a = nyDay(prevMs)
   const b = nyDay(nextMs)
   if (a === b) return timeframe !== '1Day' && nextMs - prevMs > 3 * (TF_MS[timeframe] || TF_MS['1Hour'])
-  return weekdaysBetween(a, b) > 0
+  return weekdaysBetween(a, b) > (timeframe === '1Day' ? 1 : 0)
 }
 
 /**
@@ -488,7 +501,10 @@ export function chartModel(series) {
     // Labels on the same side that would sit on top of each other step out.
     const stack = placed.filter(p => p.below === below && Math.abs(p.x - x) <= span * 0.12).length
     placed.push({ x, below })
-    markers.push({ x, y, label: String(m.label || ''), side: m.side === 'buy' ? 'buy' : 'sell', kind: m.kind || null, below, stack })
+    // A label at either edge grows inward rather than off the chart.
+    const frac = x / span
+    const anchor = frac < 0.12 ? 'start' : frac > 0.88 ? 'end' : 'middle'
+    markers.push({ x, y, label: String(m.label || ''), side: m.side === 'buy' ? 'buy' : 'sell', kind: m.kind || null, below, stack, anchor })
   }
 
   // A level that cannot share an axis with the prices (an option's limit on
@@ -528,7 +544,22 @@ export function chartModel(series) {
     })).filter(b => b.y2 > b.y)
     : []
 
-  return { data, ts, markers, levels, bands, bounds, timeframe: tf || null }
+  // Level labels go on the side with fewer fills sitting on a level's line.
+  const yGap = bounds ? (bounds.max - bounds.min) * 0.12 : 0
+  const onALevel = mk => levels.some(l => Math.abs(l.y - mk.y) <= yGap)
+  const nearLeft = markers.filter(mk => mk.x / span < 0.3 && onALevel(mk)).length
+  const nearRight = markers.filter(mk => mk.x / span > 0.7 && onALevel(mk)).length
+  const levelSide = nearLeft > nearRight ? 'right' : 'left'
+
+  return { data, ts, markers, levels, levelSide, bands, bounds, timeframe: tf || null }
+}
+
+function sameLocalDay(ts) {
+  const real = (ts || []).filter(t => t != null)
+  if (!real.length) return true
+  const a = new Date(real[0])
+  const b = new Date(real[real.length - 1])
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
 }
 
 /** Axis and tooltip time for a bar index: the nearest real bar's time. */
@@ -542,8 +573,20 @@ export function timeAtIndex(model, x, { long = false } = {}) {
   const d = new Date(t)
   const daily = model.timeframe === '1Day'
   if (long) return daily ? DAY_FMT.format(d) : STAMP_FMT.format(d)
-  if (model.timeframe === '5Min') return `${DAY_FMT.format(d)}, ${CLOCK_FMT.format(d)}`
+  // Five-minute bars inside one day are told apart by the clock.
+  if (model.timeframe === '5Min' && sameLocalDay(model.ts)) return CLOCK_FMT.format(d)
   return DAY_FMT.format(d)
+}
+
+/**
+ * The x-axis label for the tick at `x`, blank when the tick before it
+ * (`step` bars earlier) reads the same, so a day is named once.
+ */
+export function axisLabel(model, x, step) {
+  const text = timeAtIndex(model, x)
+  const s = Number(step)
+  if (!(s > 0) || Number(x) - s < -1e-9) return text
+  return timeAtIndex(model, Number(x) - s) === text ? '' : text
 }
 
 // ── Everything the modal shows ───────────────────────────────────────────────

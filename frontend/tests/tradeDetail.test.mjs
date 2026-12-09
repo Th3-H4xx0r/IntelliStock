@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {
   tradeDetailPath, tradeLoadError, tradeView, statusLine, statusWord, positionLine, pnlView, legRows,
   mathRows, reasoningRows, orderBlocks, marketRows, chartViews, chartModel, isGap, timeAtIndex,
-  daysText, durationText, lineColor,
+  daysText, durationText, lineColor, fmtTradePrice, axisLabel,
 } from '../src/utils/tradeDetail.js'
 import {
   bars, closedPutLoss, expiredPut, assignedPut, openPut, stockFifo, unfilledOrder, incompleteTrade, unsupported,
@@ -38,7 +38,7 @@ test('a put bought back at a loss: header, P&L, legs and maths', () => {
   assert.deepEqual(v.pnl, { headline: '−$120.00', pct: '−240.00% of premium', tone: 'text-loss', caption: 'Realized' })
   assert.equal(v.color, '#e5484d')
   assert.deepEqual(v.legs.map(l => [l.label, l.qty, l.price, l.amount, l.tone, l.tapped]), [
-    ['Sell to open', '1 ct', '$0.5000', '+$50.00', 'text-gain', false],
+    ['Sell to open', '1 ct', '$0.50', '+$50.00', 'text-gain', false],
     ['Buy to close', '1 ct', '$1.70', '−$170.00', 'text-loss', true],
   ])
   const m = byLabel(v.math)
@@ -65,7 +65,7 @@ test('order details: one block per filled order, then the attempts, tapped flagg
   ])
   const open = byLabel(blocks[0].rows)
   assert.equal(open['Order type'], 'Limit')
-  assert.equal(open['Limit price'], '$0.5000')
+  assert.equal(open['Limit price'], '$0.50')
   assert.equal(open['Time in force'], 'Day')
   assert.equal(open['Time to fill'], '42s')
   assert.equal(open['Order ID'], 'ord-open-1')
@@ -116,7 +116,7 @@ test('an open put shows unrealized P&L at the latest price', () => {
   const v = tradeView(openPut, NOW)
   assert.match(v.statusLine, /^Open · Since \w{3} \d{1,2} · 6 days$/)
   assert.deepEqual(v.pnl, { headline: '+$20.00', pct: '+40.00% of premium', tone: 'text-gain', caption: 'Unrealized, at the latest price' })
-  assert.equal(byLabel(v.math)['Latest price'], '$0.3000')
+  assert.equal(byLabel(v.math)['Latest price'], '$0.30')
   assert.equal(byLabel(v.market)['ARES now'], '$136.20')
   assert.equal(v.color, '#4cc38a')
 })
@@ -128,6 +128,9 @@ test('an open trade with some profit taken splits realized and unrealized', () =
 })
 
 test('a stock FIFO trade: matched shares, cost basis, one chart view', () => {
+  const chart = chartModel(stockFifo.trade.series.underlying)
+  assert.equal(chart.data.length, 10, 'Thanksgiving does not break a daily line')
+  assert.deepEqual(chart.markers.map(x => [x.x, x.below]), [[1, true], [3, true], [8, false]])
   const v = tradeView(stockFifo, NOW)
   assert.equal(v.positionLine, 'Long · 25 sh')
   assert.deepEqual(v.legs.map(l => [l.label, l.qty, l.amount]), [
@@ -190,6 +193,24 @@ test('days and durations', () => {
   assert.equal(durationText(null), null)
 })
 
+test('prices keep cents and only the precision they have', () => {
+  assert.equal(fmtTradePrice(0.5), '$0.50')
+  assert.equal(fmtTradePrice(0.475), '$0.475')
+  assert.equal(fmtTradePrice(0.4567), '$0.4567')
+  assert.equal(fmtTradePrice(0), '$0.00')
+  assert.equal(fmtTradePrice(130), '$130.00')
+  assert.equal(fmtTradePrice(1234.5), '$1,234.50')
+  assert.equal(fmtTradePrice(null), '—')
+})
+
+test('axis ticks name a day once', () => {
+  const m = chartModel(closedPutLoss.trade.series.underlying)
+  const step = (m.data.length - 1) / 4
+  const labels = [0, 1, 2, 3, 4].map(k => axisLabel(m, k * step, step))
+  assert.equal(labels.filter(Boolean).length, new Set(labels.filter(Boolean)).size, labels.join('|'))
+  assert.equal(labels[0], timeAtIndex(m, 0))
+})
+
 test('line colour follows the result', () => {
   assert.equal(lineColor({ pnl: { total: 1 } }), '#4cc38a')
   assert.equal(lineColor({ pnl: { total: -1 } }), '#e5484d')
@@ -215,9 +236,10 @@ test('gaps: overnight and weekends are not gaps; a missing weekday or a hole in 
   // Two hours with no 5-minute bar inside one day.
   assert.equal(isGap(t('2026-12-03T15:00:00Z'), t('2026-12-03T17:00:00Z'), '5Min'), true)
   assert.equal(isGap(t('2026-12-03T15:00:00Z'), t('2026-12-03T15:10:00Z'), '5Min'), false)
-  // Daily bars over a weekend.
+  // Daily bars: a weekend or one missing weekday (a holiday) is not a gap; two are.
   assert.equal(isGap(t('2026-12-04T05:00:00Z'), t('2026-12-07T05:00:00Z'), '1Day'), false)
-  assert.equal(isGap(t('2026-12-03T05:00:00Z'), t('2026-12-07T05:00:00Z'), '1Day'), true)
+  assert.equal(isGap(t('2026-11-25T05:00:00Z'), t('2026-11-27T05:00:00Z'), '1Day'), false)
+  assert.equal(isGap(t('2026-12-02T05:00:00Z'), t('2026-12-07T05:00:00Z'), '1Day'), true)
 })
 
 test('the chart model breaks the line at a gap and never bridges it', () => {
@@ -245,6 +267,7 @@ test('markers sit on the nearest bar; sells label above, buys below; levels and 
   assert.equal(m.bands.length, 1)
   assert.equal(m.bands[0].y, m.bounds.min, 'an open-ended band runs to the bottom of the chart')
   assert.equal(m.bands[0].y2, 130)
+  assert.equal(m.levelSide, 'left', 'no fill sits on the strike line')
 })
 
 test('a thin contract: holes in the day and a weekday without prints break the line', () => {
@@ -254,6 +277,8 @@ test('a thin contract: holes in the day and a weekday without prints break the l
   assert.deepEqual(m.markers.map(x => [x.x, x.y]), [[0, 0.5], [6, 1.7]])
   assert.deepEqual(m.levels, [{ y: 0.5, label: 'Entry $0.50', kind: 'entry' }])
   assert.equal(m.bounds.min, 0.5 - 1.2 * 0.08)
+  assert.deepEqual(m.markers.map(x => x.anchor), ['start', 'middle'], 'the first fill sits on the left edge')
+  assert.equal(m.levelSide, 'right', 'the entry label moves away from the fill on the left')
 })
 
 test('labels that would collide step out', () => {
