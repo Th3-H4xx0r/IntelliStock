@@ -27,11 +27,15 @@ struct ScrubbableChartMarker: Identifiable, Hashable {
     let date: Date
     let value: Double
     let color: Color
+    /// Drawn above the point ("Sold put $0.50"). A labelled marker also
+    /// widens the y range to stay in view; an unlabelled one does not.
+    let label: String?
 
-    init(date: Date, value: Double, color: Color) {
+    init(date: Date, value: Double, color: Color, label: String? = nil) {
         self.date = date
         self.value = value
         self.color = color
+        self.label = label
     }
 }
 
@@ -104,7 +108,10 @@ struct ScrubbableAreaChart: View {
 
     private func chart(count n: Int) -> some View {
         let plotHeight = min(max(height - Self.labelRowHeight, 40), height)
-        let bounds = paddedBounds((baseline.map { values + [$0] } ?? values) + levels.map(\.value))
+        let bounds = paddedBounds(
+            (baseline.map { values + [$0] } ?? values) + levels.map(\.value)
+                + markers.compactMap { $0.label == nil ? nil : $0.value }
+        )
         let span = timestamps[n - 1].timeIntervalSince(timestamps[0])
         let labels = evenlySpacedLabelIndices(n, 4).map { formatChartDateBySpan(timestamps[$0], span) }
         let sample = scrub.value.flatMap { $0.index < n ? $0 : nil }
@@ -169,9 +176,23 @@ struct ScrubbableAreaChart: View {
                 // colour) must both draw.
                 ForEach(markers.indices, id: \.self) { index in
                     let marker = markers[index]
-                    PointMark(x: .value("Time", markerX(marker, count: n)), y: .value("Value", marker.value))
-                        .foregroundStyle(marker.color)
-                        .symbolSize(64)
+                    if let label = marker.label {
+                        PointMark(x: .value("Time", markerX(marker, count: n)), y: .value("Value", marker.value))
+                            .foregroundStyle(marker.color)
+                            .symbolSize(64)
+                            .annotation(
+                                position: .top,
+                                alignment: .center,
+                                spacing: 4,
+                                overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
+                            ) {
+                                ChartMarkerLabel(text: label, color: marker.color)
+                            }
+                    } else {
+                        PointMark(x: .value("Time", markerX(marker, count: n)), y: .value("Value", marker.value))
+                            .foregroundStyle(marker.color)
+                            .symbolSize(64)
+                    }
                 }
 
                 if let sample {
@@ -264,6 +285,23 @@ struct ScrubbableAreaChart: View {
         let previous = scrub.value?.index
         scrub.update(index, hairline)
         if index != previous { onScrub?(index) }
+    }
+}
+
+/// A marker's caption: 11/500 in the marker's colour on a page-coloured
+/// chip, so it reads over the line.
+private struct ChartMarkerLabel: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .font(DS.Font.inter(11, .medium, relativeTo: .caption2))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(DS.Surface.page.opacity(0.85), in: .rect(cornerRadius: DS.Radius.tiny))
     }
 }
 
