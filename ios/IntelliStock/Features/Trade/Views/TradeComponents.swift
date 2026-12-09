@@ -44,12 +44,15 @@ struct StockOpenOrdersSection: View {
                 }
                 ForEach(orders) { item in
                     let cancelable = TradeTicket.isCancelable(item.order)
-                    StockOpenOrderRow(
-                        item: item,
-                        showsAccount: showsAccount,
-                        canceling: model.canceling.contains(item.id),
-                        onCancel: cancelable ? { model.requestCancel(item) } : nil
-                    )
+                    // Tapping the row opens the trade; Cancel stays its own button.
+                    OrderTradeLink(brokerageId: item.account.id, orderId: item.order.id) {
+                        StockOpenOrderRow(
+                            item: item,
+                            showsAccount: showsAccount,
+                            canceling: model.canceling.contains(item.id),
+                            onCancel: cancelable ? { model.requestCancel(item) } : nil
+                        )
+                    }
                     .swipeActions(edge: .trailing) {
                         if cancelable {
                             Button("Cancel order", systemImage: "xmark") { model.requestCancel(item) }

@@ -10,6 +10,7 @@ import SwiftUI
 /// book; a failed first load shows the error with Retry. At most
 /// `AccountOrdersModel.visibleLimit` rows show until "Show all N orders"
 /// expands the list in place. The poll runs from `DashboardView`'s list.
+/// Each row opens its trade (`TradeDetailView`).
 struct DashboardOrdersSection: View {
     let orders: AccountOrdersModel
 
@@ -76,19 +77,22 @@ struct DashboardOrdersSection: View {
             } else {
                 ForEach(Array(visible.enumerated()), id: \.offset) { _, order in
                     let cancelable = orders.canCancel(order)
-                    DashboardOrderRow(order: order, canceling: orders.canceling.contains(order.id))
-                        .entityRowTitleMedium()
-                        .swipeActions(edge: .trailing) {
-                            if cancelable {
-                                Button("Cancel order", systemImage: "xmark") { orders.requestCancel(order) }
-                                    .tint(DS.Palette.loss)
-                            }
+                    // Tapping a row opens the trade the order belongs to.
+                    OrderTradeLink(brokerageId: orders.brokerageId, orderId: order.id) {
+                        DashboardOrderRow(order: order, canceling: orders.canceling.contains(order.id))
+                    }
+                    .entityRowTitleMedium()
+                    .swipeActions(edge: .trailing) {
+                        if cancelable {
+                            Button("Cancel order", systemImage: "xmark") { orders.requestCancel(order) }
+                                .tint(DS.Palette.loss)
                         }
-                        .contextMenu {
-                            if cancelable {
-                                Button("Cancel order", systemImage: "xmark", role: .destructive) { orders.requestCancel(order) }
-                            }
+                    }
+                    .contextMenu {
+                        if cancelable {
+                            Button("Cancel order", systemImage: "xmark", role: .destructive) { orders.requestCancel(order) }
                         }
+                    }
                 }
                 if orders.hiddenCount > 0 {
                     // The web's footer row: "Show all N orders" and a chevron.
