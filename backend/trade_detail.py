@@ -571,11 +571,17 @@ def _finish(*, symbol, occ, tapped_id, direction, items, peak, status, incomplet
         "spy_change_pct": _pct(spy_close - spy_open, spy_open) if spy_open and spy_close else None,
         "underlying_high": high, "underlying_low": low, "touched_strike": touched,
     }
+    if incomplete:
+        # The first leg in view is not the trade's opening, so nothing is
+        # measured from it, and "never reached the strike" is unknowable.
+        context.update(underlying_at_open=None, underlying_change_pct=None, spy_change_pct=None)
+        if touched is False:
+            context["touched_strike"] = None
 
     # Maths.
     days = (end - opened_at).total_seconds() / 86400 if opened_at else None
     math = dict.fromkeys(_MATH_KEYS)
-    math["days_held"] = _r(days)
+    math["days_held"] = None if incomplete else _r(days)
     math["avg_exit_price"] = _r(book["avg_exit"], 4)
     math["mark_price"] = mark
     total = pnl["total"]
@@ -587,12 +593,13 @@ def _finish(*, symbol, occ, tapped_id, direction, items, peak, status, incomplet
             math["cost_basis"], math["proceeds"] = _r(book["close_cash"]), _r(book["open_cash"])
     if is_option:
         opened_day = opened_at.astimezone(NY).date() if opened_at else None
-        math["dte_at_open"] = (date.fromisoformat(occ["expiration"]) - opened_day).days if opened_day else None
+        math["dte_at_open"] = ((date.fromisoformat(occ["expiration"]) - opened_day).days
+                               if opened_day and not incomplete else None)
         if occ["type"] == "put":
             cushion = lambda s: _pct(s - strike, s)  # noqa: E731
         else:
             cushion = lambda s: _pct(strike - s, s)  # noqa: E731
-        math["cushion_at_open_pct"] = cushion(s_open) if s_open else None
+        math["cushion_at_open_pct"] = cushion(s_open) if s_open and not incomplete else None
         math["cushion_at_close_pct"] = cushion(s_close) if s_close else None
         if not incomplete and book["avg_entry"] is not None:
             be = strike - book["avg_entry"] if occ["type"] == "put" else strike + book["avg_entry"]
@@ -656,7 +663,7 @@ def _finish(*, symbol, occ, tapped_id, direction, items, peak, status, incomplet
         "direction": direction, "status": status,
         "close_reason": _CLOSE_REASON.get(last) if status == "closed" else None,
         "incomplete": bool(incomplete), "qty": _r(peak, 6),
-        "opened_at": _iso(opened_at), "closed_at": _iso(closed_at),
+        "opened_at": None if incomplete else _iso(opened_at), "closed_at": _iso(closed_at),
         "legs": legs, "attempts": attempts, "pnl": pnl, "math": math, "context": context,
         "reasoning": reasoning, "assigned": assigned,
         "series": {"underlying": series_u, "contract": series_c}, "notes": notes,
