@@ -6501,7 +6501,9 @@ def api_brokerage_trade_detail(
     settled = trade["status"] == "closed" or (
         trade["status"] == "unfilled" and all(a["ended_at"] for a in trade["attempts"] if a["tapped"]))
     if len(_TRADE_DETAIL_CACHE) > 500:
-        for stale in [k for k, (until, _) in _TRADE_DETAIL_CACHE.items() if until <= now]:
+        # A sync route runs on the threadpool: iterate a copy, since another
+        # request may insert while this one sweeps.
+        for stale in [k for k, (until, _) in list(_TRADE_DETAIL_CACHE.items()) if until <= now]:
             _TRADE_DETAIL_CACHE.pop(stale, None)
     _TRADE_DETAIL_CACHE[key] = (now + (_TRADE_DETAIL_TTL_SETTLED if settled else _TRADE_DETAIL_TTL_OPEN), body)
     return body
