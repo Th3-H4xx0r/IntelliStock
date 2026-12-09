@@ -5,15 +5,16 @@
 //
 // Laid out as a blotter: status as the app's dot, size with a fill bar for
 // partial fills, price, filled value and time. History is grouped by day, and
-// a row expands to the order's full record.
+// a row opens the trade it belongs to (components/trade/TradeDetailModal.vue).
 import { ref, computed, watch, toRef } from 'vue'
 import { useOrderBook } from '../../composables/useDashboardData.js'
 import { fmtUsd } from '../../utils/dashboardAnalytics.js'
 import {
   defaultOrdersMode, orderSideType, orderQtyLabel, orderPriceLabel,
   orderStatusLabel, orderStatusClass, orderStatusDot, orderFillFraction,
-  orderValue, orderTimestamp, orderClock, orderWhen, groupOrdersByDay, orderDetails,
+  orderValue, orderTimestamp, orderClock, orderWhen, groupOrdersByDay,
 } from '../../utils/orderBook.js'
+import TradeDetailModal from '../trade/TradeDetailModal.vue'
 
 const props = defineProps({
   brokerageId: { type: [String, Number], default: null },
@@ -24,18 +25,16 @@ const { book, error, reload } = useOrderBook(toRef(props, 'brokerageId'))
 const ROW_CAP = 8
 const mode = ref(null)       // 'open' | 'recent'; picked once per account, then the user's
 const showAll = ref(false)
-const openId = ref(null)     // the expanded row
+const tradeOrder = ref(null) // the order whose trade is open in the modal
 
-watch(() => props.brokerageId, () => { mode.value = null; showAll.value = false; openId.value = null })
+watch(() => props.brokerageId, () => { mode.value = null; showAll.value = false; tradeOrder.value = null })
 // Choose the first tab when the book first arrives, and keep it on later polls.
 watch(book, b => { if (b && mode.value == null) mode.value = defaultOrdersMode(b) })
 
 function setMode(m) {
   mode.value = m
   showAll.value = false
-  openId.value = null
 }
-function toggle(id) { openId.value = openId.value === id ? null : id }
 
 const openCount = computed(() => book.value?.open.length ?? 0)
 const historyCount = computed(() => book.value?.recent.length ?? 0)
@@ -47,6 +46,7 @@ function row(o) {
   const ts = orderTimestamp(o)
   return {
     id: o.id,
+    order: o,
     symbol: o.symbol,
     sideType: orderSideType(o),
     qty: orderQtyLabel(o),
@@ -57,7 +57,6 @@ function row(o) {
     statusClass: orderStatusClass(o),
     dot: orderStatusDot(o),
     time: mode.value === 'open' ? orderWhen(ts) : orderClock(ts),
-    details: orderDetails(o),
   }
 }
 
@@ -150,9 +149,9 @@ const subtitle = computed(() => {
               <button
                 type="button"
                 class="ord-grid grid w-full min-h-14 px-5 py-2 items-center text-left transition-colors duration-150 ease-out hover:bg-white/[0.03] focus-visible:outline-none focus-visible:bg-white/[0.04]"
-                :class="openId === r.id ? 'bg-white/[0.03]' : ''"
-                :aria-expanded="openId === r.id"
-                @click="toggle(r.id)"
+                :class="tradeOrder?.id === r.id ? 'bg-white/[0.03]' : ''"
+                aria-haspopup="dialog"
+                @click="tradeOrder = r.order"
               >
                 <span class="min-w-0">
                   <span class="block text-sm font-medium text-slate-100 truncate">{{ r.symbol }}</span>
@@ -185,25 +184,10 @@ const subtitle = computed(() => {
                 </span>
 
                 <span
-                  class="material-symbols-outlined text-[18px] text-slate-600 transition-transform duration-150 ease-out justify-self-end"
-                  :class="openId === r.id ? 'rotate-180' : ''"
+                  class="material-symbols-outlined text-[18px] text-slate-600 justify-self-end"
                   aria-hidden="true"
-                >expand_more</span>
+                >chevron_right</span>
               </button>
-
-              <!-- The order's full record -->
-              <div v-if="openId === r.id" class="px-5 pt-1 pb-4 bg-white/[0.03]">
-                <dl class="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-3 rounded-lg border border-white/[0.06] bg-background-dark/60 px-4 py-3">
-                  <div v-for="d in r.details" :key="d.label" class="min-w-0" :class="d.label === 'Order ID' ? 'col-span-2 sm:col-span-3' : ''">
-                    <dt class="text-xs text-slate-500">{{ d.label }}</dt>
-                    <dd
-                      class="text-sm text-slate-200 mt-0.5 tabular-nums truncate"
-                      :class="d.label === 'Order ID' ? 'font-mono text-xs text-slate-400 select-all' : ''"
-                      :title="d.value"
-                    >{{ d.value }}</dd>
-                  </div>
-                </dl>
-              </div>
             </li>
           </ul>
         </template>
@@ -219,6 +203,15 @@ const subtitle = computed(() => {
         </button>
       </template>
     </div>
+
+    <!-- The trade an order belongs to -->
+    <TradeDetailModal
+      v-if="tradeOrder"
+      :brokerage-id="brokerageId"
+      :order-id="String(tradeOrder.id)"
+      :order="tradeOrder"
+      @close="tradeOrder = null"
+    />
   </section>
 </template>
 
