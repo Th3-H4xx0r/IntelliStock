@@ -222,8 +222,8 @@ it also shows what the position was worth at that point.
 
 - Backend (pytest): pairing and P&L over fixtures captured, with account
   numbers and ids scrubbed, from the swing-paper account's Alpaca payloads
-  (PA37JPXGU196; the operator allowed read-only GETs on it for this on
-  2026-12-09, nothing else) (sell then buy-back, expiry, assignment, partial
+  (the operator allowed read-only GETs on it for this on 2026-12-09, nothing
+  else) (sell then buy-back, expiry, assignment, partial
   fills, scale-in, unfilled order, lookback cap, stock round trip); endpoint
   tests with Alpaca stubbed, as `test_brokerage_order_book.py` does.
 - iOS: decode and model tests beside `DashboardOrdersTests`; build and run on
