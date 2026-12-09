@@ -210,7 +210,9 @@ export function pnlView(trade) {
   const total = num(p.total)
   if (total == null) {
     return {
-      headline: 'Incomplete history',
+      // Only a trade whose opening is out of reach is "incomplete"; an open
+      // trade whose latest price could not be read is not.
+      headline: trade.incomplete ? 'Incomplete history' : 'No profit figure',
       pct: null,
       tone: 'text-slate-300',
       caption: trade.incomplete
