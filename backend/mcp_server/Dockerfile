@@ -1,6 +1,6 @@
 # IntelliStock MCP server (python -m mcp_server, port 8090). The build context is
 # backend/mcp_server alone, so nothing else from backend/ can reach the image.
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
