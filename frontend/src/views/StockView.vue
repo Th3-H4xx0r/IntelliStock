@@ -4,7 +4,8 @@
      and chart with its ranges, your position in the chosen account, that
      account's open and recent orders in the symbol (open ones can be
      canceled), the bot's decisions, key statistics and About. Buy and Sell
-     open the order ticket (components/stock/TradeTicket.vue). -->
+     open the order ticket (components/stock/TradeTicket.vue); an order row
+     opens its trade (components/trade/TradeDetailModal.vue). -->
 <template>
   <AppShell>
     <main class="ui-page">
@@ -166,7 +167,16 @@
                     <span class="tabular-nums">{{ g.rows.length }}</span>
                   </div>
                   <ul class="ui-rows">
-                    <li v-for="r in g.rows" :key="r.id" class="sym-ord-grid grid min-h-14 px-5 py-2 items-center">
+                    <li v-for="r in g.rows" :key="r.id" class="sym-ord-grid grid relative min-h-14 px-5 py-2 items-center">
+                      <!-- The whole row opens the order's trade; Cancel sits above it -->
+                      <button
+                        type="button"
+                        class="absolute inset-0 w-full transition-colors duration-150 ease-out hover:bg-white/[0.03] focus-visible:outline-none focus-visible:bg-white/[0.04]"
+                        :class="tradeOrder?.id === r.id ? 'bg-white/[0.03]' : ''"
+                        :aria-label="`${r.sideType}, ${r.qty}, ${r.status}, ${r.price}. Show the trade`"
+                        aria-haspopup="dialog"
+                        @click="tradeOrder = r.order"
+                      ></button>
                       <span class="min-w-0">
                         <span class="block text-sm text-slate-100 truncate">{{ r.sideType }}</span>
                         <span class="block text-xs text-slate-500 mt-0.5 tabular-nums truncate">{{ r.qty }}<span class="md:hidden"> · {{ r.time }}</span></span>
@@ -186,7 +196,7 @@
                           <span :class="r.statusClass">{{ r.status }}</span>
                         </span>
                       </span>
-                      <span class="flex justify-end">
+                      <span class="relative z-10 flex justify-end">
                         <button
                           v-if="r.cancelable"
                           type="button"
@@ -309,6 +319,15 @@
     @placed="onPlaced"
   />
 
+  <!-- The trade an order belongs to -->
+  <TradeDetailModal
+    v-if="tradeOrder && selectedId != null"
+    :brokerage-id="selectedId"
+    :order-id="String(tradeOrder.id)"
+    :order="tradeOrder"
+    @close="tradeOrder = null"
+  />
+
   <!-- Cancel an open order -->
   <Teleport to="body">
     <div v-if="cancelTarget" class="ui-overlay" @click.self="closeCancel">
@@ -341,6 +360,7 @@ import { useRoute, useRouter } from 'vue-router'
 import AppShell from '../layouts/AppShell.vue'
 import StockChart from '../components/stock/StockChart.vue'
 import TradeTicket from '../components/stock/TradeTicket.vue'
+import TradeDetailModal from '../components/trade/TradeDetailModal.vue'
 import {
   apiGet, cancelOrder, loadPositions, saveAccountId, savedAccountId,
 } from '../composables/useStockApi.js'
@@ -596,6 +616,10 @@ function onPlaced({ accountId }) {
   clearTimeout(refreshTimer)
   refreshTimer = setTimeout(() => { loadHoldings(); loadBook() }, 3000)
 }
+
+// ── Trade detail (read-only) ─────────────────────────────────────────────────
+const tradeOrder = ref(null)   // the order whose trade is open in the modal
+watch([selectedId, symbol], () => { tradeOrder.value = null })
 
 // ── Cancel ───────────────────────────────────────────────────────────────────
 const cancelTarget = ref(null)

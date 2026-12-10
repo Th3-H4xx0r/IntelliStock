@@ -22,6 +22,7 @@ struct RouteDestination: View {
         case .cryptoInstance(let id): CryptoInstanceDetailView(instanceId: id)
         case .search: SymbolSearchView()
         case .stock(let route): StockView(route: route)
+        case .trade(let route): TradeDetailView(route: route)
         case .agentRuns: AgentRunsView()
         case .nexus: NexusView()
         case .learning: LearningView()

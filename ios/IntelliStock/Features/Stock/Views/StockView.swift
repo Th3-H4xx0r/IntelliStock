@@ -454,7 +454,10 @@ private struct StockContent: View {
                     emptyRow("No recent orders for \(route.symbol)")
                 } else {
                     ForEach(Array(orders.enumerated()), id: \.offset) { _, t in
-                        StockOrderRow(trade: t)
+                        // A fill with an order id opens its trade.
+                        OrderTradeLink(brokerageId: route.brokerageId, orderId: t.orderId) {
+                            StockOrderRow(trade: t)
+                        }
                     }
                 }
             } else {
