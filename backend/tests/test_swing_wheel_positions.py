@@ -26,9 +26,12 @@ def test_two_x_premium_buys_back_a_short_put():
     exits = wr.two_x_exits([put(mv=-210.0)])
     assert len(exits) == 1
     order, info = exits[0]
-    assert order["position_intent"] == "buy_to_close" and order["order_type"] == "market"
+    # 2026-12-09: no quote -> a limit at the position's mark, never market.
+    assert order["position_intent"] == "buy_to_close"
+    assert (order["order_type"], order["limit_price"]) == ("limit", 2.1)
     assert order["qty"] == 1 and order["reason"] == "wheel_btc_2x"
-    assert info["loss_ratio"] == 2.1
+    assert info["loss_ratio"] == 2.1 and info["limit_source"] == "mark"
+    assert info["stock_price"] is None      # no price: it fires on the 2x mark alone
 
 
 def test_two_x_ignores_calls_longs_small_losses_and_working_closes():
@@ -145,3 +148,50 @@ def test_a_zero_or_unusable_price_is_no_price_not_a_full_itm_put():
 
 def test_two_x_skips_a_short_put_with_no_market_value():
     assert wr.two_x_exits([put(mv=None)]) == []
+
+
+# -- 2026-12-09: the 2x buy-back waits for the stock and prices at the mid ----
+
+def quote(bid, ask):
+    return NS(bid=bid, ask=ask, last=None)
+
+
+def test_two_x_leaves_a_put_whose_stock_is_well_above_the_strike():
+    # DG, 2026-11-23: sold for $0.17, marked past 2x while the stock sat 6.5%
+    # above the $126 strike, bought back at $1.50; held, it expired worthless.
+    dg = put(symbol="DG261127P00126000", underlying="DG", strike=126.0, avg=0.17, mv=-40.0)
+    skipped = []
+    assert wr.two_x_exits([dg], stock_prices={"DG": 134.18}, skipped=skipped) == []
+    [(pos, info)] = skipped
+    assert pos is dg and info["cushion_pct"] == 6.49 and info["loss_ratio"] > 2
+
+
+def test_two_x_fires_near_or_below_the_strike_at_the_mid():
+    for stock in (101.9, 100.0, 92.0):          # 1.9% above, at, and below a $100 strike
+        [(order, info)] = wr.two_x_exits([put(mv=-210.0)], stock_prices={"Q": stock},
+                                         quotes={"Q260612P00100000": quote(2.0, 2.4)})
+        assert (order["order_type"], order["limit_price"]) == ("limit", 2.2), stock
+        assert info["limit_source"] == "mid" and info["stock_price"] == stock
+
+
+def test_two_x_near_strike_band_is_configurable():
+    skipped = []
+    assert wr.two_x_exits([put(mv=-210.0)], stock_prices={"Q": 101.0},
+                          near_strike_pct=0.5, skipped=skipped) == []
+    assert len(skipped) == 1
+    assert len(wr.two_x_exits([put(mv=-210.0)], stock_prices={"Q": 104.0},
+                              near_strike_pct=5.0)) == 1
+
+
+def test_two_x_an_unusable_stock_price_is_no_price():
+    for bad in (0.0, -3.0, float("nan"), None):
+        [(order, info)] = wr.two_x_exits([put(mv=-210.0)], stock_prices={"Q": bad})
+        assert info["stock_price"] is None and info["cushion_pct"] is None, bad
+
+
+def test_btc_limit_uses_the_mid_else_the_mark_else_market():
+    assert wr.btc_limit(quote(1.0, 1.5), 9.0) == (1.25, "mid")
+    assert wr.btc_limit(quote(None, 1.5), 1.3) == (1.3, "mark")      # one-sided
+    assert wr.btc_limit(quote(2.0, 1.0), 1.3) == (1.3, "mark")       # crossed
+    assert wr.btc_limit(quote(0.0, 0.01), None) == (None, None)
+    assert wr.btc_limit(None, float("nan")) == (None, None)

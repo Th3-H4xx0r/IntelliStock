@@ -1,4 +1,4 @@
-# INTELLISTOCK_SCHEMA: {"strategy": "strategy_wheel", "weight": 1.0, "execution_position": 20, "decision_phase": "pre", "execution_scope": "run_once", "conditions": {}, "config": {"strategy_wheel_enabled": false, "rsi_min": 30, "rsi_max": 60, "sma_trend": 50, "atr_period": 14, "strike_atr_mult": 0.5, "min_premium_pct": 0.005, "target_delta": 0.25, "days_to_expiry": 7, "max_collateral_pct": 0.25, "max_per_sector": 2, "auto_covered_call": false, "approve_threshold": 75, "review_threshold": 50, "earnings_block_days": 7, "limit_bid_mult": 0.95, "scan_weekday": 0, "scan_time_et": "10:30", "monitor_time_et": "15:45", "conviction_llm_model_id": ""}}
+# INTELLISTOCK_SCHEMA: {"strategy": "strategy_wheel", "weight": 1.0, "execution_position": 20, "decision_phase": "pre", "execution_scope": "run_once", "conditions": {}, "config": {"strategy_wheel_enabled": false, "rsi_min": 30, "rsi_max": 60, "sma_trend": 50, "atr_period": 14, "strike_atr_mult": 0.5, "min_premium_pct": 0.005, "target_delta": 0.25, "days_to_expiry": 7, "max_collateral_pct": 0.25, "max_per_sector": 2, "auto_covered_call": false, "approve_threshold": 75, "review_threshold": 50, "earnings_block_days": 7, "limit_bid_mult": 0.95, "min_order_premium_pct": 0.003, "two_x_near_strike_pct": 2.0, "scan_weekday": 0, "scan_time_et": "10:30", "monitor_time_et": "15:45", "conviction_llm_model_id": ""}}
 # INTELLISTOCK_DESCRIPTION: ST's options wheel (github.com/tmasters2876/swing-trader), live and paper only: every Monday at 10:30 ET — Tuesday if Monday's scan did not finish — it screens the S&P 500 for RSI 30–60, price above its 50-day SMA, ATR above 1.5% and a strike at least 1.5% out of the money, skips earnings within 7 days, caps two names per sector, and has the linked conviction model score each one. Scores of 75+ sell the weekly put nearest 0.25 delta at bid × 0.95, capped at 25% of equity per name and by cash; 50–74 wait for your approval. Daily at 15:45 ET it buys back puts 10% in the money (5% within two days of expiry, any amount on expiry day), and each scan buys back a put worth twice its premium. Inert in backtests: there is no historical option data.
 """Strategy Wheel wrapper: the options lane of the swing-trader port.
 
@@ -398,7 +398,7 @@ class StrategyWheel:
         # check, since a buy-back needs no model, and ahead of the bars fetch,
         # so a failing preparation does not repeat them every tick.
         if cache.get(_CHECKS_KEY) != session:
-            orders += self._position_checks(session, today, iid, cfg, emu, cache) or []
+            orders += self._position_checks(session, today, iid, cfg, emu, cache, now=now) or []
             if orders:
                 # M2: a buy-back goes out alone; the scan starts next tick,
                 # on a book that shows it.
@@ -770,7 +770,34 @@ class StrategyWheel:
             net[u] = net.get(u, 0) + (shares if side == "buy" else -shares)
         return {u: n for u, n in net.items() if n > 0}
 
-    def _position_checks(self, session, today, iid, cfg, emu, cache):
+    def _two_x_inputs(self, positions, cfg, emu, now):
+        """Stock prices and option quotes for the short puts the 2× check may
+        buy back. Either is {} when it cannot be read: the check then fires on
+        the 2× mark alone and prices the buy-back at the position's mark."""
+        shorts = [p for p in positions or [] if _is_short(p)
+                  and str(getattr(p, "option_type", "") or "").strip().lower() == "put"]
+        if not shorts:
+            return {}, {}
+        try:
+            client = market_data.data_client(cfg.get("alpaca_key"), cfg.get("alpaca_secret"))
+        except RuntimeError:
+            client = None
+        try:
+            prices = market_data.live_prices(sorted({str(p.underlying).upper() for p in shorts}),
+                                             adapter=emu, client=client, now=now) or {}
+        except Exception as exc:
+            _log(f"  [wheel-exit] stock prices unreadable ({type(exc).__name__}) — the 2× "
+                 "check runs on the option mark alone", "yellow")
+            prices = {}
+        try:
+            quotes = emu.get_option_snapshots([p.symbol for p in shorts]) or {}
+        except Exception as exc:
+            _log(f"  [wheel-exit] option quotes unreadable ({type(exc).__name__}) — a "
+                 "buy-back is priced at the position's mark", "yellow")
+            quotes = {}
+        return prices, quotes
+
+    def _position_checks(self, session, today, iid, cfg, emu, cache, now=None):
         """ST ran check_open_wheel_positions and check_assigned_positions at
         the start of every scan. Returns the buy-to-close orders, and latches
         the session once the book was read (an unreadable book retries)."""
@@ -801,18 +828,36 @@ class StrategyWheel:
                          f"ratio={current_value / cost_basis:.2f}x")
             except (TypeError, ValueError):
                 continue
-        for order, info in wheel_rules.two_x_exits(positions, open_orders=book):
+        prices, quotes = self._two_x_inputs(positions, cfg, emu, now)
+        near = float(cfg.get("two_x_near_strike_pct", wheel_rules.TWO_X_NEAR_STRIKE_PCT))
+        skipped = []
+        for order, info in wheel_rules.two_x_exits(positions, open_orders=book,
+                                                   stock_prices=prices, quotes=quotes,
+                                                   near_strike_pct=near, skipped=skipped):
             order["session"] = session
             orders.append(order)
+            how = (f"a limit of ${order['limit_price']:.2f} ({info['limit_source']})"
+                   if order.get("order_type") == "limit" else "market")
+            where = (f"{order['underlying']} ${info['stock_price']:.2f}, "
+                     f"{info['cushion_pct']:+.1f}% vs the ${order['strike']:g} strike"
+                     if info.get("stock_price") is not None
+                     else f"no price for {order['underlying']}")
             _log(f"  [wheel-exit] ⚠️ {order['contract']} at {info['loss_ratio']:.1f}× "
-                 "premium — buying to close at market", "yellow")
+                 f"premium ({where}) — buying to close at {how}", "yellow")
             notify.send("wheel_position_alert", iid, f"Auto-close ordered: {order['underlying']}",
                         f"Auto-close ordered: {order['contract']} — buy-to-close handed to "
                         f"the order gate; a refusal is alerted separately\n"
                         f"Reason: {info['loss_ratio']:.1f}× the premium collected\n"
                         f"Premium collected: ${info['cost_basis']:.2f}\n"
                         f"Cost to close: ${info['current_value']:.2f} "
-                        f"({info['loss_ratio']:.1f}× premium)", priority=1)
+                        f"({info['loss_ratio']:.1f}× premium)\n"
+                        f"Stock: {where}\n"
+                        f"Order: buy to close at {how}", priority=1)
+        for p, info in skipped:
+            _log(f"  [wheel-exit] {p.symbol} at {info['loss_ratio']:.1f}× premium, but "
+                 f"{p.underlying} ${info['stock_price']:.2f} is {info['cushion_pct']:.1f}% above "
+                 f"the ${float(p.strike):g} strike (more than {near:g}%) — not bought back; "
+                 "the in-the-money rules still watch it")
         _log("  [wheel-exit] Position check complete")
         _remember_puts(cache, positions, today, complete=True)
 

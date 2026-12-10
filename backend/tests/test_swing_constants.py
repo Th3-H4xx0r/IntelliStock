@@ -90,7 +90,7 @@ WHEEL_KEYS = {
     "max_collateral_pct", "max_per_sector", "auto_covered_call",
     "approve_threshold", "review_threshold", "earnings_block_days",
     "limit_bid_mult", "scan_weekday", "scan_time_et", "monitor_time_et",
-    "conviction_llm_model_id",
+    "conviction_llm_model_id", "min_order_premium_pct", "two_x_near_strike_pct",
 }
 
 

@@ -135,6 +135,31 @@ def test_a_sub_penny_limit_is_refused():
     assert order is None and error.startswith("Limit price too low")
 
 
+# -- 2026-12-09: the order-price floor -----------------------------------------
+
+def test_a_premium_under_point_three_percent_of_the_strike_is_not_sold():
+    # DG, 2026-11-18: $0.17 on a $126 strike (0.13%).
+    order, error, meta = order_for(126.0, bid=0.18)
+    assert order is None
+    assert error == "Premium $0.17 is under 0.3% of the $126 strike ($0.38) — not worth the collateral"
+    assert meta["price_source"] == "bid"
+
+
+def test_a_cheap_stock_with_a_fair_premium_still_sells():
+    # CAG, 2026-11-24: $0.10 on a $14.50 strike is 0.69%; the floor is $0.04.
+    order, error, _ = order_for(14.5, bid=0.11)
+    assert error is None and order["limit_price"] == 0.1
+
+
+def test_the_premium_floor_follows_the_config():
+    c = contract(126.0)
+    order, error, _ = wr.build_put_order(candidate("Q", 126.0), chain=[c],
+                                         snapshots={c.symbol: snap(-0.25, 0.18)},
+                                         cfg={"min_order_premium_pct": 0},
+                                         equity=100_000, cash=150_000)
+    assert error is None and order["limit_price"] == 0.17
+
+
 def test_the_order_is_the_contract_option_order_shape():
     order, _, _ = order_for(130.0)
     assert order == {
