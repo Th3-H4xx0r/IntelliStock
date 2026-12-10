@@ -118,6 +118,8 @@ def wheel(store, monkeypatch):
     monkeypatch.setattr(signals_store, "store", store)
     monkeypatch.setattr(m.market_data, "data_client", lambda k, s: object())
     monkeypatch.setattr(m.market_data, "get_daily_bars", lambda syms, days, client: {"APH": object()})
+    # No network: the 2x check's stock prices (2026-12-09) are {} unless a test sets them.
+    monkeypatch.setattr(m.market_data, "live_prices", lambda syms, adapter=None, client=None, now=None: {})
     monkeypatch.setattr(m.universe, "get_wheel_universe", lambda: ["APH", "GIS", "KO"])
     monkeypatch.setattr(m.wheel_rules, "screen_technicals", lambda raw, syms, cfg=None, **_kw: [dict(p) for p in PRE])
     monkeypatch.setattr(m.wheel_rules, "wheel_earnings_days", lambda s: None)
@@ -402,6 +404,7 @@ def daily(store, monkeypatch):
     monkeypatch.setattr(m.clock, "is_trading_day", lambda d: True)
     monkeypatch.setattr(m.calibration, "record_outcomes", lambda *a, **k: 0)
     monkeypatch.setattr(m.market_data, "data_client", lambda k, s: object())
+    monkeypatch.setattr(m.market_data, "live_prices", lambda syms, adapter=None, client=None, now=None: {})
     monkeypatch.setattr(m.StrategyWheel, "_weekly", lambda self, *a: [])
     # The IV snapshot walks the whole wheel universe over the network; its
     # own two tests put it back.
@@ -428,13 +431,39 @@ def test_the_monday_scan_buys_back_a_put_at_twice_its_premium(wheel):
     # M2: the buy-back goes out alone; the scan starts on the next tick.
     assert [(o["contract"], o["reason"]) for o in orders(out)] == [(xyz.symbol, "wheel_btc_2x")]
     btc = orders(out)[0]
+    # 2026-12-09: no stock price and no quote -> fires on the mark, priced there.
     assert (btc["position_intent"], btc["order_type"], btc["limit_price"], btc["qty"],
-            btc["session"]) == ("buy_to_close", "market", None, 1, "2026-06-01")
+            btc["session"]) == ("buy_to_close", "limit", 2.5, 1, "2026-06-01")
     assert wheel.sent[0] == ("wheel_position_alert", "Auto-close ordered: XYZ")
     assert wheel.ai_analyst.score_candidate.calls == [] and wheel._SCAN_KEY not in cache
     later = tick(wheel, MON_1100, WheelAdapter(option_positions=[xyz]), cache)
     assert [(o["contract"], o["reason"]) for o in orders(later)] == [
         (occ("APH", 127.0), "wheel_sto_put")]
+
+
+def test_the_monday_scan_leaves_a_2x_put_whose_stock_is_far_above_the_strike(
+        wheel, monkeypatch):
+    # 2026-12-09: the stock is 7.5% above the $40 strike, so 2.5x is spread,
+    # not risk; the in-the-money rules keep watching it.
+    xyz = short("XYZ", 40.0, expiry="2026-06-05", entry=1.0, value=-250.0)
+    monkeypatch.setattr(wheel.market_data, "live_prices",
+                        lambda syms, adapter=None, client=None, now=None: {"XYZ": 43.0})
+    out = tick(wheel, MON_1040, WheelAdapter(option_positions=[xyz]), {})
+    assert all(o.get("reason") != "wheel_btc_2x" for o in orders(out))
+    assert all(sent[1] != "Auto-close ordered: XYZ" for sent in wheel.sent)
+
+
+def test_the_monday_scan_buys_back_near_the_strike_at_the_mid(wheel, monkeypatch):
+    class Quoted(WheelAdapter):
+        def get_option_snapshots(self, symbols):
+            return {s: NS(bid=2.2, ask=2.6) for s in symbols}
+
+    xyz = short("XYZ", 40.0, expiry="2026-06-05", entry=1.0, value=-250.0)
+    monkeypatch.setattr(wheel.market_data, "live_prices",
+                        lambda syms, adapter=None, client=None, now=None: {"XYZ": 40.5})
+    out = tick(wheel, MON_1040, Quoted(option_positions=[xyz]), {})
+    [btc] = [o for o in orders(out) if o.get("reason") == "wheel_btc_2x"]
+    assert (btc["order_type"], btc["limit_price"]) == ("limit", 2.4)
 
 
 def test_a_put_with_a_working_buy_is_not_bought_back_twice(daily):

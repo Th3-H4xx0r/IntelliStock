@@ -49,11 +49,13 @@ from swing_trader.constants import (
     MAX_COLLATERAL_PCT,
     MIN_DTE,
     MIN_OPTION_PREMIUM_PCT,
+    MIN_ORDER_PREMIUM_PCT,
     RSI_MAX,
     RSI_MIN,
     SMA50_PERIOD,
     STRIKE_ATR_MULT,
     TARGET_DELTA,
+    TWO_X_NEAR_STRIKE_PCT,
     WHEEL_MAX_PER_SECTOR,
     WHEEL_SECTOR_MAP,
     YFINANCE_FLAKY,
@@ -580,6 +582,15 @@ def build_put_order(candidate, *, chain, snapshots, cfg=None, equity, cash,
         bid_mult=float(cfg.get("limit_bid_mult", LIMIT_BID_MULT)))
     if limit_price < 0.01:
         return None, f"Limit price too low (${limit_price}) — skipping order", {}
+    # Operator, 2026-12-09: a premium this small against the strike earns
+    # almost nothing on the collateral and is the easiest put for a quote
+    # wobble to push to 2×. Checked on the ORDER price, since the card's
+    # estimate passed the screen for every put the floor would have stopped.
+    min_pct = float(cfg.get("min_order_premium_pct", MIN_ORDER_PREMIUM_PCT) or 0)
+    if min_pct > 0 and strike_used > 0 and limit_price < strike_used * min_pct:
+        return None, (f"Premium ${limit_price:.2f} is under {min_pct * 100:.1f}% of the "
+                      f"${float(strike_used):g} strike (${strike_used * min_pct:.2f}) — not "
+                      "worth the collateral"), {"price_source": source}
 
     n, error, notes = size_contracts(
         requested=n_contracts, strike=strike_used, equity=float(equity), cash=float(cash),
@@ -651,13 +662,51 @@ def btc_order(pos, qty, reason, *, signal_id=None, session=None) -> dict:
             "tif": "day", "reason": reason}
 
 
-def two_x_exits(option_positions, *, open_orders=()):
+def _finite_positive(value):
+    """A finite number above zero, else None."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def btc_limit(quote, mark):
+    """Where a 2× buy-back is priced: the quote's mid when it has a real bid
+    and ask, else the position's mark (Alpaca's value per share). Returns
+    (price, source); (None, None) leaves the order at market."""
+    bid = _finite_positive(getattr(quote, "bid", None))
+    ask = _finite_positive(getattr(quote, "ask", None))
+    if bid is not None and ask is not None and ask >= bid:
+        return max(0.01, round((bid + ask) / 2, 2)), "mid"
+    mark = _finite_positive(mark)
+    if mark is not None:
+        return max(0.01, round(mark, 2)), "mark"
+    return None, None
+
+
+def two_x_exits(option_positions, *, open_orders=(), stock_prices=None, quotes=None,
+                near_strike_pct=TWO_X_NEAR_STRIKE_PCT, skipped=None):
     """wheel_trader.py:230-321 check_open_wheel_positions: a short PUT (fix 6:
     ST read any negative quantity) worth 2× the premium collected is bought
-    back at market — a 100% loss on the premium caps the trade. A contract
-    that already has a working buy is skipped."""
+    back — a 100% loss on the premium caps the trade. A contract that already
+    has a working buy is skipped.
+
+    Two changes from ST (operator, 2026-12-09). On thin weekly contracts the
+    2× mark is mostly spread: in Nov–Dec 2026 six buy-backs fired on puts
+    whose stock sat 0.8–6.6% above the strike and filled at market for
+    2–9× the premium, where holding to expiry would have won five of six.
+      - It fires only while the stock is at most `near_strike_pct` above the
+        strike, or below it. A put further out of the money is left to
+        put_monitor_decision's in-the-money rules and reported in `skipped`
+        as (position, info). Without a stock price it fires as before.
+      - The buy-back is a limit at the quote's mid, else at the mark
+        (btc_limit), never a market order on a thin book.
+    """
     working = {str(getattr(o, "symbol", "")).upper() for o in (open_orders or ())
                if str(getattr(o, "side", "")).lower() == "buy"}
+    prices = {str(k).upper(): v for k, v in (stock_prices or {}).items()}
+    book = {str(k).upper(): v for k, v in (quotes or {}).items()}
     out = []
     for pos in option_positions or []:
         try:
@@ -679,13 +728,30 @@ def two_x_exits(option_positions, *, open_orders=()):
                 continue
 
             loss_ratio = current_value / cost_basis
-            if loss_ratio >= 2.0 and str(symbol).upper() not in working:
-                out.append((btc_order(pos, qty, "wheel_btc_2x"),
-                            {"cost_basis": cost_basis, "current_value": current_value,
-                             "loss_ratio": round(loss_ratio, 4)}))
+            if loss_ratio < 2.0 or str(symbol).upper() in working:
+                continue
+            strike = float(pos.strike)
+            price = _finite_positive(prices.get(str(pos.underlying).upper()))
+            cushion = (price - strike) / strike * 100 if price is not None and strike > 0 else None
+            info = {"cost_basis": cost_basis, "current_value": current_value,
+                    "loss_ratio": round(loss_ratio, 4), "stock_price": price,
+                    "cushion_pct": None if cushion is None else round(cushion, 2)}
+            if cushion is not None and cushion > float(near_strike_pct):
+                if skipped is not None:
+                    skipped.append((pos, info))
+                continue
+            limit, source = btc_limit(book.get(str(symbol).upper()), current_value / (qty * 100))
+            order = btc_order(pos, qty, "wheel_btc_2x")
+            if limit is not None:
+                order.update(order_type="limit", limit_price=float(limit))
+            info.update(limit_price=limit, limit_source=source)
+            out.append((order, info))
         except Exception:
             continue
     return out
+
+
+
 
 
 def put_monitor_decision(*, contract, underlying, strike, expiry, stock_price, today):

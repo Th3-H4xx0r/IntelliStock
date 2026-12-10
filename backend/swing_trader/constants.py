@@ -117,6 +117,13 @@ MIN_DTE = 7
 LIMIT_BID_MIN = 0.05       # a live bid above this prices the order
 LIMIT_BID_MULT = 0.95      # live bid × 0.95
 LIMIT_CLOSE_MULT = 0.90    # else stale close × 0.90, else est_premium
+#: A put whose order premium is under this fraction of its strike is not sold
+#: (operator, 2026-12-09): DG sold for $0.17 on a $126 strike tied up $12,600
+#: for 0.13% and any quote wobble then tripped the 2× buy-back.
+MIN_ORDER_PREMIUM_PCT = 0.003
+#: The 2× buy-back fires only while the stock is at most this % above the
+#: strike (or below it); further above, the in-the-money rules watch it.
+TWO_X_NEAR_STRIKE_PCT = 2.0
 # app.py:1341-1342 (api_check_wheel_positions)
 AUTO_CLOSE_ITM_PCT  = 10.0   # ≥10% ITM at any DTE → close immediately
 AUTO_CLOSE_DTE2_PCT = 5.0    # ≥5% ITM with ≤2 DTE → not recovering in time
@@ -192,6 +199,8 @@ WHEEL_DEFAULTS = {
     "review_threshold": WHEEL_REVIEW_THRESHOLD,
     "earnings_block_days": 7,
     "limit_bid_mult": LIMIT_BID_MULT,
+    "min_order_premium_pct": MIN_ORDER_PREMIUM_PCT,
+    "two_x_near_strike_pct": TWO_X_NEAR_STRIKE_PCT,
     "scan_weekday": 0,
     "scan_time_et": "10:30",
     "monitor_time_et": "15:45",
