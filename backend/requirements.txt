@@ -59,7 +59,7 @@ toon-format
 # PydanticAI slim install with only the providers used here:
 # - Gemini via Google provider
 # - DeepSeek via OpenAI-compatible provider
-pydantic-ai-slim[google,openai,bedrock]==1.107.0
+pydantic-ai-slim[google,openai,bedrock]==2.77.0
 # The OpenAI SDK comes in through pydantic-ai's [openai] extra, which leaves its
 # version open. Pinned to what production runs: on 2026-12-03 a rebuild pulled
 # 3.x (built on httpx2, not httpx) and every structured call failed until
