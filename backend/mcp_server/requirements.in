@@ -9,7 +9,7 @@ PyJWT[crypto]==2.15.1
 cryptography==50.0.2
 httpx==0.28.1
 starlette==1.10.0
-uvicorn==0.54.0
+uvicorn==0.55.0
 pydantic==2.14.3
 jsonschema==4.26.0
 segno>=1.6
