@@ -13,6 +13,7 @@ EQUITY_PAIRS = {"1x": ("SPY", "QQQ"), "2x": ("SSO", "QLD"), "3x": ("UPRO", "TQQQ
 ACTIVE = ("guarded_2x", "guarded_1x", "guarded_3x", "stack")
 CONTROLS = ("fixed_2x", "fixed_1x", "fixed_3x", "fixed_stack")
 EXPLORATORY = ("slow_2x", "slow_1x", "slow_3x", "multi_2x", "multi_1x", "multi_3x")
+WINDOWED = ("smooth_1x", "smooth_2x", "smooth_3x", "band_2x", "reserve_2x", "barbell_2x")
 SIGNALS = ("SPY", "QQQ", "IEF")
 HISTORY = 200
 BAND = 0.03
@@ -20,7 +21,7 @@ BAND = 0.03
 
 def etf_universe(profile: str) -> tuple[str, ...]:
     """Include the benchmarks and every potential use of released capital."""
-    if profile not in ACTIVE + CONTROLS + EXPLORATORY:
+    if profile not in ACTIVE + CONTROLS + EXPLORATORY + WINDOWED:
         raise ValueError(f"Unknown ETF profile {profile!r}")
     pair = EQUITY_PAIRS["3x" if profile.endswith("stack") else profile[-2:]]
     return tuple(sorted({*SIGNALS, *pair, "GLD", "BIL"}))
@@ -28,6 +29,9 @@ def etf_universe(profile: str) -> tuple[str, ...]:
 
 def history_length(profile: str, lookback: int = HISTORY) -> int:
     """A 252-session return needs 253 prices including the decision close."""
+    if profile in WINDOWED:
+        span = 63 if profile == "band_2x" else 1 if profile == "reserve_2x" else 20
+        return max(253, lookback) + span - 1
     return max(253, lookback) if profile in EXPLORATORY else lookback
 
 
@@ -49,6 +53,42 @@ def allocation_weights(
         if len(history) != required or any(not math.isfinite(p) or p <= 0 for p in history):
             raise ValueError(f"Need {required} valid closes for {symbol}")
         above[symbol] = history[-1] - math.fsum(history[-lookback:]) / lookback
+
+    if profile in WINDOWED:
+        # Use a bounded history so results do not depend on a prior invocation
+        # or the amount of history a data source happens to cache.
+        funds = EQUITY_PAIRS[profile[-2:]]
+        amounts = (0.35, 0.35)
+        book = {"GLD": 0.30}
+        if profile == "reserve_2x":
+            amounts = (0.30, 0.30)
+            book = {"GLD": 0.20}
+        elif profile == "barbell_2x":
+            amounts = (0.35, 0.45)
+            funds = ("SPY", "QLD")
+            book = {}
+        for signal, fund, weight in zip(("SPY", "QQQ"), funds, amounts):
+            p = closes[signal][-required:]
+            active_days = 0
+            enabled = True
+            start = max(252, lookback - 1)
+            for day in range(start, required):
+                mean = math.fsum(p[day - lookback + 1:day + 1]) / lookback
+                boundary = min(mean, p[day - 252])
+                if profile == "band_2x":
+                    if p[day] < 0.99 * boundary:
+                        enabled = False
+                    elif p[day] > 1.01 * boundary:
+                        enabled = True
+                else:
+                    active_days += int(p[day] >= boundary)
+            fraction = float(enabled) if profile == "band_2x" else active_days / (required - start)
+            if fraction:
+                book[fund] = weight * fraction
+        reserve = 1.0 - math.fsum(book.values())
+        if reserve > 1e-12:
+            book["BIL"] = reserve
+        return book
 
     if profile in EXPLORATORY:
         book = {"GLD": 0.30}
