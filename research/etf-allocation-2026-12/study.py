@@ -18,7 +18,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
 from strategy_etf_allocation import (  # noqa: E402
-    ACTIVE, CONTROLS, SIGNALS, allocation_weights, etf_universe, needs_rebalance,
+    ACTIVE, CONTROLS, EXPLORATORY, SIGNALS, allocation_weights, etf_universe,
+    history_length, needs_rebalance,
 )
 
 FUNDS = ("SPY", "QQQ", "IEF", "SSO", "QLD", "UPRO", "TQQQ", "GLD", "BIL")
@@ -102,7 +103,8 @@ def replay_allocation(
     if start is None:
         start = COMMON if "TQQQ" in universe else START
     base = int(tr.index.searchsorted(start)) - 1
-    if base < lookback or base >= len(tr) - 1:
+    required = history_length(profile, lookback)
+    if base < required or base >= len(tr) - 1:
         raise ValueError("Insufficient warm-up or empty replay")
     idx = tr.index[base:]
     levels = tr.loc[idx, list(universe)].to_numpy(dtype=float)
@@ -138,7 +140,7 @@ def replay_allocation(
         if simple or not new_week[i - 1]:
             continue
         j = base + i + 1
-        history = {s: x[s][j - lookback:j] for s in SIGNALS}
+        history = {s: x[s][j - required:j] for s in SIGNALS}
         target = (dict(static) if static is not None else
                   allocation_weights(profile, history, lookback=lookback, stress=stress))
         if no_gold:
@@ -290,7 +292,7 @@ def estimate_factor_risk(curves: pd.DataFrame, tr: pd.DataFrame) -> pd.DataFrame
         factors = etf[cols].subtract(rf, axis=0)
         x = np.column_stack([np.ones(len(r)), factors.to_numpy()])
         inv = np.linalg.inv(x.T @ x)
-        for name in ACTIVE + CONTROLS:
+        for name in ACTIVE + CONTROLS + EXPLORATORY:
             y = (r[name] - rf).to_numpy()
             coeff = np.linalg.lstsq(x, y, rcond=None)[0]
             z = x * (y - x @ coeff)[:, None]
@@ -309,7 +311,7 @@ def estimate_factor_risk(curves: pd.DataFrame, tr: pd.DataFrame) -> pd.DataFrame
 def timing_tests(close, tr, books):
     """One change at a time. The retrospective mean mix is not deployable."""
     rows = []
-    for name in ACTIVE + CONTROLS:
+    for name in ACTIVE + CONTROLS + EXPLORATORY:
         w = books[name].iloc[1:, 3:].mean()
         matched = (w / w.sum()).to_dict()
         for check, kwargs in [
@@ -319,6 +321,8 @@ def timing_tests(close, tr, books):
             ("stress25", {"stress": 0.25}), ("stress35", {"stress": 0.35}),
             ("lag2", {"lag": 2}), ("ex_post_mix", {"static": matched}),
         ]:
+            if name in EXPLORATORY and ("stress" in kwargs or "lookback" in kwargs):
+                continue
             replay = replay_allocation(close, tr, name, **kwargs)
             for horizon in (0, 5, 10):
                 d = replay.index[-1] - pd.DateOffset(years=horizon) if horizon else replay.index[0]
@@ -337,7 +341,7 @@ def run_study(prices: Path, out: Path, end: str = END) -> None:
     metrics = []
     for cost in STRESSES:
         books = {name: replay_allocation(close, tr, name, cost_bps=cost)
-                 for name in BASIC + ACTIVE + CONTROLS}
+                 for name in BASIC + ACTIVE + CONTROLS + EXPLORATORY}
         table = performance_table(books, cost)
         metrics.append(table)
         print(table.loc[table.window.isin(["5y", "10y"]),
@@ -360,8 +364,10 @@ def run_study(prices: Path, out: Path, end: str = END) -> None:
             out / "bootstrap.csv", index=False)
         pd.concat([month_blocks(monthly, block, profiles=ACTIVE + CONTROLS)
                    for block in (1, 3, 6, 12)]).to_csv(out / "all_profiles.csv", index=False)
+        pd.concat([month_blocks(monthly, block, profiles=ACTIVE + CONTROLS + EXPLORATORY)
+                   for block in (1, 3, 6, 12)]).to_csv(out / "expanded.csv", index=False)
         estimate_factor_risk(common, tr).to_csv(out / "regressions.csv", index=False)
-        for name in ACTIVE:
+        for name in ACTIVE + CONTROLS + EXPLORATORY:
             books[name].to_csv(out / f"book_{name}.csv", index_label="date")
     pd.concat(metrics).to_csv(out / "performance.csv", index=False)
     timing_tests(close, tr, base_books).to_csv(out / "sensitivity.csv", index=False)

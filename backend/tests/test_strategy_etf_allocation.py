@@ -13,7 +13,8 @@ import pytest
 from portfolio_emulator import PortfolioEmulator
 from strategies.strategy_etf_allocation import StrategyEtfAllocation
 from strategy_etf_allocation import (
-    ACTIVE, CONTROLS, SIGNALS, allocation_weights, etf_universe, needs_rebalance,
+    ACTIVE, CONTROLS, EXPLORATORY, SIGNALS, allocation_weights, etf_universe,
+    history_length, needs_rebalance,
 )
 
 CFG = {"strategy_etf_allocation_enabled": True, "profile": "guarded_2x"}
@@ -21,7 +22,7 @@ STEP = datetime(2026, 6, 2, 14)  # Tuesday, evaluating Monday's completed bar
 
 
 def completed_days(end=STEP.date() - timedelta(days=1)):
-    dates = [end - timedelta(days=i) for i in reversed(range(310))]
+    dates = [end - timedelta(days=i) for i in reversed(range(380))]
     return [{"t": f"{d}T04:00:00Z", "c": 100.0} for d in dates if d.weekday() < 5]
 
 
@@ -35,14 +36,52 @@ def allocation_tick(monkeypatch):
             "strategy_cache": {}, "time_increment": "86400"}
 
 
-@pytest.mark.parametrize("profile", ACTIVE + CONTROLS)
+@pytest.mark.parametrize("profile", ACTIVE + CONTROLS + EXPLORATORY)
 def test_exposure_is_capped(profile):
     for slope in (-0.1, 0, 0.1):
-        closes = {s: [100 + slope * i for i in range(200)] for s in SIGNALS}
+        closes = {s: [100 + slope * i for i in range(history_length(profile))] for s in SIGNALS}
         book = allocation_weights(profile, closes)
         assert set(book) <= set(etf_universe(profile))
         assert all(0 < w <= 1 for w in book.values())
         assert math.fsum(book.values()) == pytest.approx(1)
+
+
+def test_slow_exit():
+    closes = {s: [100.0] * 253 for s in SIGNALS}
+    closes["SPY"][-1] = 99
+    closes["QQQ"][-1] = closes["QQQ"][0] = 98
+    assert allocation_weights("slow_2x", closes) == pytest.approx(
+        {"GLD": 0.30, "QLD": 0.35, "BIL": 0.35})
+    closes["SPY"][0] = 98  # Broken mean alone still allows investment.
+    closes["QQQ"][-1], closes["QQQ"][0] = 101, 105
+    assert allocation_weights("slow_2x", closes) == pytest.approx(
+        {"GLD": 0.30, "QLD": 0.35, "SSO": 0.35})
+    closes["SPY"].pop(0)
+    with pytest.raises(ValueError, match="253"):
+        allocation_weights("slow_2x", closes)
+
+
+def test_multi_horizon():
+    closes = {s: [100.0] * 253 for s in SIGNALS}
+    closes["QQQ"][-64] = closes["QQQ"][-127] = 99
+    closes["SPY"][-253] = 99
+    assert allocation_weights("multi_3x", closes) == pytest.approx(
+        {"GLD": 0.30, "TQQQ": 0.7 / 3, "UPRO": 0.35 / 3, "BIL": 0.35})
+
+
+@pytest.mark.parametrize("profile", ["slow_2x", "multi_2x"])
+def test_backtest_followup(allocation_tick, profile):
+    tick = allocation_tick
+    tick["config"]["profile"] = profile
+    for s in tick["symbols"]:
+        bars = tick["data"][s][-253:]
+        bars[-1]["c"] = 90 if s == "SPY" else 101
+        tick["data"][s] = bars + [{"t": "2026-06-02T00:00:00Z", "c": 200.0}]
+    out = StrategyEtfAllocation().run_once(**tick)
+    assert set(out["_nexus_executable_buys"]) == {"BIL", "QLD", "GLD"}
+    tick["strategy_cache"].clear()
+    tick["data"]["SPY"].pop(0)
+    assert StrategyEtfAllocation().run_once(**tick) == {}
 
 
 def test_defense_and_release():

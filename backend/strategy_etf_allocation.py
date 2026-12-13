@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 EQUITY_PAIRS = {"1x": ("SPY", "QQQ"), "2x": ("SSO", "QLD"), "3x": ("UPRO", "TQQQ")}
 ACTIVE = ("guarded_2x", "guarded_1x", "guarded_3x", "stack")
 CONTROLS = ("fixed_2x", "fixed_1x", "fixed_3x", "fixed_stack")
+EXPLORATORY = ("slow_2x", "slow_1x", "slow_3x", "multi_2x", "multi_1x", "multi_3x")
 SIGNALS = ("SPY", "QQQ", "IEF")
 HISTORY = 200
 BAND = 0.03
@@ -19,10 +20,15 @@ BAND = 0.03
 
 def etf_universe(profile: str) -> tuple[str, ...]:
     """Include the benchmarks and every potential use of released capital."""
-    if profile not in ACTIVE + CONTROLS:
+    if profile not in ACTIVE + CONTROLS + EXPLORATORY:
         raise ValueError(f"Unknown ETF profile {profile!r}")
     pair = EQUITY_PAIRS["3x" if profile.endswith("stack") else profile[-2:]]
     return tuple(sorted({*SIGNALS, *pair, "GLD", "BIL"}))
+
+
+def history_length(profile: str, lookback: int = HISTORY) -> int:
+    """A 252-session return needs 253 prices including the decision close."""
+    return max(253, lookback) if profile in EXPLORATORY else lookback
 
 
 def allocation_weights(
@@ -36,12 +42,28 @@ def allocation_weights(
     etf_universe(profile)
     if lookback < 22 or not math.isfinite(stress) or stress <= 0:
         raise ValueError("Invalid trend or volatility parameters")
+    required = history_length(profile, lookback)
     above = {}
     for symbol in SIGNALS:
-        history = closes[symbol][-lookback:]
-        if len(history) != lookback or any(not math.isfinite(p) or p <= 0 for p in history):
-            raise ValueError(f"Need {lookback} valid closes for {symbol}")
-        above[symbol] = history[-1] - math.fsum(history) / lookback
+        history = closes[symbol][-required:]
+        if len(history) != required or any(not math.isfinite(p) or p <= 0 for p in history):
+            raise ValueError(f"Need {required} valid closes for {symbol}")
+        above[symbol] = history[-1] - math.fsum(history[-lookback:]) / lookback
+
+    if profile in EXPLORATORY:
+        book = {"GLD": 0.30}
+        for signal, fund in zip(("SPY", "QQQ"), EQUITY_PAIRS[profile[-2:]]):
+            p = closes[signal]
+            if profile.startswith("slow_"):
+                fraction = 0.0 if above[signal] < 0 and p[-1] < p[-253] else 1.0
+            else:
+                fraction = sum(p[-1] > p[-h - 1] for h in (63, 126, 252)) / 3
+            if fraction:
+                book[fund] = 0.35 * fraction
+        reserve = 1.0 - math.fsum(book.values())
+        if reserve > 1e-12:
+            book["BIL"] = reserve
+        return book
 
     spy = closes["SPY"][-22:]
     volatility = statistics.stdev(b / a - 1 for a, b in zip(spy, spy[1:])) * math.sqrt(252)

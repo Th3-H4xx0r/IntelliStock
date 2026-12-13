@@ -27,6 +27,20 @@ def test_replay_makes_first_buy_after_signal(fictional_funds):
     assert book.nav.iloc[-1] == pytest.approx(1.035)
 
 
+@pytest.mark.parametrize("profile", ["slow_2x", "multi_2x"])
+def test_supplementary_history(fictional_funds, profile):
+    close, tr = fictional_funds
+    close.loc["2026-06-01", ["SPY", "QQQ"]] = [99.0, 101.0]
+    book = replay_allocation(close, tr, profile, cost_bps=0, start="2026-06-01")
+    assert book.loc["2026-06-02", ["BIL", "GLD", "QLD", "SSO"]].tolist() == pytest.approx(
+        [0.35, 0.30, 0.35, 0.0])
+    prefix = replay_allocation(close.iloc[:-1], tr.iloc[:-1], profile,
+                               cost_bps=0, start="2026-06-01")
+    pd.testing.assert_frame_equal(book.iloc[:-1], prefix)
+    with pytest.raises(ValueError, match="warm-up"):
+        replay_allocation(close.iloc[12:], tr.iloc[12:], profile, start="2026-06-01")
+
+
 def test_costs_do_not_finance_exposure():
     old = np.array([0.5, 0.5, 0])
     new, amount = fund_account(old, np.array([0, 0, 1.0]), 0.005)

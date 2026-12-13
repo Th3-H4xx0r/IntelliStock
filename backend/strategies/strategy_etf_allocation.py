@@ -8,7 +8,7 @@ import sys
 from datetime import date
 
 from strategy_etf_allocation import (
-    HISTORY, SIGNALS, allocation_weights, etf_universe, needs_rebalance,
+    SIGNALS, allocation_weights, etf_universe, history_length, needs_rebalance,
 )
 from strategy_lab import as_utc, bars_for, ny_clock
 from strategy_x import targets_to_orders
@@ -30,14 +30,14 @@ def _confirmed_backtest(config, mode, time_increment) -> bool:
     )
 
 
-def _daily_marks(bars, today):
+def _daily_marks(bars, today, required):
     """Daily timestamps label sessions, even if two vendors differ by 4h.
 
     Never infer cadence from the gap between stamps or map midnight UTC
     into the previous New York session. A still-forming bar is invisible.
     """
     by_day = {}
-    for bar in bars[-HISTORY - 10:]:
+    for bar in bars[-required - 10:]:
         if not isinstance(bar, dict):
             continue
         stamp = as_utc(bar.get("t") or bar.get("timestamp") or bar.get("date"))
@@ -52,7 +52,7 @@ def _daily_marks(bars, today):
     return sorted(by_day.items())
 
 
-def _completed_series(data, universe, current_time):
+def _completed_series(data, universe, current_time, required):
     """Align the three signal series and every traded fund's latest mark."""
     today, _ = ny_clock(current_time)
     if today is None:
@@ -65,15 +65,15 @@ def _completed_series(data, universe, current_time):
             return None
         # The broker supplies chronological daily history. Retain a small
         # cushion for the current bar, which is deliberately unavailable.
-        obs = _daily_marks(bars, today)
+        obs = _daily_marks(bars, today, required)
         if not obs:
             return None
         if symbol in SIGNALS:
-            dates = [day for day, _ in obs[-HISTORY:]]
-            if len(dates) < HISTORY or (days is not None and dates != days):
+            dates = [day for day, _ in obs[-required:]]
+            if len(dates) < required or (days is not None and dates != days):
                 return None
             days = dates
-            closes[symbol] = [price for _, price in obs[-HISTORY:]]
+            closes[symbol] = [price for _, price in obs[-required:]]
         marks[symbol] = obs[-1]
     if any(day != days[-1] for day, _ in marks.values()):
         return None
@@ -148,7 +148,7 @@ class StrategyEtfAllocation:
             return {}
         if not set(universe).issubset(symbols or ()) or portfolio_emulator.pending_execution_symbols():
             return {}
-        series = _completed_series(data, universe, current_time)
+        series = _completed_series(data, universe, current_time, history_length(profile))
         if series is None:
             return {}
         session, first, closes, marks = series

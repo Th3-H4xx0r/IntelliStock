@@ -4,6 +4,9 @@ This is a backtest-only experiment. The [protocol](PROTOCOL.md) fixes the
 rules, the primary comparison and the sensitivity checks. The broker adapter
 requires a positive backtest process flag. It has no live or paper order path.
 
+The [exploratory follow-up](FOLLOWUP.md) compares six additional exits
+and includes the sensitivity of the results to issuer distribution data.
+
 ## Results through December 11, 2026
 
 The primary trend and volatility rule reduced the largest losses of its
@@ -93,12 +96,12 @@ data. Use the single `strategy_etf_allocation` schema, set
 
 | Profiles | Required tickers |
 |---|---|
-| `guarded_1x`, `fixed_1x` | SPY QQQ IEF GLD BIL |
-| `guarded_2x`, `fixed_2x` | SPY QQQ IEF GLD BIL SSO QLD |
-| `guarded_3x`, `fixed_3x`, `stack`, `fixed_stack` | SPY QQQ IEF GLD BIL UPRO TQQQ |
+| `guarded_1x`, `fixed_1x`, `slow_1x`, `multi_1x` | SPY QQQ IEF GLD BIL |
+| `guarded_2x`, `fixed_2x`, `slow_2x`, `multi_2x` | SPY QQQ IEF GLD BIL SSO QLD |
+| `guarded_3x`, `fixed_3x`, `slow_3x`, `multi_3x`, `stack`, `fixed_stack` | SPY QQQ IEF GLD BIL UPRO TQQQ |
 
 The adapter requires two consecutive completed exchange sessions and
-200 aligned signal closes. A missing or stale series can suppress a
+200 aligned signal closes (253 for Slow and Multi). A missing or stale series can suppress a
 decision. Check actual fills and dates. The native emulator queues
 orders at the next event, waits for selling proceeds, reserves a cost
 haircut and skips orders below $10. Portfolio marks and dividend handling
