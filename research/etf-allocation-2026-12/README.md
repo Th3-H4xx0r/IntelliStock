@@ -1,5 +1,8 @@
 # Weekly ETF allocation research
 
+The [cash-funded extension](CASH.md) adds six backtest profiles, a settled-cash
+ETF ledger and offline simulations for whole-contract options.
+
 This is a backtest-only experiment. The [protocol](PROTOCOL.md) fixes the
 rules, the primary comparison and the sensitivity checks. The broker adapter
 requires a positive backtest process flag. It has no live or paper order path.

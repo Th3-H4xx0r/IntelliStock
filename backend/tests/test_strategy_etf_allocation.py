@@ -13,7 +13,7 @@ import pytest
 from portfolio_emulator import PortfolioEmulator
 from strategies.strategy_etf_allocation import StrategyEtfAllocation
 from strategy_etf_allocation import (
-    ACTIVE, CONTROLS, EXPLORATORY, SIGNALS, allocation_weights, etf_universe,
+    ACTIVE, CONTROLS, EXPLORATORY, SIGNALS, WINDOWED, allocation_weights, etf_universe,
     history_length, needs_rebalance,
 )
 
@@ -238,3 +238,47 @@ def test_delayed_orders(allocation_tick, monkeypatch):
 def test_residual_exits(allocation_tick):
     allocation_tick["portfolio_emulator"].buy("OTHER", 10, 100, timestamp=STEP)
     assert not StrategyEtfAllocation().run_once(**allocation_tick)
+
+
+@pytest.mark.parametrize("profile", WINDOWED)
+def test_extra_profiles(profile):
+    required = history_length(profile)
+    p = {s: [100.0] * required for s in SIGNALS}
+    book = allocation_weights(profile, p)
+    assert set(book) <= set(etf_universe(profile))
+    assert all(0 < w <= 1 for w in book.values())
+    assert math.fsum(book.values()) == pytest.approx(1)
+    assert book == allocation_weights(profile, {s: [999] + p[s] for s in SIGNALS})
+    with pytest.raises(ValueError):
+        allocation_weights(profile, {**p, "QQQ": p["QQQ"][1:]})
+
+
+def test_band_retains_state():
+    p = {s: [100.0] * 315 for s in SIGNALS}
+    p["SPY"][-2:] = [98, 100]
+    assert allocation_weights("band_2x", p) == pytest.approx(
+        {"GLD": 0.30, "QLD": 0.35, "BIL": 0.35})
+    p["SPY"][-1] = 102
+    assert "SSO" in allocation_weights("band_2x", p)
+
+
+def test_smooth_weights():
+    p = {s: [100.0] * 272 for s in SIGNALS}
+    p["SPY"][-10:] = [90] * 10
+    assert allocation_weights("smooth_2x", p) == pytest.approx(
+        {"GLD": 0.30, "QLD": 0.35, "SSO": 0.175, "BIL": 0.175})
+    assert allocation_weights("barbell_2x", p) == pytest.approx(
+        {"SPY": 0.175, "QLD": 0.45, "BIL": 0.375})
+    assert allocation_weights("reserve_2x", p) == pytest.approx(
+        {"GLD": 0.20, "QLD": 0.30, "BIL": 0.50})
+
+
+@pytest.mark.parametrize("profile", WINDOWED)
+def test_extra_rules_do_not_run_in_live_mode(profile, monkeypatch):
+    monkeypatch.setitem(sys.modules, "broker", SimpleNamespace(mode="live"))
+    config = {**CFG, "profile": profile}
+    response = StrategyEtfAllocation().run_once(
+        etf_universe(profile), {}, STEP, config, {}, mode=None, time_increment=86400,
+        data={}, portfolio_emulator=object(), strategy_cache={},
+    )
+    assert response == {}
