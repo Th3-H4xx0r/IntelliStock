@@ -1197,6 +1197,8 @@ _CODE_FINGERPRINT_FILES = (
     # on the old code.
     "strategy_eb.py",
     "strategies/strategy_eb.py",
+    "strategy_etf_allocation.py",
+    "strategies/strategy_etf_allocation.py",
     "outlier_sleeve.py",
     "strategies/outlier_sleeve.py",
     "outlier_features.py",
