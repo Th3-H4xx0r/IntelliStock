@@ -31,7 +31,12 @@ REAL_MONEY_BROKERAGE_ID = "08f683af-76f6-404d-872c-37baa45711ee"
 PROTECTED_DOC_IDS = frozenset({"200", "201", "212"})
 SEED_USD = 6000.0
 PROFILE = "slow_2x"
-STOCKS = list(etf_universe(PROFILE))
+#: The live launcher passes the stocks as positional arguments and broker.py
+#: reads the first two as its optional key and secret (unused live), so they
+#: never reach the lane. Two funds the profile does not use take that place.
+#: First live tick, 2026-12-15: BIL and GLD were dropped and the lane refused.
+ARGV_PADS = ["UPRO", "TQQQ"]
+STOCKS = ARGV_PADS + list(etf_universe(PROFILE))
 
 PAPER_CONFIG = {**DEFAULTS, ENABLE_FLAG: True, LIVE_FLAG: True, "profile": PROFILE,
                 "live_seed_usd": SEED_USD}
@@ -110,11 +115,9 @@ def main(call=None) -> int:
             call("POST", f"/instances/{INSTANCE_ID}/link-strategy", {"strategy_id": int(doc_id)})
             print("instance re-linked to", doc_id)
     # Clean room: the account's other books must not count as this instance's.
-    call("PATCH", f"/instances/{INSTANCE_ID}", {"initial_value": SEED_USD, "clean_room_mode": True})
-    for symbol in STOCKS:
-        code, msg = _safe(call, "POST", f"/instances/{INSTANCE_ID}/stocks", {"symbol": symbol})
-        if code in (404, 500) and "already" not in str(msg).lower():
-            raise SystemExit(f"adding {symbol} failed: {msg}")
+    # The stocks are written as one ordered list: the order matters (ARGV_PADS).
+    call("PATCH", f"/instances/{INSTANCE_ID}", {"initial_value": SEED_USD, "clean_room_mode": True,
+                                                "stocks": list(STOCKS)})
 
     _, check = call("GET", f"/instances/{INSTANCE_ID}")
     print("instance:", json.dumps({k: check.get(k) for k in

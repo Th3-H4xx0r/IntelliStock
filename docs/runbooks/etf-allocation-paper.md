@@ -42,6 +42,10 @@ real-money account.
 
 ## Known limits
 
+- The instance's stock list starts with two unused funds (UPRO, TQQQ). The
+  live launcher's first two stocks are read by `broker.py` as an unused key
+  and secret and never reach the lane. Keep them first if the list is edited.
+
 - The engine backtest decides in the morning and fills at the next close. This
   lane fills intraday on the decision day, about a session earlier.
 - A restart between the sells and the buys loses the stored buy plan. The lane

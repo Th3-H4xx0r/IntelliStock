@@ -42,7 +42,11 @@ def test_it_creates_a_stopped_paper_instance_for_slow_2x_only():
     assert live.paper_live_config(doc["strategies"]) is not None
     created = next(b for m, p, b in api.calls if (m, p) == ("POST", "/instances"))
     assert created["brokerage_id"] == setup.BROKERAGE_ID != setup.REAL_MONEY_BROKERAGE_ID
-    assert sorted(created["stocks"]) == ["BIL", "GLD", "IEF", "QLD", "QQQ", "SPY", "SSO"]
+    assert created["stocks"][:2] == setup.ARGV_PADS  # broker.py reads two as key and secret
+    assert sorted(created["stocks"][2:]) == ["BIL", "GLD", "IEF", "QLD", "QQQ", "SPY", "SSO"]
+    assert not set(setup.ARGV_PADS) & set(created["stocks"][2:])
+    patched = next(b for m, p, b in api.calls if m == "PATCH")
+    assert patched["stocks"] == created["stocks"]
     assert not any("start" in p for _, p, _ in api.calls)
 
 
