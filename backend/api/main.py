@@ -1199,6 +1199,7 @@ _CODE_FINGERPRINT_FILES = (
     "strategies/strategy_eb.py",
     "strategy_etf_allocation.py",
     "strategies/strategy_etf_allocation.py",
+    "strategy_etf_allocation_live.py",
     "outlier_sleeve.py",
     "strategies/outlier_sleeve.py",
     "outlier_features.py",

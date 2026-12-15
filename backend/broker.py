@@ -4456,6 +4456,15 @@ _LANE_ENABLE_FLAGS = {
     # is `_LAB_DEFAULTS` in `_strategy_eb_risk_limits`.
     "strategy_lab": "strategy_lab_paper_live_enabled",
     "strategylab": "strategy_lab_paper_live_enabled",
+    # 2026-12-15: the weekly ETF allocation lane's Alpaca PAPER run (slow_2x:
+    # 35% SSO, 35% QLD, 30% GLD). Keyed on the paper-live flag, NOT on
+    # strategy_etf_allocation_enabled, so the backtest document (212) stays
+    # unregistered. Counts only when _strategy_etf_allocation_paper_live_cfg
+    # finds a live broker on an Alpaca paper account, and the lane itself
+    # refuses every tick whose brokerage is not verified as paper. Its
+    # defaults_by_lane row is `_ETF_DEFAULTS` in `_strategy_eb_risk_limits`.
+    "strategy_etf_allocation": "strategy_etf_allocation_paper_live_enabled",
+    "strategyetfallocation": "strategy_etf_allocation_paper_live_enabled",
 }
 
 def _strategy_lab_paper_live_verified(cached_strategies) -> bool:
@@ -4467,6 +4476,39 @@ def _strategy_lab_paper_live_verified(cached_strategies) -> bool:
     so a function lifted out of this file without it (the envelope tests)
     reads False, the safe direction."""
     check = globals().get("_strategy_lab_paper_live_cfg")
+    try:
+        return callable(check) and check(cached_strategies) is not None
+    except Exception:
+        return False
+
+
+def _strategy_etf_allocation_paper_live_cfg(cached_strategies):
+    """The merged config of an ETF allocation paper lane, or None.
+
+    Non-None only live, on an Alpaca PAPER account (the broker's own
+    live_broker_paper), for a document whose ENABLED strategy_etf_allocation
+    lane sets strategy_etf_allocation_paper_live_enabled with a profile that
+    may trade live. No other document, lane or account can reach it."""
+    if globals().get("mode") != globals().get("MODE_LIVE", "live"):
+        return None
+    if str(globals().get("live_broker_type") or "").strip().lower() != "alpaca":
+        return None
+    if globals().get("live_broker_paper") is not True:
+        return None
+    try:
+        from strategy_etf_allocation_live import paper_live_config
+        return paper_live_config(cached_strategies)
+    except Exception:
+        return None
+
+
+def _strategy_etf_allocation_paper_live_verified(cached_strategies) -> bool:
+    """True only when _strategy_etf_allocation_paper_live_cfg finds an ETF
+    allocation paper lane. The strategy_etf_allocation entries of
+    _LANE_ENABLE_FLAGS count only then. Looked up through globals() by its
+    two callers, so a function lifted out of this file without it (the
+    envelope tests) reads False, the safe direction."""
+    check = globals().get("_strategy_etf_allocation_paper_live_cfg")
     try:
         return callable(check) and check(cached_strategies) is not None
     except Exception:
@@ -4501,6 +4543,11 @@ def _strategy_eb_single_position_pct(cached_strategies):
                 # Counts only for a verified Strategy Lab paper forward test.
                 _lab_ok = globals().get("_strategy_lab_paper_live_verified")
                 if not (callable(_lab_ok) and _lab_ok(cached_strategies)):
+                    continue
+            if name in ("strategy_etf_allocation", "strategyetfallocation"):
+                # Counts only for a verified ETF allocation paper lane.
+                _etf_ok = globals().get("_strategy_etf_allocation_paper_live_verified")
+                if not (callable(_etf_ok) and _etf_ok(cached_strategies)):
                     continue
             cfg = _merged_strategy_settings(spec)
             if not _truthy(cfg.get(flag, False)):
@@ -4584,6 +4631,10 @@ def _strategy_eb_risk_limits(cached_strategies):
         from strategy_lab import DEFAULTS as _LAB_DEFAULTS
     except Exception:
         _LAB_DEFAULTS = {}
+    try:
+        from strategy_etf_allocation_live import DEFAULTS as _ETF_DEFAULTS
+    except Exception:
+        _ETF_DEFAULTS = {}
     # D5 (2026-09-11): `.get(name, {})`, not a bare subscript. This lookup sits
     # OUTSIDE the per-lane except, so a lane registered in `_LANE_ENABLE_FLAGS`
     # without a row here used to KeyError into the outer handler and return
@@ -4609,6 +4660,8 @@ def _strategy_eb_risk_limits(cached_strategies):
                         "strategy_swing": _SW_DEFAULTS, "strategyswing": _SW_DEFAULTS,
                         "strategy_ht": _HT_DEFAULTS, "strategyht": _HT_DEFAULTS,
                         "strategy_lab": _LAB_DEFAULTS, "strategylab": _LAB_DEFAULTS,
+                        "strategy_etf_allocation": _ETF_DEFAULTS,
+                        "strategyetfallocation": _ETF_DEFAULTS,
                         "strategy_wheel": {}, "strategywheel": {}}
     # The WIDEST envelope across the enabled lanes: a document that carries
     # the outlier sleeve beside strategy_eb must let a sleeve winner grow.
@@ -4629,6 +4682,13 @@ def _strategy_eb_risk_limits(cached_strategies):
                 _lab_ok = globals().get("_strategy_lab_paper_live_verified")
                 if not (callable(_lab_ok) and _lab_ok(cached_strategies)):
                     reasons.append(f"{name}: not a Strategy Lab paper forward test "
+                                   "on a paper account")
+                    continue
+            if name in ("strategy_etf_allocation", "strategyetfallocation"):
+                # Counts only for a verified ETF allocation paper lane.
+                _etf_ok = globals().get("_strategy_etf_allocation_paper_live_verified")
+                if not (callable(_etf_ok) and _etf_ok(cached_strategies)):
+                    reasons.append(f"{name}: not an ETF allocation paper lane "
                                    "on a paper account")
                     continue
             # D3 (2026-09-11): `conditions` UNION `config`, the merge the
