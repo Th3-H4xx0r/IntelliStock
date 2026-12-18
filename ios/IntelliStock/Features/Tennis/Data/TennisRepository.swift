@@ -33,10 +33,13 @@ nonisolated enum TennisWhen: String, Hashable, Sendable {
 nonisolated struct TennisQuote: Hashable, Sendable {
     let midA: Double?
     let observedAt: String?
+    /// The venue listed the match after the forecast was issued.
+    let late: Bool
 
     init(json j: JSON) {
         midA = j["mid_a"].double
         observedAt = j["observed_at"].string
+        late = j["late"].bool
     }
 }
 
@@ -82,6 +85,8 @@ nonisolated struct TennisForecast: Hashable, Sendable, Identifiable {
     let pA: Double?
     let pRank: Double?
     let pElo: Double?
+    /// The server's pick: `a` or `b` (nil on a skip or an older server).
+    let pick: String?
     let modelId: String?
     let grade: TennisGrade?
     let kalshi: TennisQuote?
@@ -108,6 +113,7 @@ nonisolated struct TennisForecast: Hashable, Sendable, Identifiable {
         pA = j["p_a"].double
         pRank = j["p_rank"].double
         pElo = j["p_elo"].double
+        pick = j["pick"].string.flatMap { $0 == "a" || $0 == "b" ? $0 : nil }
         modelId = j["model_id"].string
         grade = j["grade"].isObject ? TennisGrade(json: j["grade"]) : nil
         kalshi = j["quotes"]["kalshi"].isObject ? TennisQuote(json: j["quotes"]["kalshi"]) : nil

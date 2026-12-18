@@ -1,10 +1,10 @@
 import SwiftUI
 
 /// The instances at the top of the Tennis screen, on every view: each tennis
-/// instance with its run state, strategy, account, value, profit and record.
-/// Tap one for its bets and skips (Bets); swipe for Start / Stop and Delete;
-/// the header's New instance opens the form. Mirrors the web page's
-/// `TennisInstances.vue`.
+/// instance with its run state, strategy, account, value at the live price,
+/// profit since the start and record. Tap one for its hero and bets (Bets);
+/// swipe for Start / Stop and Delete; the header's New instance opens the
+/// form. Mirrors the web page's `TennisInstances.vue`.
 struct TennisTradingSections: View {
     let list: TennisTradingList
     let busy: Bool
@@ -73,33 +73,23 @@ struct TennisTradingSections: View {
     }
 }
 
-/// Bets on the Tennis screen: the picked instance's bets and skips, newest
-/// first, as the web page shows them under its list. Details opens the
-/// instance's own screen: its money, Start / Stop, Edit settings and Delete.
+/// Bets on the Tennis screen: the picked instance's hero (value, profit,
+/// value over time), its stat tiles and demo account, then its bets and the
+/// matches it passed on. Details opens the instance's own screen: Start /
+/// Stop, Edit settings and Delete.
 struct TennisBetsSection: View {
     let book: TennisInstanceBook
+    var extras: TennisInstanceExtras?
     let onDetails: () -> Void
 
     var body: some View {
-        DSSection(
-            TennisTradingFormat.betsTitle(book.instance.name),
-            subtitle: TennisTradingFormat.betsNote(book.instance),
-            action: DSSectionAction("Details", action: onDetails)
-        ) {
-            if book.trades.isEmpty {
-                EmptyState(title: TennisTradingFormat.emptyBook)
-            } else {
-                ForEach(book.trades) { trade in
-                    TennisTradeRowView(row: TennisTradeRow(trade))
-                }
-            }
-        }
+        TennisInstanceSections(book: book, extras: extras, title: book.instance.name, onDetails: onDetails)
     }
 }
 
-/// One instance: name and strategy · account on the left, value and signed
-/// profit on the right, then the run state and the record. On Bets a check
-/// marks the instance whose bets are shown.
+/// One instance: name and strategy · account on the left, the value at the
+/// live price and the signed profit on the right, then the run state and
+/// the record. On Bets a check marks the instance whose bets are shown.
 private struct TennisInstanceRowView: View {
     let row: TennisInstanceRow
     /// Whether this is the instance Bets shows; nil leaves the check out.
@@ -127,7 +117,7 @@ private struct TennisInstanceRowView: View {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.name)
-                        .font(DS.Font.body)
+                        .font(DS.Font.bodyMedium)
                         .foregroundStyle(DS.Text.primary)
                         .lineLimit(2)
                     Text("\(row.strategy) · \(row.account)")
@@ -136,7 +126,17 @@ private struct TennisInstanceRowView: View {
                         .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                EntityRowValue(row.value, detail: row.profit, detailColor: row.profitTone.color)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(row.value)
+                        .font(DS.Font.baseMedium)
+                        .foregroundStyle(DS.Text.primary)
+                    Text(row.profit)
+                        .font(DS.Font.smallMedium)
+                        .foregroundStyle(row.profitTone.color)
+                }
+                .monospacedDigit()
+                .lineLimit(1)
+                .layoutPriority(1)
             }
             HStack(spacing: 8) {
                 StatusDot(row.status.label, tone: row.status.tone, pulsing: row.status == .running, font: DS.Font.caption)

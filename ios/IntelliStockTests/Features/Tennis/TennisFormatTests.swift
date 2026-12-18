@@ -121,12 +121,13 @@ struct TennisFormatTests {
         #expect(TennisFormat.when(at, in: TimeZone(identifier: "America/Chicago")!).hasSuffix(" CST"))
         #expect(TennisFormat.when(Date(timeIntervalSince1970: 1782930600), in: TimeZone(identifier: "America/New_York")!).hasSuffix(" EDT"))
         let before = at.addingTimeInterval(-3600), after = at.addingTimeInterval(3600)
-        #expect(TennisFormat.status(state: "live", start: at, now: after) == "Live now")
-        #expect(TennisFormat.status(state: "closed", start: at, now: after) == "Finished")
-        #expect(TennisFormat.status(state: "open", start: at, now: after) == "Start time passed")
-        #expect(TennisFormat.status(state: "open", start: at, now: before) == nil)
-        #expect(TennisFormat.status(state: nil, start: at, now: after) == nil)
-        #expect(TennisMatchDisplay(row(["state": "live"])).start.hasSuffix(" · Live now"))
+        #expect(TennisMatchPhase(state: "live", start: at, now: after) == .live)
+        #expect(TennisMatchPhase(state: "closed", start: at, now: after) == .finished)
+        #expect(TennisMatchPhase(state: "open", start: at, now: after) == .startPassed)
+        #expect(TennisMatchPhase(state: "open", start: at, now: before) == .notStarted)
+        // The state is the row's phase, apart from the time.
+        #expect(TennisMatchDisplay(row(["state": "live"])).start == d.start)
+        #expect(TennisMatchDisplay(row(["state": "live"])).phase == .live)
         #expect(TennisMatchDisplay(row(["scheduled_start": .null])).start == "—")
     }
 
@@ -272,7 +273,7 @@ struct TennisFormatTests {
         let q = TennisQualityDisplay(try metrics())
         #expect(q.venues == [
             TennisVenueRow(venue: "Kalshi", matched: "12 of 40 graded matches", model: "66.7%", market: "58.3%",
-                           note: "Too few to judge"),
+                           note: "Too few to judge", gap: TennisSigned(text: "+8.3 pts", tone: .gain)),
             TennisVenueRow(venue: "Polymarket", matched: "0 of 40 graded matches", model: "—", market: "—",
                            note: "Too few to judge"),
         ])
@@ -281,7 +282,8 @@ struct TennisFormatTests {
     @Test func aVenueWithEnoughMatchesHasNoWarning() {
         let m = TennisMetrics(json: ["venues": ["forecast": ["graded": 64, "kalshi": ["n": 30, "model": ["accuracy": 0.7], "venue": ["accuracy": 0.72]]]]])
         let kalshi = TennisQualityDisplay(m).venues.first
-        #expect(kalshi == TennisVenueRow(venue: "Kalshi", matched: "30 of 64 graded matches", model: "70.0%", market: "72.0%", note: nil))
+        #expect(kalshi == TennisVenueRow(venue: "Kalshi", matched: "30 of 64 graded matches", model: "70.0%", market: "72.0%", note: nil,
+                                         gap: TennisSigned(text: "\u{2212}2.0 pts", tone: .loss)))
     }
 
     @Test func bandRowsCountMatches() {

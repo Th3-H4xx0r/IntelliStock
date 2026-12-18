@@ -1,19 +1,22 @@
 import Foundation
 import Observation
 
-/// One instance's screen: its book (bets and skips, newest first) and the
-/// strategies, for the preset's name and the edit form.
+/// One instance's screen: its book (bets and skips, newest first), the
+/// strategies, for the preset's name and the edit form, and the hero's
+/// value history and demo account.
 nonisolated struct TennisInstanceDetail: Hashable, Sendable {
     let book: TennisInstanceBook
     let strategies: TennisStrategies
+    var extras = TennisInstanceExtras()
 }
 
 /// A tennis instance: GET /tennis/instances/{id}/trades with the strategies,
-/// refreshed every 60 s (paused in the background) like the Tennis screen.
+/// then its value history and demo account, refreshed every 30 s (paused in
+/// the background) like the Tennis screen.
 /// Start, Stop and Delete use the generic instance routes.
 @Observable
 final class TennisInstanceModel {
-    static let interval: Duration = .seconds(60)
+    static let interval: Duration = .seconds(30)
 
     let instanceId: String
     private(set) var state: Loadable<TennisInstanceDetail> = .loading
@@ -27,7 +30,7 @@ final class TennisInstanceModel {
         self.repository = repository
     }
 
-    /// The first fetch, then the 60 s poller.
+    /// The first fetch, then the 30 s poller.
     func poll(lifecycle: AppLifecycle?, sleep: @escaping PollingSleep = realPollingSleep) async {
         await refreshNow()
         await PollingLoop(interval: { Self.interval }, sleep: sleep) { [weak self] in
@@ -44,7 +47,9 @@ final class TennisInstanceModel {
         do {
             async let book = repo.book(id)
             async let strategies = repo.strategies()
-            state = .loaded(TennisInstanceDetail(book: try await book, strategies: try await strategies))
+            let loaded = try await book
+            let extras = try await repo.extras(id, account: loaded.instance.account?.id)
+            state = .loaded(TennisInstanceDetail(book: loaded, strategies: try await strategies, extras: extras))
         } catch where error.isCancellationOrTaskCancelled {
             return
         } catch {

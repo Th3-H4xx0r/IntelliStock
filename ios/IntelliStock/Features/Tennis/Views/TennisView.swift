@@ -4,8 +4,9 @@ import SwiftUI
 /// worker's heartbeat and the promoted model, the view picker (Upcoming,
 /// Results, Bets or Model quality), then on every view the tennis instances
 /// that bet on the forecasts with paper money, then the view itself: the
-/// forecasts for both tours or one, or Bets for the instance tapped in the
-/// list. Refreshed every 60 s. The forecast views only read; the instances
+/// forecasts for both tours or one (the instance's bets marked), or Bets for
+/// the instance tapped in the list: its value, profit and chart, then its
+/// bets. Refreshed every 30 s. The forecast views only read; the instances
 /// can be created, started, stopped and deleted. A server with its tennis
 /// switch off shows a calm empty state, not an error.
 struct TennisView: View {
@@ -148,11 +149,11 @@ private struct TennisSections: View {
             switch snapshot.tab {
             case .upcoming, .results:
                 if let page = snapshot.page {
-                    TennisMatchList(page: page, tab: snapshot.tab)
+                    TennisMatchList(page: page, tab: snapshot.tab, marks: snapshot.betMarks)
                 }
             case .trading:
                 if let book = snapshot.book {
-                    TennisBetsSection(book: book, onDetails: { actions.onDetails(book.instance.id) })
+                    TennisBetsSection(book: book, extras: snapshot.extras, onDetails: { actions.onDetails(book.instance.id) })
                 }
             case .quality:
                 if let metrics = snapshot.metrics {
@@ -257,15 +258,21 @@ private struct TennisHeaderLine: View {
 
 // MARK: - Upcoming and Results
 
-private struct TennisMatchList: View {
+struct TennisMatchList: View {
     let page: TennisForecastPage
     let tab: TennisTab
+    /// The selected instance's bets, marked on their matches.
+    let marks: TennisBetMarks?
 
     var body: some View {
-        if let note = TennisFormat.pageNote(page) {
-            DSSection(footer: note) { rows }
-        } else {
+        let notes = [
+            TennisFormat.pageNote(page),
+            marks.flatMap { $0.fixtureKeys.isEmpty ? nil : "Bet placed marks a match \($0.instance) has bet on" },
+        ].compactMap { $0 }
+        if notes.isEmpty {
             DSSection { rows }
+        } else {
+            DSSection(footer: notes.joined(separator: ". ")) { rows }
         }
     }
 
@@ -275,91 +282,168 @@ private struct TennisMatchList: View {
             EmptyState(title: TennisFormat.emptyText(tab))
         } else {
             ForEach(Array(page.rows.enumerated()), id: \.offset) { _, row in
-                TennisMatchRow(match: TennisMatchDisplay(row), showsGrade: tab == .results)
+                let match = TennisMatchDisplay(row)
+                TennisMatchRow(
+                    match: match,
+                    showsGrade: tab == .results,
+                    betPlaced: marks?.fixtureKeys.contains(match.fixtureKey) ?? false
+                )
             }
         }
     }
 }
 
-/// One match: `A v B`, tournament · surface and the start; the pick and the
-/// model's probability for it on the right; the markets' probability for the
-/// same player; on Results, the grade. A skipped match says why instead.
+/// One match: the pick and the model's probability for it, big; who it is
+/// against, the tournament, surface and start; what Kalshi and Polymarket
+/// gave the same player; then the match's state, the edge against Kalshi,
+/// a marker when the selected instance bet on it, and on Results the
+/// grade. A skipped match says why instead.
 private struct TennisMatchRow: View {
     let match: TennisMatchDisplay
     let showsGrade: Bool
+    let betPlaced: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(match.title)
-                        .font(DS.Font.body)
-                        .foregroundStyle(DS.Text.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(match.subtitle)
-                        .font(DS.Font.caption)
-                        .foregroundStyle(DS.Text.muted)
-                        .lineLimit(1)
-                    Text(match.start)
-                        .font(DS.Font.caption)
-                        .foregroundStyle(DS.Text.muted)
-                        .monospacedDigit()
+        VStack(alignment: .leading, spacing: 10) {
+            if let pick = match.pickName {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pick)
+                            .font(DS.Font.baseMedium)
+                            .foregroundStyle(DS.Text.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("to beat \(match.opponent ?? TennisFormat.dash)")
+                            .font(DS.Font.caption)
+                            .foregroundStyle(DS.Text.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(match.model)
+                            .font(DS.Font.figure)
+                            .foregroundStyle(DS.Text.primary)
+                            .monospacedDigit()
+                        Text("Model")
+                            .font(DS.Font.caption)
+                            .foregroundStyle(DS.Text.muted)
+                    }
+                    .layoutPriority(1)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if let pick = match.pickName {
-                    EntityRowValue(match.model, detail: pick)
-                }
+            } else {
+                Text(match.title)
+                    .font(DS.Font.bodyMedium)
+                    .foregroundStyle(DS.Text.soft)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+
+            Text("\(match.subtitle) · \(match.start)")
+                .font(DS.Font.caption)
+                .foregroundStyle(DS.Text.muted)
+                .monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+
             if let skip = match.skipNote {
                 Text(skip)
                     .font(DS.Font.caption)
                     .foregroundStyle(DS.Text.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("Kalshi \(match.kalshi) · Polymarket \(match.polymarket)")
-                    .font(DS.Font.caption)
-                    .foregroundStyle(DS.Text.muted)
-                    .monospacedDigit()
-                if showsGrade {
-                    StatusDot(match.grade.text, tone: match.grade.tone, font: DS.Font.caption)
+                HStack(alignment: .top, spacing: 12) {
+                    venue("Kalshi", match.kalshi, late: match.kalshiLate)
+                    venue("Polymarket", match.polymarket, late: match.polymarketLate)
+                }
+                FlowLayout(spacing: 8, runSpacing: 8) {
+                    StatusDot(match.phase.label, tone: match.phase.tone, pulsing: match.phase == .live, font: DS.Font.caption)
+                        .padding(.trailing, 4)
+                    if let edge = match.edge {
+                        TennisChip(edge.text, label: "Edge vs Kalshi", tone: edge.tone)
+                    }
+                    if betPlaced {
+                        TennisChip("Bet placed")
+                    }
+                    if showsGrade {
+                        grade
+                    }
                 }
             }
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
+    }
+
+    /// A venue's price for the pick, as a probability.
+    private func venue(_ name: String, _ value: String, late: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(name)
+                .font(DS.Font.caption)
+                .foregroundStyle(DS.Text.muted)
+            Text(value)
+                .font(DS.Font.smallMedium)
+                .foregroundStyle(DS.Text.label)
+                .monospacedDigit()
+            if late {
+                Text("Listed after the forecast")
+                    .font(DS.Font.caption)
+                    .foregroundStyle(DS.Text.faint)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Correct and Wrong as green and red chips; pending and provisional
+    /// grades as a quiet dot and word.
+    @ViewBuilder
+    private var grade: some View {
+        switch match.grade.tone {
+        case .positive: TennisChip(match.grade.text, tone: .gain)
+        case .error: TennisChip(match.grade.text, tone: .loss)
+        default: StatusDot(match.grade.text, tone: match.grade.tone, font: DS.Font.caption)
+        }
     }
 }
 
 // MARK: - Model quality
 
-private struct TennisQualitySections: View {
+struct TennisQualitySections: View {
     let quality: TennisQualityDisplay
 
     var body: some View {
         let q = quality
         DSSection("Winners picked", subtitle: "Forecasts made six hours before the start") {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(q.winners)
-                    .font(DS.Font.figureLarge)
-                    .foregroundStyle(DS.Text.primary)
-                    .monospacedDigit()
-                Text("Likely range \(q.range)")
-                    .font(DS.Font.caption)
-                    .foregroundStyle(DS.Text.muted)
-                    .monospacedDigit()
-                    .padding(.top, 8)
-                Text(q.sample)
-                    .font(DS.Font.caption)
-                    .foregroundStyle(DS.Text.muted)
-                    .monospacedDigit()
-                    .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(q.winners)
+                        .dsValueHero()
+                        .foregroundStyle(DS.Text.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                    Text("Likely range \(q.range)")
+                        .font(DS.Font.body)
+                        .foregroundStyle(DS.Text.secondary)
+                        .monospacedDigit()
+                        .padding(.top, 8)
+                    Text(q.sample)
+                        .font(DS.Font.caption)
+                        .foregroundStyle(DS.Text.muted)
+                        .monospacedDigit()
+                        .padding(.top, 4)
+                }
+                .accessibilityElement(children: .combine)
+                StatGrid(columns: 2, verticalSpacing: 16) {
+                    StatCell(label: "Model vs higher-ranked player", value: q.vsRanking.text, valueColor: q.vsRanking.tone.color)
+                    StatCell(label: "Model vs higher-rated player", value: q.vsRating.text, valueColor: q.vsRating.tone.color)
+                }
+                .statValueStyle(.figure)
             }
-            .padding(.vertical, 8)
-            .accessibilityElement(children: .combine)
+            .padding(.vertical, 12)
         }
 
         DSSection("Simple rules on the same matches", rowMinHeight: 44) {
-            ForEach(q.baselines, id: \.label) { DSKeyValueRow($0.label, $0.value) }
+            TennisTableRow(title: "Rule", cells: [TennisTableCell("Picked right")], isHeader: true)
+            ForEach(q.baselines, id: \.label) { baseline in
+                TennisTableRow(title: baseline.label, cells: [TennisTableCell(baseline.value)])
+            }
+            TennisTableRow(title: "The model", cells: [TennisTableCell(q.winners)])
         }
 
         DSSection("Probability error", footer: "Lower is better; a coin flip scores 0.250 and 0.693") {
@@ -372,31 +456,97 @@ private struct TennisQualitySections: View {
             ForEach(q.skipReasons, id: \.label) { DSKeyValueRow($0.label, $0.value) }
         }
 
-        DSSection("Does stated confidence match results?", subtitle: "A well-calibrated model wins about as often as it says it will") {
+        DSSection("Does stated confidence match results?", subtitle: "A well-calibrated model wins about as often as it says it will", rowMinHeight: 44) {
             if q.bands.isEmpty {
                 EmptyState(title: "No graded matches yet")
             } else {
+                TennisTableRow(
+                    title: "Confidence",
+                    cells: [TennisTableCell("Matches"), TennisTableCell("Stated"), TennisTableCell("Actual")],
+                    isHeader: true
+                )
                 ForEach(q.bands, id: \.band) { band in
-                    EntityRow(band.band, subtitle: band.matches) {
-                        EntityRowValue("Actual \(band.actual)", detail: "Stated \(band.stated)")
-                    }
-                    .accessibilityElement(children: .combine)
+                    TennisTableRow(
+                        title: band.band,
+                        cells: [TennisTableCell(band.n), TennisTableCell(band.stated), TennisTableCell(band.actual)]
+                    )
                 }
             }
         }
 
-        DSSection("Against market prices", subtitle: "At the time of each forecast. Each market is compared only on matches where it had a usable price") {
+        DSSection("Against market prices", subtitle: "At the time of each forecast. Each market is compared only on matches where it had a usable price", rowMinHeight: 44) {
             if q.venues.isEmpty {
                 EmptyState(title: "No market prices yet")
             } else {
+                TennisTableRow(
+                    title: "Market",
+                    cells: [TennisTableCell("Model"), TennisTableCell("Market"), TennisTableCell("Lead")],
+                    isHeader: true
+                )
                 ForEach(q.venues, id: \.venue) { venue in
-                    EntityRow(venue.venue, subtitle: [venue.matched, venue.note].compactMap { $0 }.joined(separator: " · "), subtitleLineLimit: 2) {
-                        EntityRowValue("Model \(venue.model)", detail: "Market \(venue.market)")
-                    }
-                    .accessibilityElement(children: .combine)
+                    TennisTableRow(
+                        title: venue.venue,
+                        subtitle: [venue.matched, venue.note].compactMap { $0 }.joined(separator: " · "),
+                        cells: [
+                            TennisTableCell(venue.model),
+                            TennisTableCell(venue.market),
+                            TennisTableCell(venue.gap?.text ?? TennisFormat.dash, color: (venue.gap?.tone ?? .flat).color),
+                        ]
+                    )
                 }
             }
         }
+    }
+}
+
+/// One cell of a `TennisTableRow`, right-aligned.
+private struct TennisTableCell {
+    let text: String
+    var color: Color = DS.Text.primary
+
+    init(_ text: String, color: Color = DS.Text.primary) {
+        self.text = text
+        self.color = color
+    }
+}
+
+/// A table row in a card (`ui-th` / `ui-row`): a label on the left, then
+/// right-aligned figures in equal columns. The header row is 12 pt zinc-500.
+private struct TennisTableRow: View {
+    let title: String
+    var subtitle: String?
+    let cells: [TennisTableCell]
+    var isHeader = false
+
+    @ScaledMetric(relativeTo: .body) private var column: CGFloat = 64
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(isHeader ? DS.Font.caption : DS.Font.body)
+                    .foregroundStyle(isHeader ? DS.Text.muted : DS.Text.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(DS.Font.caption)
+                        .foregroundStyle(DS.Text.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
+                Text(cell.text)
+                    .font(isHeader ? DS.Font.caption : DS.Font.body)
+                    .foregroundStyle(isHeader ? DS.Text.muted : cell.color)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(width: min(column, 96), alignment: .trailing)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isHeader ? .isHeader : [])
     }
 }
 

@@ -34,6 +34,11 @@ nonisolated struct TennisSnapshot: Sendable {
     /// Bets: the picked instance's bets and skips (the first instance's
     /// when none is picked, or the picked one is gone).
     var book: TennisInstanceBook?
+    /// Bets: that instance's value over time and its demo account.
+    var extras: TennisInstanceExtras?
+    /// Upcoming and Results: the matches that instance bet on. Nil when
+    /// there is no instance or its bets could not be read.
+    var betMarks: TennisBetMarks?
 }
 
 nonisolated enum TennisContent: Sendable {
@@ -53,13 +58,13 @@ nonisolated enum TennisContent: Sendable {
 }
 
 /// The Tennis screen: /tennis/health, then the selected view's data and the
-/// tennis instances listed above every view, refreshed every 60 s (paused in
-/// the background) like Token usage. The forecast views only read; the
+/// tennis instances listed above every view, refreshed every 30 s (paused in
+/// the background) so open bets track the live price. The forecast views only read; the
 /// instances, which bet with paper money, can be started, stopped and
 /// deleted, and Bets shows the picked one's bets.
 @Observable
 final class TennisModel {
-    static let interval: Duration = .seconds(60)
+    static let interval: Duration = .seconds(30)
 
     private(set) var tab: TennisTab = .upcoming
     private(set) var tour: TennisTour = .both
@@ -75,7 +80,7 @@ final class TennisModel {
         self.repository = repository
     }
 
-    /// The first fetch, then the 60 s poller.
+    /// The first fetch, then the 30 s poller.
     func poll(lifecycle: AppLifecycle?, sleep: @escaping PollingSleep = realPollingSleep) async {
         await refreshNow()
         await PollingLoop(interval: { Self.interval }, sleep: sleep) { [weak self] in
@@ -140,7 +145,8 @@ final class TennisModel {
 
     /// Health first: a server with the switch off answers 404 there, and
     /// nothing else is asked of it. The instances load beside every view;
-    /// Bets then reads the picked instance's book.
+    /// Bets then reads the picked instance's book with its value history
+    /// and demo account, and the forecast views read its bets to mark them.
     static func fetch(_ repo: TennisRepository, tab: TennisTab, tour: TennisTour, instance: String? = nil) async throws -> TennisContent {
         guard let health = try await repo.health() else { return .switchedOff }
         var snapshot = TennisSnapshot(health: health, tab: tab, tour: tour, instance: instance)
@@ -157,11 +163,35 @@ final class TennisModel {
         case .failure(let error): snapshot.tradingError = TennisTradingFormat.errorText(error)
         }
         // A pick that is gone falls back to the first instance, as on the web.
-        if tab == .trading, let instances = snapshot.trading?.instances,
-           let id = instances.first(where: { $0.id == instance })?.id ?? instances.first?.id {
-            snapshot.book = try await repo.trading.book(id)
+        let instances = snapshot.trading?.instances ?? []
+        guard let picked = instances.first(where: { $0.id == instance }) ?? instances.first else {
+            return .on(snapshot)
+        }
+        switch tab {
+        case .trading:
+            async let book = repo.trading.book(picked.id)
+            async let extras = repo.trading.extras(picked.id, account: picked.account?.id)
+            snapshot.book = try await book
+            snapshot.extras = try await extras
+        case .upcoming, .results:
+            snapshot.betMarks = try await betMarks(repo.trading, picked)
+        case .quality:
+            break
         }
         return .on(snapshot)
+    }
+
+    /// The matches `instance` bet on. One with no bets is not asked; a book
+    /// that fails marks nothing (the forecasts do not need it).
+    private static func betMarks(_ trading: TennisTradingRepository, _ instance: TennisTradingInstance) async throws -> TennisBetMarks? {
+        guard instance.summary.bets > 0 else { return TennisBetMarks(instance: instance.name, fixtureKeys: []) }
+        do {
+            return TennisBetMarks(instance: instance.name, fixtureKeys: try await trading.book(instance.id).betFixtureKeys)
+        } catch where error.isCancellationOrTaskCancelled {
+            throw error
+        } catch {
+            return nil
+        }
     }
 
     /// The instances, or why they failed: the forecasts do not need them,
