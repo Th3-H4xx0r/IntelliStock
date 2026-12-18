@@ -83,6 +83,40 @@ def test_trades_returns_the_book_newest_first(api):
     assert client.get("/tennis/instances/eq/trades").status_code == 404
 
 
+def _open_bet(client, store):
+    client.post("/tennis/instances", json={"name": "A"})
+    store.insert("TennisTrades", {"id": "trade:t1:f1", "instance_id": "t1", "action": "buy", "status": "open", "side": "b",
+                                  "p": 0.78, "edge": 0.1, "contracts": 89, "price_cents": 57, "stake_cents": 5073,
+                                  "fee_cents": 153, "fixture_key": "k", "decided_at": "2026-12-18T06:33:00Z"})
+    repo = Repository(store)
+    repo.upsert_fixture({"id": "k", "tour": "atp", "scheduled_start": "2026-12-18T09:00:00Z", "status": "open",
+                         "state": "live", "listings": {}}, NOW)
+    for venue, mid, at in (("kalshi", 0.45, "2026-12-18T07:00:00Z"), ("polymarket", 0.2, "2026-12-18T07:05:00Z")):
+        repo.add_quote({"fixture_key": "k", "venue": venue, "observed_at": at, "mid_a": mid, "valid": True, "flags": []})
+
+
+def test_an_open_bet_carries_its_live_price_and_what_it_is_worth(api):
+    client, store = api
+    _open_bet(client, store)
+    body = client.get("/tennis/instances/t1/trades").json()
+    bet = body["trades"][0]
+    assert (bet["mark_cents"], bet["value_cents"], bet["unrealized_cents"]) == (55.0, 4895, 4895 - 5073 - 153)
+    assert bet["to_win_cents"] == 3674 and bet["state"] == "live" and bet["mark_at"] == "2026-12-18T07:00:00Z"
+    assert body["summary"]["unrealized_cents"] == -331 and body["summary"]["marked_equity_cents"] == 100_000 - 331
+    assert client.get("/tennis/instances").json()["instances"][0]["summary"]["marked_equity_cents"] == 100_000 - 331
+
+
+def test_equity_is_the_value_of_the_book_over_time(api):
+    client, store = api
+    _open_bet(client, store)
+    body = client.get("/tennis/instances/t1/equity").json()
+    assert body["start_cents"] == 100_000
+    assert body["points"] == [{"t": "2026-12-18T06:33:00Z", "equity_cents": 99_847},
+                              {"t": "2026-12-18T07:00:00Z", "equity_cents": 99_669},
+                              {"t": NOW, "equity_cents": 99_669}]
+    assert client.get("/tennis/instances/eq/equity").status_code == 404
+
+
 def test_the_book_table_is_made_before_it_is_read(store):
     made = []
     app = FastAPI()

@@ -142,3 +142,61 @@ def test_odd_settings_do_not_crash():
     assert strategy.normalize({"tours": 5})["tours"] == ["atp", "wta"]
     assert strategy.normalize({"tours": "wta"})["tours"] == ["wta"]
     assert strategy.normalize("nonsense") == strategy.normalize({})
+
+
+# live value of a bet --------------------------------------------------------------------------------
+BET = {"id": "t1", "action": "buy", "status": "open", "side": "b", "p": 0.78, "contracts": 89, "price_cents": 57,
+       "stake_cents": 5073, "fee_cents": 153, "fixture_key": "k", "decided_at": "2026-12-18T06:33:00Z"}
+
+
+def test_a_bet_is_marked_at_the_live_price_of_the_side_it_backed():
+    live = book.mark(BET, {"mid_a": 0.455, "observed_at": "2026-12-18T07:00:00Z", "valid": True})
+    assert live == {"mark_cents": 54.5, "mark_at": "2026-12-18T07:00:00Z", "value_cents": 4850,
+                    "unrealized_cents": 4850 - 5073 - 153, "to_win_cents": 8900 - 5073 - 153}
+    backed_a = book.mark({**BET, "side": "a"}, {"mid_a": 0.455, "observed_at": "x", "valid": True})
+    assert backed_a["mark_cents"] == 45.5
+
+
+def test_a_bet_with_no_price_yet_has_no_mark_but_still_says_what_it_can_win():
+    assert book.mark(BET, None) == {"mark_cents": None, "mark_at": None, "value_cents": None,
+                                    "unrealized_cents": None, "to_win_cents": 3674}
+
+
+def test_summary_adds_what_the_open_bets_are_worth_now():
+    trades = [
+        {"action": "buy", "status": "settled", "stake_cents": 4980, "fee_cents": 140, "pnl_cents": 3180, "won": True, "edge": 0.06},
+        {**BET, "edge": 0.10, "unrealized_cents": -376},
+        {"action": "buy", "status": "open", "stake_cents": 1000, "fee_cents": 30, "edge": 0.05, "p": 0.5, "contracts": 20},
+        {"action": "skip", "status": "skipped", "edge": 0.9},
+    ]
+    s = book.summary(trades, 100_000)
+    assert s["unrealized_cents"] == -376 and s["marked_equity_cents"] == 100_000 + 3180 - 376
+    assert s["equity_cents"] == 103_180                                    # what stakes are sized from is unchanged
+    assert s["win_rate"] == 1.0 and s["avg_edge"] == pytest.approx(0.07)
+    assert s["expected_cents"] == round(0.78 * 8900 - 5073 - 153) + round(0.5 * 2000 - 1000 - 30)
+    assert book.summary([], 100_000)["win_rate"] is None and book.summary([], 100_000)["avg_edge"] is None
+
+
+def test_the_value_curve_follows_the_price_and_then_the_result():
+    won = {**BET, "status": "settled", "settled_at": "2026-12-18T11:00:00Z", "pnl_cents": 3674, "won": True}
+    quotes = {"k": [{"venue": "kalshi", "valid": True, "mid_a": 0.45, "observed_at": "2026-12-18T07:00:00Z"},
+                    {"venue": "polymarket", "valid": True, "mid_a": 0.10, "observed_at": "2026-12-18T07:30:00Z"},
+                    {"venue": "kalshi", "valid": False, "mid_a": 0.90, "observed_at": "2026-12-18T08:00:00Z"},
+                    {"venue": "kalshi", "valid": True, "mid_a": 0.30, "observed_at": "2026-12-18T09:00:00Z"},
+                    {"venue": "kalshi", "valid": True, "mid_a": 0.99, "observed_at": "2026-12-18T12:00:00Z"}]}
+    points = book.curve([won, {"action": "skip", "decided_at": "2026-12-18T06:00:00Z"}], quotes, 100_000, "2026-12-18T13:00:00Z")
+    assert points == [
+        {"t": "2026-12-18T06:33:00Z", "equity_cents": 100_000 - 153},              # placed: only the fee is gone
+        {"t": "2026-12-18T07:00:00Z", "equity_cents": 100_000 + 89 * 55 - 5073 - 153},
+        {"t": "2026-12-18T09:00:00Z", "equity_cents": 100_000 + 89 * 70 - 5073 - 153},
+        {"t": "2026-12-18T11:00:00Z", "equity_cents": 103_674},                    # settled
+        {"t": "2026-12-18T13:00:00Z", "equity_cents": 103_674},                    # now
+    ]
+    assert book.curve([], {}, 100_000, "2026-12-18T13:00:00Z") == [{"t": "2026-12-18T13:00:00Z", "equity_cents": 100_000}]
+
+
+def test_a_long_curve_is_thinned_but_keeps_its_ends():
+    quotes = {"k": [{"venue": "kalshi", "valid": True, "mid_a": 0.45, "observed_at": f"2026-12-18T07:{m:02d}:{s:02d}Z"}
+                    for m in range(60) for s in range(0, 60, 2)]}
+    points = book.curve([BET], quotes, 100_000, "2026-12-18T13:00:00Z", limit=100)
+    assert len(points) <= 100 and points[0]["t"] == BET["decided_at"] and points[-1]["t"] == "2026-12-18T13:00:00Z"
