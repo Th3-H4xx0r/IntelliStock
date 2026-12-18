@@ -1227,6 +1227,7 @@ def action_edit_instance(
     stocks=None,
     initial_value=None,
     clean_room_mode=None,
+    market_data_stream=None,
 ):
     if not instance_id or not str(instance_id).strip():
         raise ValueError("Instance ID required")
@@ -1290,6 +1291,10 @@ def action_edit_instance(
 
     if clean_room_mode is not None:
         updates["clean_room_mode"] = bool(clean_room_mode)
+
+    # broker.py reads this at live boot (_market_data_stream_enabled).
+    if market_data_stream is not None:
+        updates["market_data_stream"] = bool(market_data_stream)
 
     if not updates:
         raise ValueError("No editable fields provided")

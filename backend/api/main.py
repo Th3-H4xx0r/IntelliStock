@@ -663,6 +663,9 @@ class EditInstanceBody(BaseModel):
     # a negative baseline inverts the circuit it protects.
     initial_value: Optional[float] = Field(None, gt=0)
     clean_room_mode: Optional[bool] = None
+    # False keeps a live Alpaca instance off its login's one market-data
+    # websocket (read at live boot, so it applies from the next start).
+    market_data_stream: Optional[bool] = None
 
     _check_stocks = field_validator("stocks", mode="before")(_validated_stocks)
 
@@ -2841,6 +2844,7 @@ def api_edit_instance(instance_id: str, body: EditInstanceBody, conn=Depends(con
         stocks=body.stocks,
         initial_value=body.initial_value,
         clean_room_mode=body.clean_room_mode,
+        market_data_stream=body.market_data_stream,
     )
 
 
