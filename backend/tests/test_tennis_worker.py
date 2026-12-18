@@ -1,0 +1,197 @@
+"""The worker cycle, driven with fake feeds, a fake clock and the in-memory store."""
+from datetime import date
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tennis import aliases, data, forward, train, worker
+from tennis.history import FEATURES
+from tennis.identity import Directory, Player
+from tennis.providers import Listing, ProviderError
+from tennis.repository import Repository
+from tennis.tournaments import Table
+
+MON = date(2026, 12, 14).toordinal()
+KEY = f"atp|1|2|{MON}"
+T_LISTED, T_EARLY, T_DUE, T_AFTER = ("2026-12-15T12:00:00Z", "2026-12-17T08:00:00Z",
+                                     "2026-12-17T09:05:00Z", "2026-12-17T18:00:00Z")
+
+
+def history(tour="atp"):
+    players = [Player(1, tour, "Alan Able", 727000, MON - 30), Player(2, tour, "Bob Baker", 728000, MON - 30)]
+    return data.History(tour=tour, days=[], a=[], b=[], surface=[], labels=[], totals=[], dob={},
+                        directory=Directory(players), table=Table([(tour, "Doha", "Hard", "250", "main", 20260216)]),
+                        incomplete=set(), results={}, fingerprint="fp")
+
+
+def listing(now, **over):
+    base = dict(venue="polymarket", event_key="e1", tour="atp", names=("Bob Baker", "Alan Able"),
+                competition="Doha", start="2026-12-17T15:00:00Z", state="open", best_of=None, round=None,
+                contracts=("t0", "t1"), bid=0.40, ask=0.44, last=0.42, winner=None, void=False, observed_at=now)
+    base.update(over)
+    return Listing(**base)
+
+
+class Feeds:
+    def __init__(self):
+        self.rank = {"atp": ("2026-12-01", [("e1", "Alan Able", 5), ("e2", "Bob Baker", 40)]), "wta": ("2026-12-01", [])}
+        self.pm, self.kalshi, self.fail, self.tracked = {}, {}, set(), []
+        self.venues = {"polymarket": self._read("polymarket", self.pm), "kalshi": self._read("kalshi", self.kalshi)}
+
+    def rankings(self, tour):
+        if "espn" in self.fail:
+            raise ProviderError("espn down")
+        return self.rank[tour]
+
+    def _read(self, venue, source):
+        def read(tour, now, tracked):
+            if venue in self.fail:
+                raise ProviderError(f"{venue} down")
+            self.tracked.append((venue, tour, list(tracked)))
+            return [l for l in source.get(now, []) if l.tour == tour]
+        return read
+
+
+def artifact():
+    tours = {t: {"weights": [0.2] + [0.0] * 17, "rank_weight": 0.3, "trained_on": 10,
+                 "latest_training_day": "2025-12-01"} for t in ("atp", "wta")}
+    return train.seal({"id": "ref18-2026", "kind": "reference", "features": list(FEATURES), "lag": 28,
+                       "cutoff": "2026-01-01", "tours": tours, "manifest_sha256": "m", "status": "candidate"})
+
+
+@pytest.fixture
+def world(store):
+    repo, feeds = Repository(store), Feeds()
+    repo.save_model(artifact())
+    repo.set_champion("ref18-2026", T_LISTED)
+    histories = {"atp": history("atp"), "wta": history("wta")}
+    for now in (T_LISTED, T_EARLY, T_DUE):
+        feeds.pm[now] = [listing(now)]
+        feeds.kalshi[now] = [listing(now, venue="kalshi", event_key="K1", names=("Alan Able", "Bob Baker"),
+                                     bid=0.57, ask=0.59, start="2026-12-17T15:00:00Z")]
+    run = lambda now, enabled=True: worker.cycle(repo, feeds, histories, now, enabled)     # noqa: E731
+    return repo, feeds, run, histories
+
+
+def test_capture_runs_with_forecasting_off(world):
+    repo, feeds, run, histories = world
+    for now in (T_LISTED, T_DUE):
+        summary = run(now, enabled=False)
+    assert repo.fixture(KEY)["listings"].keys() == {"polymarket", "kalshi"}
+    assert len(repo.observations("espn")) == 1                     # kept once; the empty WTA page is not stored
+    assert [q["venue"] for q in repo.quotes(KEY)] == ["kalshi", "polymarket"]      # only inside 7 h of the start
+    assert repo.forecast(f"forward:{KEY}:primary") is None and summary["forecasts"] == 0
+    assert repo.health()["forecasts_enabled"] is False and repo.health()["last_cycle"] == T_DUE
+
+
+def test_one_forecast_at_the_cutoff_and_never_a_second(world):
+    repo, feeds, run, histories = world
+    run(T_LISTED)
+    assert run(T_EARLY)["forecasts"] == 0                           # seven hours out: wait
+    assert run(T_DUE)["forecasts"] == 1
+    first = repo.forecast(f"forward:{KEY}:primary")
+    assert first["cohort"] == "h6" and first["issued_at"] == T_DUE and first["model_id"] == "ref18-2026"
+    assert first["rank_day"] == "2026-12-01"
+    feeds.rank["atp"] = ("2026-12-02", [("e1", "Alan Able", 90), ("e2", "Bob Baker", 1)])
+    assert run(T_DUE)["forecasts"] == 0                             # same instant, again
+    feeds.pm["2026-12-17T09:20:00Z"] = [listing("2026-12-17T09:20:00Z", start="2026-12-17T16:00:00Z")]
+    feeds.kalshi["2026-12-17T09:20:00Z"] = [listing("2026-12-17T09:20:00Z", venue="kalshi", event_key="K1",
+                                                    names=("Alan Able", "Bob Baker"), start="2026-12-17T16:00:00Z")]
+    assert run("2026-12-17T09:20:00Z")["forecasts"] == 0            # start moved: forecast stands
+    assert repo.forecast(f"forward:{KEY}:primary") == first
+    assert repo.fixture(KEY)["history"][-1]["was"] == {"scheduled_start": "2026-12-17T15:00:00Z"}
+
+
+def test_a_match_seen_only_after_it_started_is_a_recorded_skip(world):
+    repo, feeds, run, histories = world
+    feeds.pm[T_AFTER] = [listing(T_AFTER, state="live")]
+    run(T_AFTER)
+    assert repo.forecast(f"forward:{KEY}:primary") is None
+    assert repo.forecast(f"forward:{KEY}:skip:started")["status"] == "skipped"
+
+
+def test_resolution_grades_provisionally_then_the_record_confirms(world):
+    repo, feeds, run, histories = world
+    run(T_LISTED); run(T_DUE)
+    feeds.pm[T_AFTER] = [listing(T_AFTER, state="closed", winner=1, bid=None, ask=None)]     # Alan (A) won
+    summary = run(T_AFTER)
+    grade = repo.latest_grade(f"forward:{KEY}:primary")
+    assert summary["grades"] == 1 and grade["correct"] is True and grade["final"] is False
+    assert run("2026-12-17T18:05:00Z")["grades"] == 0               # nothing new: no new revision
+    histories["atp"].results[frozenset((1, 2))] = [{"day": MON, "winner": 2, "score": "6-4 6-4", "best_of": 3}]
+    assert run("2026-12-20T00:00:00Z")["grades"] == 1
+    final = repo.latest_grade(f"forward:{KEY}:primary")
+    assert final["final"] is True and final["correct"] is False and final["revision"] == 2
+    assert [o["source"] for o in repo.outcomes(KEY)] == ["polymarket", "tml"]
+    assert repo.fixture(KEY)["status"] == "closed"
+
+
+def test_resolved_fixtures_are_refetched_by_key_until_closed(world):
+    repo, feeds, run, histories = world
+    run(T_LISTED)
+    feeds.tracked.clear()
+    run(T_EARLY)
+    assert ("polymarket", "atp", ["e1"]) in feeds.tracked and ("kalshi", "atp", ["K1"]) in feeds.tracked
+
+
+def test_one_provider_failing_does_not_stop_the_others(world):
+    repo, feeds, run, histories = world
+    feeds.fail.update({"kalshi", "espn"})
+    run(T_LISTED)
+    assert set(repo.fixture(KEY)["listings"]) == {"polymarket"}
+    health = repo.health()
+    assert health["providers"]["kalshi:atp"]["ok"] is False and "down" in health["providers"]["kalshi:atp"]["error"]
+    assert health["providers"]["polymarket:atp"]["ok"] is True and health["providers"]["espn:atp"]["ok"] is False
+
+
+def test_unresolved_names_are_quarantined_once_and_an_approval_fixes_them(world):
+    repo, feeds, run, histories = world
+    feeds.pm[T_LISTED] = [listing(T_LISTED, names=("Bobby Baker", "Alan Able"))]
+    feeds.kalshi[T_LISTED] = []
+    run(T_LISTED)
+    assert repo.fixture(KEY) is None
+    held = repo.alias("polymarket", "atp", "bobby baker")
+    assert held["status"] == "quarantined" and held["reason"] == "identity_unknown"
+    aliases.approve(repo, "polymarket", "atp", "Bobby Baker", 2, T_LISTED)
+    run(T_LISTED)
+    assert repo.fixture(KEY)["b"] == 2
+    assert repo.alias("polymarket", "atp", "bobby baker")["status"] == "approved"      # not re-quarantined
+
+
+def test_missing_history_for_a_tour_is_reported_not_fatal(store):
+    repo, feeds = Repository(store), Feeds()
+    feeds.pm[T_LISTED] = [listing(T_LISTED)]
+    summary = worker.cycle(repo, feeds, {"atp": None, "wta": None}, T_LISTED, True)
+    assert summary["fixtures"] == 0 and repo.health()["data"]["atp"] == "missing"
+
+
+def test_a_worker_without_the_lease_does_nothing(world, monkeypatch):
+    repo, feeds, run, histories = world
+    assert repo.acquire_lease("other", 1000.0, 600)
+    ran = worker.run_once(repo, feeds, {"atp": history(), "wta": history("wta")}, T_LISTED, True,
+                          owner="me", clock=1001.0, ttl=600)
+    assert ran is None and repo.fixture(KEY) is None
+    ran = worker.run_once(repo, feeds, {"atp": history(), "wta": history("wta")}, T_LISTED, True,
+                          owner="other", clock=1002.0, ttl=600)
+    assert ran["fixtures"] == 1
+
+
+def test_switches_default_off(monkeypatch):
+    monkeypatch.delenv("TENNIS_WORKER_ENABLED", raising=False)
+    monkeypatch.delenv("TENNIS_FORECASTS_ENABLED", raising=False)
+    assert worker.enabled("TENNIS_WORKER_ENABLED") is False and worker.enabled("TENNIS_FORECASTS_ENABLED") is False
+    monkeypatch.setenv("TENNIS_WORKER_ENABLED", "1")
+    assert worker.enabled("TENNIS_WORKER_ENABLED") is True
+
+
+def test_compose_service_is_off_by_default_and_has_no_trading_reach():
+    compose = yaml.safe_load((Path(__file__).parents[2] / "docker-compose.yml").read_text())
+    service = compose["services"]["tennis-worker"]
+    env = dict(item.split("=", 1) for item in service["environment"])
+    assert env["TENNIS_WORKER_ENABLED"] == "${TENNIS_WORKER_ENABLED:-0}"
+    assert env["TENNIS_FORECASTS_ENABLED"] == "${TENNIS_FORECASTS_ENABLED:-0}"
+    assert env["POSTGRES_HOST"] == "postgres" and "postgres" in service["depends_on"]
+    assert service["command"] == ["python", "-m", "tennis.worker"]
+    assert not any("docker.sock" in str(v) for v in service.get("volumes", []))
+    assert "ports" not in service and "env_file" not in service       # no broker or venue credentials
