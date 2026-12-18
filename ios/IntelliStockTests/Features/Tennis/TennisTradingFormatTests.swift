@@ -168,7 +168,7 @@ struct TennisTradingFormatTests {
 
     @Test func theDecisionTimeIsTheUtcStampInLocalTime() {
         let row = TennisTradeRow(trade([:]))
-        #expect(row.decided == fmtDateTime("2026-12-20T04:10:00Z"))
+        #expect(row.decided == TennisFormat.when("2026-12-20T04:10:00Z"))
     }
 
     @Test(arguments: [

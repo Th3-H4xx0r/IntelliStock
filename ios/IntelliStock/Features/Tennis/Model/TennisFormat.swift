@@ -31,6 +31,30 @@ nonisolated enum TennisFormat {
         "void": "market voided",
     ]
 
+    /// A match time in the phone's timezone with the zone named: `Dec 17, 2026, 10:05 PM CST`.
+    static func when(_ value: (any DartDateInput)?, in zone: TimeZone = .autoupdatingCurrent) -> String {
+        guard let date = parseDateTime(value) else { return dash }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = zone
+        f.dateFormat = "MMM d, yyyy, h:mm a"
+        let name = zone.abbreviation(for: date).map { " \($0)" } ?? ""
+        return f.string(from: date) + name
+    }
+
+    /// What a match is doing now, or nil when it simply has not started.
+    static func status(state: String?, start: (any DartDateInput)?, now: Date = Date()) -> String? {
+        switch state {
+        case "live": return "Live now"
+        case "closed": return "Finished"
+        case "open":
+            guard let date = parseDateTime(start), date <= now else { return nil }
+            return "Start time passed"
+        default: return nil
+        }
+    }
+
     /// `0.675` → `67.5%`; null → an em dash.
     static func pct(_ value: Double?, digits: Int = 1) -> String {
         guard let value, value.isFinite else { return dash }
@@ -138,7 +162,8 @@ nonisolated struct TennisMatchDisplay: Equatable, Sendable {
         let dash = TennisFormat.dash
         title = "\(f.aName) v \(f.bName)"
         subtitle = "\(f.tournament ?? dash) · \(f.surface ?? dash)"
-        start = f.scheduledStart.map { fmtDateTime($0) } ?? dash
+        let status = TennisFormat.status(state: f.state, start: f.scheduledStart).map { " · \($0)" } ?? ""
+        start = (f.scheduledStart.map { TennisFormat.when($0) } ?? dash) + status
         grade = TennisGradeLabel(f.grade)
         if f.isSkipped {
             skipNote = TennisFormat.skipNote(f.reason)

@@ -116,7 +116,17 @@ struct TennisFormatTests {
 
     @Test func theStartIsTheUtcStampInLocalTime() {
         let d = TennisMatchDisplay(row([:]))
-        #expect(d.start == fmtDateTime(Date(timeIntervalSince1970: 1794855600)))
+        let at = Date(timeIntervalSince1970: 1794855600)
+        #expect(d.start == "\(fmtDateTime(at)) \(TimeZone.autoupdatingCurrent.abbreviation(for: at) ?? "")")
+        #expect(TennisFormat.when(at, in: TimeZone(identifier: "America/Chicago")!).hasSuffix(" CST"))
+        #expect(TennisFormat.when(Date(timeIntervalSince1970: 1782930600), in: TimeZone(identifier: "America/New_York")!).hasSuffix(" EDT"))
+        let before = at.addingTimeInterval(-3600), after = at.addingTimeInterval(3600)
+        #expect(TennisFormat.status(state: "live", start: at, now: after) == "Live now")
+        #expect(TennisFormat.status(state: "closed", start: at, now: after) == "Finished")
+        #expect(TennisFormat.status(state: "open", start: at, now: after) == "Start time passed")
+        #expect(TennisFormat.status(state: "open", start: at, now: before) == nil)
+        #expect(TennisFormat.status(state: nil, start: at, now: after) == nil)
+        #expect(TennisMatchDisplay(row(["state": "live"])).start.hasSuffix(" · Live now"))
         #expect(TennisMatchDisplay(row(["scheduled_start": .null])).start == "—")
     }
 

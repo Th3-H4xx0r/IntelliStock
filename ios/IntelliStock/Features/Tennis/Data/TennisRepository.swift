@@ -71,6 +71,8 @@ nonisolated struct TennisForecast: Hashable, Sendable, Identifiable {
     let bName: String
     /// UTC, `YYYY-MM-DDTHH:MM:SSZ`.
     let scheduledStart: String?
+    /// What the venue says the match is doing now: `open`, `live` or `closed`.
+    let state: String?
     let issuedAt: String?
     let cohort: String?
     /// `issued` or `skipped`.
@@ -98,6 +100,7 @@ nonisolated struct TennisForecast: Hashable, Sendable, Identifiable {
         aName = j["a_name"].stringOr("—")
         bName = j["b_name"].stringOr("—")
         scheduledStart = j["scheduled_start"].string
+        state = j["state"].string
         issuedAt = j["issued_at"].string
         cohort = j["cohort"].string
         status = j["status"].stringOr("")

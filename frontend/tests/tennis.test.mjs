@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import { whenLocal, matchStatus } from '../src/utils/tennis.js'
 import assert from 'node:assert/strict'
 import {
   FEATURE_LABELS, calibrationRows, cohortLabel, contributorLabel, forecastQuery, gradeLabel, healthState,
@@ -124,4 +125,23 @@ test('replayRows flatten a stored replay summary', () => {
   assert.deepEqual(rows.map((r) => r.group), ['All matches', 'ATP, main tour', 'Main tour, 2024 to 2025'])
   assert.deepEqual(rows[0], { group: 'All matches', n: '90', model: '67.0%', ranking: '64.0%', elo: '66.0%', brier: '0.210' })
   assert.deepEqual(replayRows(null), [])
+})
+
+test('whenLocal shows the viewer\'s local time and names the timezone', () => {
+  assert.equal(whenLocal('2026-12-18T04:05:00Z', 'America/Chicago'), 'Dec 17, 22:05 CST')
+  assert.equal(whenLocal('2026-07-01T18:30:00Z', 'America/New_York'), 'Jul 1, 14:30 EDT')
+  assert.equal(whenLocal(null), '—')
+  assert.match(whenLocal('2026-12-18T04:05:00Z'), /^Dec 1[78], \d\d:05 \S+$/)
+})
+
+test('matchStatus says what the match is doing now', () => {
+  const now = '2026-12-18T04:53:00Z'
+  assert.deepEqual(matchStatus('live', '2026-12-18T04:05:00Z', now), { label: 'Live now', dot: 'ui-dot-live', verb: 'started' })
+  assert.deepEqual(matchStatus('closed', '2026-12-18T01:00:00Z', now), { label: 'Finished', dot: 'ui-dot-off', verb: 'started' })
+  assert.deepEqual(matchStatus('open', '2026-12-18T04:05:00Z', now), { label: 'Start time passed', dot: 'ui-dot-warn', verb: 'was due' })
+  assert.deepEqual(matchStatus('open', '2026-12-18T09:00:00Z', now), { label: '', dot: '', verb: 'starts' })
+  assert.deepEqual(matchStatus(null, '2026-12-18T09:00:00Z', now), { label: '', dot: '', verb: 'starts' })
+  assert.deepEqual(matchStatus(null, '2026-12-10T09:00:00Z', now), { label: '', dot: '', verb: 'started' })
+  assert.equal(matchRow({ id: 'x', status: 'skipped', reason: 'started', a_name: 'A', b_name: 'B', state: 'live',
+    scheduled_start: '2026-12-18T04:05:00Z' }).state, 'live')
 })

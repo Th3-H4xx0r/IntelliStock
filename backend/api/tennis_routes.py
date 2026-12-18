@@ -120,7 +120,9 @@ def build_router(current_user_dependency: Callable, repo=None, clock: Callable =
         kept.sort(key=lambda r: (r["forecast"]["scheduled_start"], r["forecast"]["id"]),
                   reverse=(when == "results"))
         page = kept[offset:offset + limit]
-        return {"rows": [_brief(r) for r in page], "total": len(kept),
+        briefs = [{**_brief(r), "state": (store().fixture(r["forecast"]["fixture_key"]) or {}).get("state")}
+                  for r in page]        # open, live or closed: what the venue says the match is doing now
+        return {"rows": briefs, "total": len(kept),
                 "next_offset": offset + limit if offset + limit < len(kept) else None}
 
     @router.get("/tennis/forecasts/{forecast_id}", operation_id="tennis_forecast", openapi_extra=READ)

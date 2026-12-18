@@ -2,6 +2,7 @@
 // Tennis instances: each one bets on the forecasts by its own strategy, on paper.
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { getToken } from '../utils/auth.js'
+import { whenLocal } from '../utils/tennis.js'
 import { configToForm, demoAccounts, formToConfig, instanceRow, tradeRow } from '../utils/tennisTrading.js'
 
 const props = defineProps({ showBook: { type: Boolean, default: false } })
@@ -97,10 +98,7 @@ const trades = computed(() => (book.value?.trades || []).map(tradeRow))
 const selected = computed(() => instances.value.find((i) => i.id === selectedId.value) || null)
 const presetAbout = computed(() => presets.value.find((p) => p.id === form.preset)?.about || '')
 
-function when(iso) {
-  if (!iso) return '—'
-  return new Date(iso).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
-}
+const when = whenLocal
 
 onMounted(async () => { await loadSetup(); await load(); timer = setInterval(load, REFRESH_MS) })
 onUnmounted(() => clearInterval(timer))

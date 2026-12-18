@@ -5,7 +5,7 @@ import TennisInstances from '../components/TennisInstances.vue'
 import { getToken } from '../utils/auth.js'
 import {
   PAGE_SIZE, calibrationRows, cohortLabel, contributorLabel, forecastQuery, healthState, interval, matchRow,
-  metricsQuery, pct, replayRows, sampleNote, skipLabel, venueRows,
+  metricsQuery, pct, replayRows, sampleNote, matchStatus, skipLabel, venueRows, whenLocal,
 } from '../utils/tennis.js'
 
 const API_BASE = import.meta.env.DEV ? '/api' : (import.meta.env.VITE_API_URL || '/api')
@@ -83,10 +83,7 @@ const replay = computed(() => replayRows(run.value?.summary))
 const counts = computed(() => metrics.value?.counts || {})
 const skipReasons = computed(() => Object.entries(counts.value.skip_reasons || {}).map(([k, n]) => ({ label: skipLabel(k), n })))
 
-function when(iso) {
-  if (!iso) return '—'
-  return new Date(iso).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
-}
+const when = whenLocal
 
 watch(() => [filters.tour, filters.surface, filters.minConfidence, filters.cohort, filters.finalOnly, filters.dateFrom, filters.dateTo], applyFilters)
 
@@ -169,7 +166,10 @@ onUnmounted(() => {
           <tbody class="ui-rows">
             <tr v-for="r in rows" :key="r.id" class="ui-row cursor-pointer" @click="open(r.id)">
               <td class="px-4 py-3"><p class="text-slate-100">{{ r.title }}</p><p class="text-xs text-slate-500">{{ r.tour }} · {{ r.tournament }} · {{ r.surface }}</p></td>
-              <td class="px-4 py-3 text-slate-300 tabular-nums whitespace-nowrap">{{ when(r.start) }}</td>
+              <td class="px-4 py-3 text-slate-300 tabular-nums whitespace-nowrap">
+                <p>{{ when(r.start) }}</p>
+                <p v-if="matchStatus(r.state, r.start).label" class="mt-0.5 inline-flex items-center gap-1.5 text-xs text-slate-400"><span class="ui-dot" :class="matchStatus(r.state, r.start).dot"></span>{{ matchStatus(r.state, r.start).label }}</p>
+              </td>
               <td class="px-4 py-3 text-slate-100">{{ r.pick }}</td>
               <td class="px-4 py-3 text-right text-slate-100 tabular-nums">{{ r.confidence }}</td>
               <td class="px-4 py-3 text-right text-slate-400 tabular-nums">{{ r.ranking }}</td>
@@ -252,7 +252,7 @@ onUnmounted(() => {
           <div class="ui-modal-head"><h2 class="ui-section-title">{{ detail.forecast.a_name }} v {{ detail.forecast.b_name }}</h2>
             <button class="ui-icon-btn" aria-label="Close" @click="detail = null"><span class="material-symbols-outlined text-[18px]">close</span></button></div>
           <div class="ui-modal-body space-y-4 text-sm">
-            <p class="text-slate-400">{{ detail.forecast.tournament }} · {{ detail.forecast.surface }} · starts {{ when(detail.forecast.scheduled_start) }}</p>
+            <p class="text-slate-400">{{ detail.forecast.tournament }} · {{ detail.forecast.surface }} · {{ matchStatus(detail.fixture?.state, detail.forecast.scheduled_start).verb }} {{ when(detail.forecast.scheduled_start) }}<template v-if="matchStatus(detail.fixture?.state, detail.forecast.scheduled_start).label"> · {{ matchStatus(detail.fixture?.state, detail.forecast.scheduled_start).label }}</template></p>
             <template v-if="detail.forecast.status === 'issued'">
               <p class="text-slate-200 tabular-nums">{{ detail.forecast.a_name }} {{ pct(detail.forecast.p_a) }} · {{ detail.forecast.b_name }} {{ pct(1 - detail.forecast.p_a) }}</p>
               <p class="text-xs text-slate-500 tabular-nums">Made {{ when(detail.forecast.issued_at) }} · {{ cohortLabel(detail.forecast.cohort) }} · model {{ detail.forecast.model_id }} · ranking list of {{ detail.forecast.rank_day }}</p>
