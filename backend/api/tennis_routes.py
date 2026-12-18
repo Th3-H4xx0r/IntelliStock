@@ -104,12 +104,17 @@ def build_router(current_user_dependency: Callable, repo=None, clock: Callable =
         lo, hi = _window(now, date_from, date_to, back, ahead)
         rows = report.select(report.collect(store(), lo, hi), **filters)
         issued = {r["forecast"]["fixture_key"] for r in rows if r["forecast"].get("status") == "issued"}
-        seen, kept = set(), []
-        for r in rows:                      # one row per match: its forecast, else its first skip
+        latest = {}                         # a match's newest reason for having no forecast
+        for r in rows:
             f = r["forecast"]
-            if f.get("status") != "issued" and (f["fixture_key"] in issued or f["fixture_key"] in seen):
+            if f.get("status") != "issued" and (f.get("issued_at") or "", f["id"]) >= latest.get(f["fixture_key"], ("", "")):
+                latest[f["fixture_key"]] = (f.get("issued_at") or "", f["id"])
+        kept = []
+        for r in rows:                      # one row per match: its forecast, else its latest skip
+            f = r["forecast"]
+            if f.get("status") != "issued" and (f["fixture_key"] in issued
+                                                or latest[f["fixture_key"]][1] != f["id"]):
                 continue
-            seen.add(f["fixture_key"])
             if (f["scheduled_start"] >= now) == (when == "upcoming"):
                 kept.append(r)
         kept.sort(key=lambda r: (r["forecast"]["scheduled_start"], r["forecast"]["id"]),

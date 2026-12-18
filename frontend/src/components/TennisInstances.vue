@@ -4,6 +4,9 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { getToken } from '../utils/auth.js'
 import { configToForm, demoAccounts, formToConfig, instanceRow, tradeRow } from '../utils/tennisTrading.js'
 
+const props = defineProps({ showBook: { type: Boolean, default: false } })
+const emit = defineEmits(['open'])
+
 const API_BASE = import.meta.env.DEV ? '/api' : (import.meta.env.VITE_API_URL || '/api')
 const REFRESH_MS = 30_000
 
@@ -57,7 +60,7 @@ async function act(fn) {
   try { await fn(); await load() } catch (err) { error.value = err.message } finally { busy.value = false }
 }
 
-function pick(id) { selectedId.value = id; load() }
+function pick(id) { selectedId.value = id; emit('open'); load() }
 
 function openNew() {
   Object.assign(form, { name: '', preset: presets.value[0]?.id || '', brokerageId: '', rules: configToForm(defaults.value) })
@@ -113,7 +116,7 @@ onUnmounted(() => clearInterval(timer))
           <h2 id="tn-instances" class="ui-section-title">Instances</h2>
           <p class="ui-section-sub max-w-3xl">
             Each instance bets on the forecasts by its own strategy, with paper money at the real Kalshi price.
-            Run several side by side to compare them. Orders only ever go to Kalshi's demo exchange
+            Run several side by side to compare them. Select one to see its bets. Orders only ever go to Kalshi's demo exchange
           </p>
         </div>
         <button class="ui-btn" :disabled="!defaults" @click="openNew">
@@ -132,7 +135,7 @@ onUnmounted(() => clearInterval(timer))
             <th class="ui-th text-left">Bets</th><th class="ui-th"></th>
           </tr></thead>
           <tbody class="ui-rows">
-            <tr v-for="r in rows" :key="r.id" class="ui-row cursor-pointer" :class="r.id === selectedId ? 'bg-raised' : ''" @click="pick(r.id)">
+            <tr v-for="r in rows" :key="r.id" class="ui-row cursor-pointer" :class="r.id === selectedId ? 'bg-raised shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]' : ''" :aria-selected="r.id === selectedId" @click="pick(r.id)">
               <td class="px-4 py-3"><p class="text-slate-100">{{ r.name }}</p><p class="text-xs text-slate-500">{{ r.strategy }}</p></td>
               <td class="px-4 py-3 text-slate-300 whitespace-nowrap"><span class="inline-flex items-center gap-2"><span class="ui-dot" :class="r.dot"></span>{{ r.status }}</span></td>
               <td class="px-4 py-3 text-slate-400">{{ r.account }}</td>
@@ -157,7 +160,7 @@ onUnmounted(() => clearInterval(timer))
       </div>
     </section>
 
-    <section v-if="selected" class="mt-8" aria-labelledby="tn-book">
+    <section v-if="selected && props.showBook" class="mt-8" aria-labelledby="tn-book">
       <div class="mb-3">
         <h2 id="tn-book" class="ui-section-title">{{ selected.name }}: bets and skips</h2>
         <p class="ui-section-sub">
