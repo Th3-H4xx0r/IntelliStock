@@ -91,12 +91,17 @@ def _adapter(client):
 
 
 # ---------------------------------------------------------------- FINDING 1
-def test_a_client_side_read_timeout_is_labelled_a_definite_rejection():
-    """alpaca.py:1056 stamps broker_definitive_rejection=True on ANY submit
+def test_a_client_side_read_timeout_is_not_labelled_a_definite_rejection():
+    """alpaca.py:1056 stamped broker_definitive_rejection=True on ANY submit
     exception whose follow-up lookup 404s -- including a client-side socket
     timeout, where the POST may still be executing at Alpaca. The comment
-    calls that "positive evidence that Alpaca holds no such order"; it is
+    called that "positive evidence that Alpaca holds no such order"; it is
     not, because a timed-out POST has no server-side outcome yet.
+
+    FIXED by 010928e3 ("two CRITICAL defects the pre-deploy sweep found"):
+    only an HTTP answer from Alpaca makes a rejection definite, so a transport
+    failure stays ambiguous and is retried under the same cid. Unlike the rest
+    of this file, this test now asserts the fix, not the defect.
     """
 
     import requests
@@ -112,8 +117,8 @@ def test_a_client_side_read_timeout_is_labelled_a_definite_rejection():
         )
     # The order WAS posted to the wire.
     assert len(adapter._client.submitted) == 1
-    # ...and the ambiguity is reported as a definite refusal.
-    assert getattr(excinfo.value, "broker_definitive_rejection", False) is True
+    # ...and the ambiguity stays ambiguous: Alpaca never answered.
+    assert getattr(excinfo.value, "broker_definitive_rejection", None) is False
 
 
 def test_b_a_misclassified_ambiguity_produces_a_second_real_buy():

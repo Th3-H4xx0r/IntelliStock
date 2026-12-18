@@ -16,6 +16,12 @@ import sys
 _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
+# The repo root too, as CI's "python -m pytest backend/tests" from the root has
+# it: two dozen test files import "from backend.<module>", and from backend/
+# (or run alone) they failed to collect with "No module named 'backend'".
+_REPO_ROOT = os.path.dirname(_BACKEND_DIR)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(sys.path.index(_BACKEND_DIR) + 1, _REPO_ROOT)
 
 
 import pytest

@@ -83,7 +83,10 @@ def test_alpaca_clean_room_classifies_strategy_owned_and_external():
     TSLA -> _positions; AAPL -> _external_positions; _trades rebuilt from WAL."""
     from broker_adapters._wal import LiveOrderWAL, InMemoryStore
 
-    now = datetime(2026, 5, 28, tzinfo=timezone.utc)
+    # Relative to the wall clock: the adapter ages WAL rows out against
+    # datetime.now() (180-day retention), so a fixed date stops meaning
+    # "eight days ago" once the calendar moves past it.
+    now = datetime.now(timezone.utc)
     store = InMemoryStore()
     store.insert({
         "client_order_id": "main-tsla-0",
@@ -119,7 +122,7 @@ def test_alpaca_clean_room_refresh_does_not_readopt_external():
     a quarantined external position back into strategy-owned."""
     from broker_adapters._wal import LiveOrderWAL, InMemoryStore
 
-    now = datetime(2026, 5, 28, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     store = InMemoryStore()
     store.insert({
         "client_order_id": "main-tsla-0", "symbol": "TSLA", "side": "BUY",
@@ -149,7 +152,7 @@ def test_alpaca_clean_room_refresh_preserves_partial_external_split():
     A refresh must keep owned == 30 (not re-merge the 20 external shares)."""
     from broker_adapters._wal import LiveOrderWAL, InMemoryStore
 
-    now = datetime(2026, 5, 28, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     store = InMemoryStore()
     store.insert({
         "client_order_id": "main-nvda-0", "symbol": "NVDA", "side": "BUY",

@@ -41,6 +41,7 @@ import auth_utils  # noqa: E402
 import interactive_utils  # noqa: E402
 import secret_store  # noqa: E402
 from api import brokerage_reveal, main  # noqa: E402
+from api.mcp_gate import flat_routes  # noqa: E402
 from api.mcp_routes import build_internal_openapi  # noqa: E402
 from mcp_helpers import mcp_client, mcp_env, public_client, seed_operator, use_store  # noqa: E402
 from mcp_policy import mcp_policy, validate_policy  # noqa: E402
@@ -311,7 +312,7 @@ def test_a_newline_in_the_id_cannot_forge_a_log_line(api, caplog):
 
 
 def _reveal_routes():
-    return [r for r in main.app.routes if getattr(r, "path", None) == brokerage_reveal.PATH]
+    return [r for r in flat_routes(main.app.routes) if getattr(r, "path", None) == brokerage_reveal.PATH]
 
 
 def test_the_route_is_class_never_and_out_of_every_openapi_document():

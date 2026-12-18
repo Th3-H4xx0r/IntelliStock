@@ -497,3 +497,27 @@ def test_a_4xx_or_503_detail_is_kept(probe):
     c, _ = probe
     res = c.post("/probe/refuse", json={}, headers=IDEM())
     assert (res.status_code, res.json()) == (400, {"detail": "nope"})
+
+
+def test_a_route_inside_an_included_router_is_matched_with_its_own_policy():
+    """FastAPI 0.137+ keeps app.include_router(router) as ONE route on app.routes
+    and matches the router's routes inside it. The first full match the gate saw
+    was that wrapper: no x-mcp, no path params, so every included route (the
+    approval reads among them) was refused as "operation not available"."""
+    from fastapi import APIRouter, FastAPI
+
+    from api.mcp_gate import match_route, route_policy
+    from mcp_policy import mcp_policy
+
+    router = APIRouter()
+
+    @router.get("/inner/{item_id}", operation_id="inner_read", openapi_extra=mcp_policy("read"))
+    def inner_read(item_id: str):
+        return {"id": item_id}
+
+    app = FastAPI()
+    app.include_router(router)
+    route, params = match_route(app, {"type": "http", "method": "GET", "path": "/inner/x-1", "root_path": ""})
+    assert getattr(route, "operation_id", None) == "inner_read"
+    assert route_policy(route) == {"class": "read"}
+    assert params == {"item_id": "x-1"}

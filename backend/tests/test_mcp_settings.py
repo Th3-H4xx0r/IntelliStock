@@ -26,7 +26,7 @@ import auth_utils
 import mcp_settings
 import notifications
 from api import main, mcp_settings_routes
-from api.mcp_gate import DENIED_PATH_PREFIXES, denied_path
+from api.mcp_gate import DENIED_PATH_PREFIXES, denied_path, flat_routes
 from api.mcp_routes import build_internal_openapi
 from mcp_helpers import (
     MCP_TOKEN, PEER_OUT, human_token, make_probe_app, mcp_client, mcp_env, public_client, seed_operator, use_store,
@@ -563,7 +563,7 @@ def test_denied_path_matching():
 
 
 def test_every_settings_route_is_class_never_and_out_of_the_mcp_schema():
-    routes = [r for r in main.app.routes if getattr(r, "path", "").startswith(("/mcp/settings", SYNC))]
+    routes = [r for r in flat_routes(main.app.routes) if getattr(r, "path", "").startswith(("/mcp/settings", SYNC))]
     assert len(routes) == 13     # 6, the client registry's POST, PUT and DELETE, the presets, public-exposure
     #                              confirm and withdraw, the proxy guides
     assert all(r.openapi_extra["x-mcp"]["class"] == "never" for r in routes)

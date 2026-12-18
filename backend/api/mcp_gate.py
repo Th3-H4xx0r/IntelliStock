@@ -190,9 +190,30 @@ def denied_path(path: object) -> bool:
                for prefix in DENIED_PATH_PREFIXES)
 
 
+def flat_routes(routes: object) -> list[BaseRoute]:
+    """routes in matching order, with every include_router() made without a prefix opened up.
+
+    Until FastAPI 0.137 include_router() copied a router's routes onto
+    app.routes. From 0.137 the router stays ONE route there and is matched from
+    inside, and that route has no x-mcp and no path params of its own. Opened
+    up, the list is what app.routes was before. A router included under a
+    prefix stays closed: its routes' own paths lack the prefix, and the gate
+    refuses a route it cannot read a policy from.
+    """
+    flat: list[BaseRoute] = []
+    for route in routes or ():
+        included = getattr(route, "original_router", None)
+        prefix = getattr(getattr(route, "include_context", None), "prefix", None)
+        if included is not None and prefix == "":
+            flat.extend(flat_routes(getattr(included, "routes", None)))
+        else:
+            flat.append(route)
+    return flat
+
+
 def match_route(app: object, scope: Scope) -> tuple[BaseRoute | None, dict]:
     """The first route that fully matches the request, and its path params."""
-    for route in getattr(app, "routes", None) or ():
+    for route in flat_routes(getattr(app, "routes", None)):
         match, child_scope = route.matches(scope)
         if match == Match.FULL:
             return route, dict(child_scope.get("path_params") or {})
