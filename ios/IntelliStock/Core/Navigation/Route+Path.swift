@@ -25,6 +25,7 @@ nonisolated extension Route {
         case .nexus: return "/nexus"
         case .learning: return "/learning"
         case .tennis: return "/tennis"
+        case .tennisInstance(let id): return "/tennis/instances/\(enc(id))"
         case .analysis(let symbol): return symbol.map { "/analysis/\(enc($0))" } ?? "/analysis"
         case .models: return "/models"
         case .tokenUsage: return "/token-usage"

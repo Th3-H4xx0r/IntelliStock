@@ -14,6 +14,7 @@ TABLES = {
     "TennisPlayers": (),
     "TennisQuotes": ("fixture_key",),
     "TennisRuns": (),
+    "TennisTrades": ("instance_id",),
 }
 
 

@@ -5,8 +5,9 @@ import Testing
 /// Method, path, query and body for the repositories the Dart suite had no
 /// fake-client test for, checked against the Dart call sites.
 struct InstanceRepositoryWireTests {
-    @Test func listInstancesDropsKalshiAndCrypto() async throws {
-        let stub = DataStub(json: #"{"instances": [{"id": "a"}, {"id": "k", "kind": "kalshi"}, {"id": "c", "kind": "crypto"}, {"id": "e", "kind": "equity"}]}"#)
+    /// Kalshi, crypto and tennis instances each have their own screen.
+    @Test func listInstancesDropsKalshiCryptoAndTennis() async throws {
+        let stub = DataStub(json: #"{"instances": [{"id": "a"}, {"id": "k", "kind": "kalshi"}, {"id": "c", "kind": "crypto"}, {"id": "t", "kind": "tennis"}, {"id": "e", "kind": "equity"}]}"#)
         let rows = try await InstanceRepository(client: stub.client).listInstances()
         #expect(rows.map(\.id) == ["a", "e"])
     }

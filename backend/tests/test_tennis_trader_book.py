@@ -1,0 +1,144 @@
+"""The paper book's rule: when to bet, how much, and what a bet pays."""
+import pytest
+
+from tennis_trader import book, strategy
+
+NOW = "2026-12-20T04:10:00Z"
+FIXTURE = {"id": "atp|1|2|739000", "a_name": "Alan Able", "b_name": "Bob Baker",
+           "scheduled_start": "2026-12-20T10:00:00Z",
+           "listings": {"kalshi": {"event_key": "KXATPMATCH-26DEC20ABLBAK", "a_index": 1,
+                                   "contracts": ["KXATPMATCH-26DEC20ABLBAK-BAK", "KXATPMATCH-26DEC20ABLBAK-ABL"]}}}
+
+
+def forecast(p_a=0.70, **over):
+    return {"id": "forward:atp|1|2|739000:primary", "fixture_key": "atp|1|2|739000", "status": "issued",
+            "p_a": p_a, "scheduled_start": "2026-12-20T10:00:00Z", **over}
+
+
+def quote(bid=0.58, ask=0.60, **over):
+    return {"venue": "kalshi", "observed_at": "2026-12-20T04:05:00Z", "bid_a": bid, "ask_a": ask,
+            "valid": True, "flags": [], **over}
+
+
+def decide(**over):
+    rules = strategy.normalize(over.pop("rules", {}))
+    args = dict(forecast=forecast(), fixture=FIXTURE, quote=quote(), bankroll_cents=100_000, now=NOW)
+    args.update(over)
+    return book.decide(rules=rules, **args)
+
+
+def test_it_buys_the_side_the_model_likes_at_the_ask_with_quarter_kelly():
+    d = decide()
+    # fee 0.07*0.6*0.4 = 0.0168; edge 0.70-0.60-0.0168 = 0.0832; Kelly 0.0832/0.40 = 0.208; a quarter = 5.2%, capped at 5%
+    assert (d["action"], d["side"]) == ("buy", "a")
+    assert d["price_cents"] == 60 and d["contracts"] == 83 and d["stake_cents"] == 4980
+    assert d["edge"] == pytest.approx(0.0832) and d["p"] == pytest.approx(0.70)
+    assert d["fee_cents"] == 140                       # ceil(0.07 * 83 * 0.6 * 0.4 * 100)
+
+
+def test_a_smaller_edge_stakes_a_quarter_of_kelly():
+    d = decide(forecast=forecast(p_a=0.66))
+    # edge 0.0432; Kelly 0.108; a quarter 2.7% of $1,000 = $27 -> 45 contracts at 60c
+    assert d["contracts"] == 45 and d["stake_cents"] == 2700
+
+
+def test_it_buys_the_other_player_when_that_is_where_the_edge_is():
+    d = decide(forecast=forecast(p_a=0.30))
+    # buying B costs 1 - bid_a = 0.42; p 0.70; fee 0.07*0.42*0.58 = 0.01705
+    assert (d["side"], d["price_cents"]) == ("b", 42)
+    assert d["edge"] == pytest.approx(0.70 - 0.42 - 0.07 * 0.42 * 0.58)
+
+
+@pytest.mark.parametrize("over,reason", [
+    (dict(forecast=forecast(p_a=0.65)), "no_edge"),                       # 0.65-0.60-0.0168 = 3.3 points
+    (dict(fixture={**FIXTURE, "listings": {}}), "no_kalshi_market"),
+    (dict(quote=None), "no_quote"),
+    (dict(quote=quote(valid=False, flags=["wide"])), "no_quote"),
+    (dict(quote=quote(observed_at="2026-12-20T03:30:00Z")), "stale_quote"),   # 40 minutes old
+    (dict(now="2026-12-20T10:00:00Z"), "started"),
+    (dict(fixture={**FIXTURE, "state": "live"}), "started"),               # on court before its listed time
+    (dict(fixture={**FIXTURE, "status": "closed"}), "started"),
+    (dict(bankroll_cents=1_000), "too_small"),                            # 5% of $10 buys no 60c contract
+    (dict(forecast=forecast(status="skipped", p_a=None)), "no_forecast"),
+    (dict(rules={"tours": ["wta"]}, forecast=forecast(tour="atp")), "outside_strategy"),
+    (dict(rules={"min_confidence": 0.75}), "outside_strategy"),             # the model is only 70% sure
+    (dict(rules={"side": "underdog"}), "outside_strategy"),                 # the edge is on the favourite
+    (dict(rules={"max_price_cents": 55}), "outside_strategy"),              # the price is 60c
+])
+def test_it_stands_aside(over, reason):
+    d = decide(**over)
+    assert (d["action"], d["reason"]) == ("skip", reason)
+
+
+def test_a_skip_for_no_edge_says_how_close_it_was():
+    assert decide(forecast=forecast(p_a=0.65))["edge"] == pytest.approx(0.0332)
+
+
+def test_a_win_pays_a_dollar_a_contract_less_cost_and_fee():
+    trade = {"side": "a", "price_cents": 60, "contracts": 83, "fee_cents": 140}
+    assert book.settle(trade, "a") == 83 * 40 - 140
+    assert book.settle(trade, "b") == -(83 * 60) - 140
+    assert book.settle(trade, None) == 0               # void: stake and fee returned
+
+
+def test_summary_counts_only_real_bets():
+    trades = [
+        {"action": "buy", "status": "settled", "stake_cents": 4980, "fee_cents": 140, "pnl_cents": 3180, "won": True},
+        {"action": "buy", "status": "settled", "stake_cents": 2700, "fee_cents": 76, "pnl_cents": -2776, "won": False},
+        {"action": "buy", "status": "open", "stake_cents": 1000, "fee_cents": 30},
+        {"action": "skip", "status": "skipped", "reason": "no_edge"},
+    ]
+    s = book.summary(trades, 100_000)
+    assert (s["bets"], s["settled"], s["won"], s["open"], s["skipped"]) == (3, 2, 1, 1, 1)
+    assert s["pnl_cents"] == 404 and s["equity_cents"] == 100_404
+    assert s["staked_cents"] == 7680 and s["roi"] == pytest.approx(404 / 7680)
+
+
+def test_a_strategy_changes_the_stake():
+    half = decide(forecast=forecast(p_a=0.66), rules={"kelly_fraction": 0.5, "max_stake_frac": 0.10})
+    assert half["contracts"] == 90                      # 5.4% of $1,000 at 60c
+    assert decide(forecast=forecast(p_a=0.65), rules={"min_edge": 0.03})["action"] == "buy"
+
+
+def test_an_underdog_strategy_takes_the_underdog():
+    d = decide(forecast=forecast(p_a=0.30), quote=quote(bid=0.20, ask=0.22), rules={"side": "underdog"})
+    assert (d["action"], d["side"], d["price_cents"]) == ("buy", "a", 22)
+
+
+def test_settings_are_clamped_to_safe_ranges():
+    rules = strategy.normalize({"kelly_fraction": 9, "max_stake_frac": 3, "min_edge": -1, "bankroll_dollars": -5,
+                                "side": "nonsense", "tours": ["atp", "golf"], "min_price_cents": 0})
+    assert rules["kelly_fraction"] == 1.0 and rules["max_stake_frac"] == 0.25 and rules["min_edge"] == 0.0
+    assert rules["bankroll_dollars"] == 1000.0 and rules["side"] == "any" and rules["tours"] == ["atp"]
+    assert rules["min_price_cents"] == 1
+
+
+def test_the_default_strategy_is_quarter_kelly_with_a_four_point_edge():
+    rules = strategy.normalize({})
+    assert (rules["min_edge"], rules["kelly_fraction"], rules["max_stake_frac"], rules["bankroll_dollars"]) == \
+        (0.04, 0.25, 0.05, 1000.0)
+    assert {p["id"] for p in strategy.PRESETS} >= {"edge-quarter-kelly", "favourites", "underdog-value"}
+    for preset in strategy.PRESETS:
+        assert strategy.normalize(preset["config"]) == {**strategy.normalize({}), **preset["config"]}
+
+
+def test_a_stake_never_exceeds_the_money_not_already_at_risk():
+    assert decide(cash_cents=1_300)["contracts"] == 21          # $13 buys 21 at 60c, not the 83 Kelly asks for
+    assert decide(cash_cents=50)["reason"] == "too_small"
+
+
+def test_the_order_is_for_the_market_whose_price_was_seen():
+    # Only the first market's book is captured. Here it is Baker's (a_index 1), so the 60c for Able is
+    # "No" on Baker's market: in Kalshi's single Yes book, selling Yes at 40c.
+    able = decide()
+    assert (able["ticker"], able["order_action"], able["order_limit_cents"]) == ("KXATPMATCH-26DEC20ABLBAK-BAK", "sell", 40)
+    baker = decide(forecast=forecast(p_a=0.30))
+    assert (baker["ticker"], baker["order_action"], baker["order_limit_cents"]) == ("KXATPMATCH-26DEC20ABLBAK-BAK", "buy", 42)
+    first = {**FIXTURE, "listings": {"kalshi": {**FIXTURE["listings"]["kalshi"], "a_index": 0}}}
+    assert decide(fixture=first)["order_action"] == "buy" and decide(fixture=first)["order_limit_cents"] == 60
+
+
+def test_odd_settings_do_not_crash():
+    assert strategy.normalize({"tours": 5})["tours"] == ["atp", "wta"]
+    assert strategy.normalize({"tours": "wta"})["tours"] == ["wta"]
+    assert strategy.normalize("nonsense") == strategy.normalize({})

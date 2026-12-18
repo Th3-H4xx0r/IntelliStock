@@ -14,6 +14,7 @@ FORBIDDEN = (
     "kalshi.client", "kalshi.signing", "kalshi.engine", "kalshi.runner", "kalshi.live",
     "broker", "broker_adapters", "broker_session", "live_orders", "live_pending_orders",
     "instance", "server", "priceBroker", "simulated_execution", "portfolio_emulator",
+    "tennis_trader",        # the paper trader reads the forecaster, never the other way round
 )
 WRITE_VERBS = {"post", "put", "patch", "delete"}
 

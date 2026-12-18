@@ -130,7 +130,7 @@ async function fetchInstances() {
     const data = await res.json()
     // Kalshi bots and crypto instances have their own dedicated tabs; keep them
     // out of the equities instances list.
-    instances.value = (data.instances || []).filter((i) => i.kind !== 'kalshi' && i.kind !== 'crypto')
+    instances.value = (data.instances || []).filter((i) => i.kind !== 'kalshi' && i.kind !== 'crypto' && i.kind !== 'tennis')
   } catch (e) {
     loadError.value = e?.name === 'AbortError'
       ? 'Instances took too long to load. Try again after the server catches up.'

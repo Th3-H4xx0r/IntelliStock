@@ -736,6 +736,8 @@ def start_instance_container(instance_id, *, preflight=None):
             return None
         if kind == "kalshi":
             cmd = ['python', '-m', 'kalshi.runner', str(instance_id)]
+        elif kind == "tennis":
+            cmd = ['python', '-m', 'tennis_trader.runner', str(instance_id)]
         elif kind in (None, "", "equities", "crypto"):
             # 2026-08-03 — `crypto` was missing here and fell through to the
             # `else`, so EVERY crypto instance failed to launch with

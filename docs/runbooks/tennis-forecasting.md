@@ -107,3 +107,27 @@ population the venues list. The reference model is already well calibrated;
 `ref18-2026` stays the model to promote.
 
 Rollback: `promote` the earlier id with `--confirm`.
+
+## Paper trading (tennis instances)
+
+A tennis instance is an Instances row of kind `tennis`. It bets on the forecasts by its own strategy, with paper money. Several can run at once, each with its own book, so strategies can be compared side by side. Code: `backend/tennis_trader/` (the forecaster in `backend/tennis/` still cannot import order code).
+
+Where: web **Sports › Tennis › Paper trading**, iOS **Sports › Tennis**. Create an instance, pick a strategy, press Start. Start, stop and delete use the ordinary instance routes; the server launches `python -m tennis_trader.runner <id>` in an instance container.
+
+What a strategy sets (`tennis_config`, clamped in `tennis_trader/strategy.py`): starting paper money, smallest edge to bet, share of the Kelly stake, most on one match, price range, favourite or underdog only, how sure the model must be, tours. Ready-made strategies are in `PRESETS` in that file; add one there to offer it in both apps.
+
+How a bet is made: once per forecast per instance, when the worker has captured a valid real Kalshi quote less than 15 minutes old. Edge = model probability − ask − Kalshi fee. Stake = money now × min(cap, Kelly share × edge / (1 − price)). The decision is written once to `TennisTrades` and never changed, except to record the demo order and the result. A match that starts with no usable price is recorded as a skip.
+
+What "paper" means here:
+
+- **The paper result** uses the real Kalshi ask at decision time and Kalshi's fee. It assumes the whole stake fills at that ask. This is the number the screens show.
+- **The demo order** is the same bet sent as a limit order to Kalshi's demo exchange (play money) when the instance is linked to a Kalshi demo account. Only the first market of a match has its price captured, so both players are bought on that market: its own player with Yes, the other with No (sent as a sale of Yes at 100 minus the price). The demo book may have no one to trade with, so the order can rest unfilled; it is cancelled at the scheduled start and what filled on that order is recorded beside the paper result.
+- No instance can reach the real exchange: the client is built for the demo host only, a live account is refused at create, at edit and again at run time (`tests/test_tennis_trader_boundary.py`).
+
+Linking a demo account (the one manual step):
+
+1. Create an account at https://demo.kalshi.co and make an API key there (key id + private key file).
+2. In the web app: **Brokerages › Add › Kalshi**, environment **Demo**, paste the key id and private key.
+3. Edit the tennis instance and choose that account. It applies on the instance's next pass (one minute).
+
+Limits: a bet settles on the forecast's first grade, so a provisional venue result settles it and a later correction does not reopen it. A voided or never-resolved match returns the stake. If the process dies after the demo exchange accepted an order but before that was recorded, the retry is refused as a duplicate and the first order rests on the demo exchange until the market closes (play money only). Deleting an instance leaves its rows in `TennisTrades`.

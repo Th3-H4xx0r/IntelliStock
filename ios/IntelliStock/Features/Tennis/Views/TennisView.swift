@@ -1,13 +1,18 @@
 import SwiftUI
 
 /// Tennis forecasts (More › Tennis) — the web's Tennis page on a phone: the
-/// worker's heartbeat and the promoted model, then Upcoming, Results or
-/// Model quality for both tours or one, refreshed every 60 s. Display only:
-/// every request is a GET and nothing here places a trade. A server with
-/// its tennis switch off shows a calm empty state, not an error.
+/// worker's heartbeat and the promoted model, then Upcoming, Results, Paper
+/// trading or Model quality, the forecast views for both tours or one,
+/// refreshed every 60 s. The forecast views only read; Paper trading lists
+/// the tennis instances that bet on them with paper money, and creates,
+/// starts, stops and deletes them. A server with its tennis switch off
+/// shows a calm empty state, not an error.
 struct TennisView: View {
     @Environment(AppServices.self) private var services
     @State private var model: TennisModel?
+    @State private var sheet: TennisInstanceSheetRequest?
+    @State private var confirm: ConfirmRequest?
+    @State private var toast: Toast?
 
     var body: some View {
         Group {
@@ -28,6 +33,39 @@ struct TennisView: View {
         .task(id: model == nil) {
             await model?.poll(lifecycle: services.lifecycle)
         }
+        .sheet(item: $sheet) { request in
+            TennisInstanceSheet(
+                request: request,
+                repository: { [services] in services.tennisRepository.trading },
+                onSaved: { _ in Task { await model?.refreshNow() } }
+            )
+        }
+        .confirmAlert($confirm)
+        .toast($toast)
+    }
+
+    private func actions(_ model: TennisModel) -> TennisTradingActions {
+        TennisTradingActions(
+            onNew: { strategies in sheet = TennisInstanceSheetRequest(strategies: strategies) },
+            onStartStop: { instance in
+                Task {
+                    if let message = await model.startStop(instance) {
+                        toast = Toast(message, style: .error)
+                    }
+                }
+            },
+            onDelete: { instance in
+                confirm = ConfirmRequest(
+                    title: TennisTradingFormat.deleteTitle(instance.name),
+                    body: TennisTradingFormat.deleteBody,
+                    confirmLabel: "Delete",
+                    onConfirm: { try await model.delete(instance.id) },
+                    onError: { error in
+                        if !error.isCancellation { toast = Toast(TennisTradingFormat.errorText(error), style: .error) }
+                    }
+                )
+            }
+        )
     }
 
     @ViewBuilder
@@ -48,13 +86,13 @@ struct TennisView: View {
             .refreshable { await model.refreshNow() }
         case .loaded(.on(let snapshot)):
             List {
-                TennisSections(model: model, snapshot: snapshot)
+                TennisSections(model: model, snapshot: snapshot, actions: actions(model))
             }
             .dsList()
             .refreshable { await model.refreshNow() }
         case .failed:
             List {
-                TennisSections(model: model, snapshot: nil)
+                TennisSections(model: model, snapshot: nil, actions: actions(model))
             }
             .dsList()
             .refreshable { await model.refreshNow() }
@@ -62,12 +100,21 @@ struct TennisView: View {
     }
 }
 
+/// What Paper trading's rows ask the screen to do.
+struct TennisTradingActions {
+    let onNew: (TennisStrategies) -> Void
+    let onStartStop: (TennisTradingInstance) -> Void
+    let onDelete: (TennisTradingInstance) -> Void
+}
+
 /// The header (purpose, heartbeat, model, the view and tour controls), the
-/// selected view, and the prediction-only line. `snapshot` is nil after a
-/// failed refresh: the controls stay so another view can still be picked.
+/// selected view, and the prediction-only line under the forecast views.
+/// `snapshot` is nil after a failed refresh: the controls stay so another
+/// view can still be picked.
 private struct TennisSections: View {
     let model: TennisModel
     let snapshot: TennisSnapshot?
+    let actions: TennisTradingActions
 
     var body: some View {
         Section {
@@ -86,6 +133,16 @@ private struct TennisSections: View {
                 if let page = snapshot.page {
                     TennisMatchList(page: page, tab: snapshot.tab)
                 }
+            case .trading:
+                if let trading = snapshot.trading {
+                    TennisTradingSections(
+                        list: trading,
+                        busy: model.busy,
+                        onNew: { actions.onNew(trading.strategies) },
+                        onStartStop: actions.onStartStop,
+                        onDelete: actions.onDelete
+                    )
+                }
             case .quality:
                 if let metrics = snapshot.metrics {
                     TennisQualitySections(quality: TennisQualityDisplay(metrics))
@@ -95,12 +152,14 @@ private struct TennisSections: View {
             TennisRowsPlaceholder()
         }
 
-        Section {
-            Text(TennisFormat.predictionOnly)
-                .font(DS.Font.caption)
-                .foregroundStyle(DS.Text.faint)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .dsClearRow(top: 4, bottom: 8)
+        if model.tab != .trading {
+            Section {
+                Text(TennisFormat.predictionOnly)
+                    .font(DS.Font.caption)
+                    .foregroundStyle(DS.Text.faint)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .dsClearRow(top: 4, bottom: 8)
+            }
         }
     }
 
@@ -121,16 +180,19 @@ private struct TennisSections: View {
                 options: TennisTab.allCases,
                 fullWidth: true
             ) { $0.label }
-            HStack(spacing: 12) {
-                Text("Tour")
-                    .font(DS.Font.caption)
-                    .foregroundStyle(DS.Text.muted)
-                Spacer(minLength: 8)
-                DSSegmentedControl(
-                    "Tour",
-                    selection: Binding(get: { model.tour }, set: { tour in Task { await model.setTour(tour) } }),
-                    options: TennisTour.allCases
-                ) { $0.label }
+            // Instances bet by their own settings: the tour filter is for forecasts.
+            if model.tab != .trading {
+                HStack(spacing: 12) {
+                    Text("Tour")
+                        .font(DS.Font.caption)
+                        .foregroundStyle(DS.Text.muted)
+                    Spacer(minLength: 8)
+                    DSSegmentedControl(
+                        "Tour",
+                        selection: Binding(get: { model.tour }, set: { tour in Task { await model.setTour(tour) } }),
+                        options: TennisTour.allCases
+                    ) { $0.label }
+                }
             }
         }
     }
