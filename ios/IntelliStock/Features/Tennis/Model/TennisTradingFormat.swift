@@ -68,6 +68,16 @@ nonisolated enum TennisTradingFormat {
 
     static func deleteTitle(_ name: String) -> String { "Delete \(name)?" }
 
+    /// Bets' heading: `Underdogs: bets and skips`.
+    static func betsTitle(_ name: String) -> String { "\(name): bets and skips" }
+
+    /// The note under Bets' heading, with the demo account's problem when it has one.
+    static func betsNote(_ instance: TennisTradingInstance) -> String {
+        [bookNote, instance.healthError.map { "Demo account problem: \($0)" }]
+            .compactMap { $0 }
+            .joined(separator: " · ")
+    }
+
     /// The account line on an instance's screen.
     static func accountLine(_ account: TennisTradingAccount?) -> String {
         account.map { "Demo account: \($0.name)" } ?? paperOnly

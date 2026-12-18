@@ -2,22 +2,28 @@ import Foundation
 import Testing
 @testable import IntelliStock
 
-/// Paper trading's state: the Tennis screen's fourth view lists the
-/// instances, Start / Stop / Delete reload it; one instance's screen loads
-/// its bets and skips; the form sheet loads the demo accounts and creates
-/// or saves.
+/// The instances' state: the Tennis screen lists them above every view, and
+/// Bets shows the picked one's bets and skips; Start / Stop / Delete reload
+/// it; one instance's screen loads its bets and skips; the form sheet loads
+/// the demo accounts and creates or saves.
 @MainActor
 @Suite struct TennisTradingModelTests {
-    /// A stub answering every path paper trading uses; `write` answers the
+    /// A stub answering every path the instances use; `write` answers the
     /// start, stop, delete, create and edit routes.
-    private func routedStub(write: (Int, String) = (200, #"{"ok": true}"#), book: (Int, String) = (200, TennisTradingFixtures.book)) -> DataStub {
+    private func routedStub(
+        write: (Int, String) = (200, #"{"ok": true}"#),
+        book: (Int, String) = (200, TennisTradingFixtures.book),
+        instances: String = TennisTradingFixtures.instances
+    ) -> DataStub {
         let stub = DataStub()
         stub.handler = { request in
             switch (request.method, request.path) {
             case ("GET", "/tennis/health"): return (200, TennisFixtures.health)
+            case ("GET", "/tennis/forecasts"): return (200, TennisFixtures.page)
             case ("GET", "/tennis/strategies"): return (200, TennisTradingFixtures.strategies)
-            case ("GET", "/tennis/instances"): return (200, TennisTradingFixtures.instances)
+            case ("GET", "/tennis/instances"): return (200, instances)
             case ("GET", "/tennis/instances/t1/trades"): return book
+            case ("GET", "/tennis/instances/t2/trades"): return (200, TennisTradingFixtures.freshBook)
             case ("GET", "/brokerages"): return (200, TennisTradingFixtures.brokerages)
             case ("POST", "/tennis/instances"): return write.0 == 200 ? (200, TennisTradingFixtures.created) : write
             case ("GET", _): return (404, TennisFixtures.notFound)
@@ -37,27 +43,86 @@ import Testing
         return nil
     }
 
-    // MARK: The list
-
-    @Test func paperTradingIsTheThirdView() {
-        #expect(TennisTab.allCases == [.upcoming, .results, .trading, .quality])
-        #expect(TennisTab.trading.label == "Paper trading")
+    private func book(_ model: TennisModel) -> TennisInstanceBook? {
+        if case .on(let s)? = model.state.value { return s.book }
+        return nil
     }
 
-    @Test func paperTradingReadsHealthThenStrategiesAndInstances() async throws {
+    // MARK: The list and Bets
+
+    /// The web page calls the view Bets: the picked instance's bets.
+    @Test func betsIsTheThirdView() {
+        #expect(TennisTab.allCases == [.upcoming, .results, .trading, .quality])
+        #expect(TennisTab.trading.label == "Bets")
+    }
+
+    /// Until one is picked, Bets shows the first instance's, as the web page does.
+    @Test func betsReadsTheInstancesThenTheFirstInstancesBets() async throws {
         let stub = routedStub()
         let model = screen(stub)
         await model.setTab(.trading)
         #expect(stub.requests.first?.path == "/tennis/health")
-        #expect(Set(stub.requests.dropFirst().map(\.path)) == ["/tennis/strategies", "/tennis/instances"])
+        #expect(Set(stub.requests.dropFirst().dropLast().map(\.path)) == ["/tennis/strategies", "/tennis/instances"])
+        #expect(stub.requests.last?.path == "/tennis/instances/t1/trades")
         // The tour filter does not apply to instances.
         #expect(stub.requests.allSatisfy { $0.queryItems.isEmpty })
         let list = try #require(trading(model))
         #expect(list.instances.map(\.id) == ["t1", "t2"])
         #expect(list.strategies.presets.count == 3)
+        #expect(book(model)?.instance.id == "t1")
+        #expect(book(model)?.trades.count == 3)
+        #expect(model.selectedInstance == "t1")
+        #expect(model.showsCurrentSelection)
     }
 
-    @Test func paperTradingOnAServerWithTennisOffIsTheSwitchedOffState() async {
+    /// Tapping an instance on any view opens Bets on its bets and skips.
+    @Test func tappingAnInstanceOpensItsBets() async throws {
+        let stub = routedStub()
+        let model = screen(stub)
+        await model.refreshNow()
+        #expect(model.tab == .upcoming)
+        #expect(!stub.requests.contains { $0.path.hasSuffix("/trades") })
+
+        await model.showBets("t2")
+        #expect(model.tab == .trading)
+        #expect(stub.requests.last?.path == "/tennis/instances/t2/trades")
+        #expect(book(model)?.instance.id == "t2")
+        #expect(book(model)?.trades.isEmpty == true)
+        #expect(model.selectedInstance == "t2")
+        #expect(model.showsCurrentSelection)
+        let content = try #require(model.state.value)
+        #expect(content.matches(tab: .trading, tour: .both, instance: "t2"))
+        #expect(!content.matches(tab: .trading, tour: .both, instance: "t1"))
+    }
+
+    /// A picked instance deleted since: Bets falls back to the first.
+    @Test func aPickedInstanceThatIsGoneFallsBackToTheFirst() async throws {
+        let stub = routedStub()
+        let model = screen(stub)
+        await model.showBets("t9")
+        #expect(stub.requests.last?.path == "/tennis/instances/t1/trades")
+        #expect(book(model)?.instance.id == "t1")
+        #expect(model.selectedInstance == "t1")
+    }
+
+    @Test func betsWithNoInstancesReadsNoBook() async throws {
+        let stub = routedStub(instances: TennisTradingFixtures.noInstances)
+        let model = screen(stub)
+        await model.setTab(.trading)
+        #expect(!stub.requests.contains { $0.path.hasSuffix("/trades") })
+        #expect(trading(model)?.instances.isEmpty == true)
+        #expect(book(model) == nil)
+        #expect(model.selectedInstance == nil)
+    }
+
+    @Test func aFailedBookIsAnError() async {
+        let stub = routedStub(book: (500, #"{"detail": "book down"}"#))
+        let model = screen(stub)
+        await model.setTab(.trading)
+        #expect(model.state.errorMessage == "book down")
+    }
+
+    @Test func betsOnAServerWithTennisOffIsTheSwitchedOffState() async {
         let stub = DataStub(status: 404, json: TennisFixtures.notFound)
         let model = screen(stub)
         await model.setTab(.trading)

@@ -2,14 +2,19 @@ import Foundation
 import Testing
 @testable import IntelliStock
 
-/// The Tennis screen's model: health first, then the selected view's data;
-/// a 404 from /tennis/health is the calm switched-off state; the tour
-/// filter reaches every request; the poller waits 60 s and pauses in the
-/// background.
+/// The Tennis screen's model: health first, then the selected view's data
+/// and the instances that sit above every view; a 404 from /tennis/health is
+/// the calm switched-off state; the tour filter reaches every forecast
+/// request; the poller waits 60 s and pauses in the background.
 @MainActor
 @Suite struct TennisModelTests {
-    /// A stub answering every tennis path; `health` overrides /tennis/health.
-    private func routedStub(health: (Int, String) = (200, TennisFixtures.health), slowUpcoming: Bool = false) -> DataStub {
+    /// A stub answering every tennis path; `health` overrides /tennis/health
+    /// and `instances` /tennis/instances.
+    private func routedStub(
+        health: (Int, String) = (200, TennisFixtures.health),
+        instances: (Int, String) = (200, TennisTradingFixtures.instances),
+        slowUpcoming: Bool = false
+    ) -> DataStub {
         let stub = DataStub()
         stub.handler = { request in
             switch request.path {
@@ -20,6 +25,10 @@ import Testing
                 return (200, TennisFixtures.page)
             case "/tennis/metrics":
                 return (200, TennisFixtures.metrics)
+            case "/tennis/strategies":
+                return (200, TennisTradingFixtures.strategies)
+            case "/tennis/instances":
+                return instances
             default:
                 return (404, TennisFixtures.notFound)
             }
@@ -37,28 +46,55 @@ import Testing
         return nil
     }
 
+    /// The latest request to `path`: the instances load beside each view,
+    /// so the order of the requests after health is not fixed.
+    private func last(_ stub: DataStub, _ path: String) -> URLRequest? {
+        stub.requests.last { $0.path == path }
+    }
+
     @Test func startsOnUpcomingForBothToursAndRefreshesEverySixtySeconds() {
         let model = make(routedStub())
         #expect(model.tab == .upcoming)
         #expect(model.tour == .both)
         #expect(model.state.isLoading)
         #expect(TennisModel.interval == .seconds(60))
-        #expect(TennisTab.allCases.map(\.label) == ["Upcoming", "Results", "Paper trading", "Model quality"])
+        #expect(TennisTab.allCases.map(\.label) == ["Upcoming", "Results", "Bets", "Model quality"])
         #expect(TennisTour.allCases.map(\.label) == ["Both", "ATP", "WTA"])
     }
 
-    @Test func aRefreshReadsHealthThenTheUpcomingPage() async throws {
+    /// The instances sit above every view, so each refresh reads them
+    /// beside the view's own data.
+    @Test func aRefreshReadsHealthThenTheUpcomingPageAndTheInstances() async throws {
         let stub = routedStub()
         let model = make(stub)
         await model.refreshNow()
-        #expect(stub.requests.map(\.path) == ["/tennis/health", "/tennis/forecasts"])
-        #expect(stub.requests.last?.queryItems == ["when": "upcoming", "limit": "50", "offset": "0"])
+        #expect(stub.requests.first?.path == "/tennis/health")
+        #expect(stub.requests.count == 4)
+        #expect(Set(stub.requests.dropFirst().map(\.path)) == ["/tennis/forecasts", "/tennis/strategies", "/tennis/instances"])
+        #expect(last(stub, "/tennis/forecasts")?.queryItems == ["when": "upcoming", "limit": "50", "offset": "0"])
         let s = try #require(snapshot(model))
         #expect(s.tab == .upcoming)
         #expect(s.tour == .both)
         #expect(s.health.champion == "tennis-2026-12-01")
         #expect(s.page?.rows.count == 2)
         #expect(s.metrics == nil)
+        #expect(s.trading?.instances.map(\.id) == ["t1", "t2"])
+        #expect(s.tradingError == nil)
+        // Only Bets reads an instance's bets.
+        #expect(s.book == nil)
+    }
+
+    /// The forecasts do not need the instances: a failed list is said in
+    /// its own section and the view still loads.
+    @Test func aFailedInstanceListLeavesTheForecastsOnScreen() async throws {
+        let stub = routedStub(instances: (500, #"{"detail": "instances down"}"#))
+        let model = make(stub)
+        await model.refreshNow()
+        #expect(model.state.error == nil)
+        let s = try #require(snapshot(model))
+        #expect(s.page?.rows.count == 2)
+        #expect(s.trading == nil)
+        #expect(s.tradingError == "instances down")
     }
 
     @Test func aMissingHealthRouteIsTheSwitchedOffStateNotAnError() async {
@@ -87,8 +123,7 @@ import Testing
         let model = make(stub)
         await model.setTab(.results)
         #expect(model.tab == .results)
-        #expect(stub.requests.last?.path == "/tennis/forecasts")
-        #expect(stub.requests.last?.queryItems == ["when": "results", "limit": "50", "offset": "0"])
+        #expect(last(stub, "/tennis/forecasts")?.queryItems == ["when": "results", "limit": "50", "offset": "0"])
         #expect(try #require(snapshot(model)).tab == .results)
     }
 
@@ -96,8 +131,9 @@ import Testing
         let stub = routedStub()
         let model = make(stub)
         await model.setTab(.quality)
-        #expect(stub.requests.map(\.path) == ["/tennis/health", "/tennis/metrics"])
-        #expect(stub.requests.last?.queryItems == ["cohort": "h6"])
+        #expect(stub.requests.first?.path == "/tennis/health")
+        #expect(Set(stub.requests.dropFirst().map(\.path)) == ["/tennis/metrics", "/tennis/strategies", "/tennis/instances"])
+        #expect(last(stub, "/tennis/metrics")?.queryItems == ["cohort": "h6"])
         let s = try #require(snapshot(model))
         #expect(s.metrics?.model.n == 40)
         #expect(s.page == nil)
@@ -108,24 +144,27 @@ import Testing
         let model = make(stub)
         await model.setTour(.atp)
         #expect(model.tour == .atp)
-        #expect(stub.requests.last?.queryItems["tour"] == "atp")
+        #expect(last(stub, "/tennis/forecasts")?.queryItems["tour"] == "atp")
         await model.setTab(.quality)
-        #expect(stub.requests.last?.path == "/tennis/metrics")
-        #expect(stub.requests.last?.queryItems == ["cohort": "h6", "tour": "atp"])
+        #expect(last(stub, "/tennis/metrics")?.queryItems == ["cohort": "h6", "tour": "atp"])
         await model.setTour(.wta)
-        #expect(stub.requests.last?.queryItems == ["cohort": "h6", "tour": "wta"])
+        #expect(last(stub, "/tennis/metrics")?.queryItems == ["cohort": "h6", "tour": "wta"])
         await model.setTour(.both)
-        #expect(stub.requests.last?.queryItems == ["cohort": "h6"])
+        #expect(last(stub, "/tennis/metrics")?.queryItems == ["cohort": "h6"])
+        // Instances bet by their own settings: the tour never reaches them.
+        #expect(stub.requests.filter { $0.path == "/tennis/instances" }.allSatisfy { $0.queryItems.isEmpty })
     }
 
     @Test func theScreenKnowsWhichSelectionItsDataBelongsTo() async throws {
         let stub = routedStub()
         let model = make(stub)
         await model.refreshNow()
-        #expect(stub.requests.count == 2)
+        #expect(stub.requests.count == 4)
         #expect(model.showsCurrentSelection)
         let content = try #require(model.state.value)
         #expect(content.matches(tab: .upcoming, tour: .both))
+        // Only Bets depends on the picked instance.
+        #expect(content.matches(tab: .upcoming, tour: .both, instance: "t2"))
         #expect(!content.matches(tab: .results, tour: .both))
         #expect(!content.matches(tab: .upcoming, tour: .atp))
         #expect(TennisContent.switchedOff.matches(tab: .quality, tour: .wta))
@@ -152,16 +191,16 @@ import Testing
 
         #expect(await eventually { model.state.value != nil && clock.pendingCount == 1 })
         #expect(clock.requested == [.seconds(60)])
-        #expect(stub.requests.count == 2)
+        #expect(stub.requests.count == 4)
 
         lifecycle.handle(.background)
         #expect(await eventually { clock.pendingCount == 0 })
         await clock.advance(by: .seconds(600))
-        #expect(stub.requests.count == 2)
+        #expect(stub.requests.count == 4)
 
         lifecycle.handle(.active)
         await clock.advance(by: .seconds(60))
-        #expect(await eventually { stub.requests.count == 4 })
+        #expect(await eventually { stub.requests.count == 8 })
 
         poll.cancel()
         await poll.value

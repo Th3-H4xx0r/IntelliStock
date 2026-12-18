@@ -1,7 +1,8 @@
 import Foundation
 import Observation
 
-/// The screen's four views, in the web page's order.
+/// The screen's four views, in the web page's order. `trading` is Bets: the
+/// picked instance's bets and skips.
 nonisolated enum TennisTab: String, CaseIterable, Hashable, Sendable {
     case upcoming, results, trading, quality
 
@@ -9,7 +10,7 @@ nonisolated enum TennisTab: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .upcoming: "Upcoming"
         case .results: "Results"
-        case .trading: "Paper trading"
+        case .trading: "Bets"
         case .quality: "Model quality"
         }
     }
@@ -20,12 +21,19 @@ nonisolated struct TennisSnapshot: Sendable {
     let health: TennisHealth
     let tab: TennisTab
     let tour: TennisTour
+    /// The instance Bets was asked for; nil asks for the first.
+    let instance: String?
     /// Upcoming and Results.
     var page: TennisForecastPage?
     /// Model quality.
     var metrics: TennisMetrics?
-    /// Paper trading.
+    /// The instances, above every view. Nil when the list failed to load:
+    /// `tradingError` says why.
     var trading: TennisTradingList?
+    var tradingError: String?
+    /// Bets: the picked instance's bets and skips (the first instance's
+    /// when none is picked, or the picked one is gone).
+    var book: TennisInstanceBook?
 }
 
 nonisolated enum TennisContent: Sendable {
@@ -33,26 +41,30 @@ nonisolated enum TennisContent: Sendable {
     case switchedOff
     case on(TennisSnapshot)
 
-    /// Whether this content answers `tab` and `tour`. It lags the
-    /// selection while a switch loads; the switched-off state answers any.
-    func matches(tab: TennisTab, tour: TennisTour) -> Bool {
+    /// Whether this content answers `tab`, `tour` and, on Bets, the picked
+    /// `instance`. It lags the selection while a switch loads; the
+    /// switched-off state answers any.
+    func matches(tab: TennisTab, tour: TennisTour, instance: String? = nil) -> Bool {
         switch self {
         case .switchedOff: true
-        case .on(let s): s.tab == tab && s.tour == tour
+        case .on(let s): s.tab == tab && s.tour == tour && (tab != .trading || s.instance == instance)
         }
     }
 }
 
-/// The Tennis screen: /tennis/health, then the selected view's data,
-/// refreshed every 60 s (paused in the background) like Token usage.
-/// The forecast views only read; Paper trading also starts, stops and
-/// deletes tennis instances, which bet with paper money.
+/// The Tennis screen: /tennis/health, then the selected view's data and the
+/// tennis instances listed above every view, refreshed every 60 s (paused in
+/// the background) like Token usage. The forecast views only read; the
+/// instances, which bet with paper money, can be started, stopped and
+/// deleted, and Bets shows the picked one's bets.
 @Observable
 final class TennisModel {
     static let interval: Duration = .seconds(60)
 
     private(set) var tab: TennisTab = .upcoming
     private(set) var tour: TennisTour = .both
+    /// The instance whose bets Bets shows; nil shows the first.
+    private(set) var pickedInstance: String?
     private(set) var state: Loadable<TennisContent> = .loading
     /// A start, stop or delete is in flight.
     private(set) var busy = false
@@ -76,17 +88,18 @@ final class TennisModel {
     func refreshNow() async {
         let tab = tab
         let tour = tour
+        let instance = pickedInstance
         let repo = repository()
         do {
-            let content = try await Self.fetch(repo, tab: tab, tour: tour)
+            let content = try await Self.fetch(repo, tab: tab, tour: tour, instance: instance)
             // The selection moved on while this was in flight: the newer
             // selection's own refresh writes the state instead.
-            guard tab == self.tab, tour == self.tour else { return }
+            guard tab == self.tab, tour == self.tour, instance == pickedInstance else { return }
             state = .loaded(content)
         } catch where error.isCancellationOrTaskCancelled {
             return
         } catch {
-            guard tab == self.tab, tour == self.tour else { return }
+            guard tab == self.tab, tour == self.tour, instance == pickedInstance else { return }
             state = .failed(error)
         }
     }
@@ -103,28 +116,67 @@ final class TennisModel {
         await refreshNow()
     }
 
+    /// An instance tapped in the list: Bets, on its bets and skips (the web
+    /// page's pick, which opens Bets from any view).
+    func showBets(_ id: String) async {
+        guard tab != .trading || id != selectedInstance else { return }
+        pickedInstance = id
+        tab = .trading
+        await refreshNow()
+    }
+
+    /// The instance Bets shows: the one loaded once Bets answers the pick,
+    /// else the one picked.
+    var selectedInstance: String? {
+        if showsCurrentSelection, case .on(let s)? = state.value, let book = s.book { return book.instance.id }
+        return pickedInstance
+    }
+
     /// The loaded content answers the current selection (false while a
-    /// switch of view or tour loads).
+    /// switch of view, tour or Bets' instance loads).
     var showsCurrentSelection: Bool {
-        state.value?.matches(tab: tab, tour: tour) ?? false
+        state.value?.matches(tab: tab, tour: tour, instance: pickedInstance) ?? false
     }
 
     /// Health first: a server with the switch off answers 404 there, and
-    /// nothing else is asked of it.
-    static func fetch(_ repo: TennisRepository, tab: TennisTab, tour: TennisTour) async throws -> TennisContent {
+    /// nothing else is asked of it. The instances load beside every view;
+    /// Bets then reads the picked instance's book.
+    static func fetch(_ repo: TennisRepository, tab: TennisTab, tour: TennisTour, instance: String? = nil) async throws -> TennisContent {
         guard let health = try await repo.health() else { return .switchedOff }
-        var snapshot = TennisSnapshot(health: health, tab: tab, tour: tour)
+        var snapshot = TennisSnapshot(health: health, tab: tab, tour: tour, instance: instance)
+        // Instances bet on both tours by their own settings: no tour filter.
+        async let listing = instanceList(repo.trading)
         switch tab {
         case .upcoming: snapshot.page = try await repo.forecasts(.upcoming, tour: tour)
         case .results: snapshot.page = try await repo.forecasts(.results, tour: tour)
         case .quality: snapshot.metrics = try await repo.metrics(tour: tour)
-        // Instances bet on both tours by their own settings: no tour filter.
-        case .trading: snapshot.trading = try await repo.trading.list()
+        case .trading: break
+        }
+        switch try await listing {
+        case .success(let list): snapshot.trading = list
+        case .failure(let error): snapshot.tradingError = TennisTradingFormat.errorText(error)
+        }
+        // A pick that is gone falls back to the first instance, as on the web.
+        if tab == .trading, let instances = snapshot.trading?.instances,
+           let id = instances.first(where: { $0.id == instance })?.id ?? instances.first?.id {
+            snapshot.book = try await repo.trading.book(id)
         }
         return .on(snapshot)
     }
 
-    // MARK: Paper trading
+    /// The instances, or why they failed: the forecasts do not need them,
+    /// so a failed list is said in its own section. Cancellation still throws.
+    private static func instanceList(_ trading: TennisTradingRepository) async throws -> Result<TennisTradingList, any Error> {
+        do {
+            return .success(try await trading.list())
+        } catch where error.isCancellationOrTaskCancelled {
+            throw error
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    // MARK: Instances
 
     /// Start a stopped instance or stop a running one, then reload. Returns
     /// the message to show when the server refuses.
