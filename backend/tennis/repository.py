@@ -62,6 +62,11 @@ class Repository:
         rows = self.s.get_all("TennisQuotes", fixture_key, index="fixture_key")
         return sorted(rows, key=lambda q: (q["observed_at"], q["venue"]))
 
+    def prune_quotes(self, before: str) -> int:
+        """Delete the quotes observed before ``before``, in one ranged delete; returns how many."""
+        old = self.s.between("TennisQuotes", "", before, index="observed_at", left_bound="open")
+        return int(self.s.delete("TennisQuotes", old)["deleted"] or 0)
+
     # outcomes and grades ----------------------------------------------------
     def _append(self, table: str, field: str, key, doc: dict) -> int:
         revision = len(self.s.get_all(table, key, index=field))

@@ -1,4 +1,6 @@
 """The worker cycle, driven with fake feeds, a fake clock and the in-memory store."""
+import gc
+import weakref
 from datetime import date
 from pathlib import Path
 
@@ -36,7 +38,7 @@ def listing(now, **over):
 class Feeds:
     def __init__(self):
         self.rank = {"atp": ("2026-12-01", [("e1", "Alan Able", 5), ("e2", "Bob Baker", 40)]), "wta": ("2026-12-01", [])}
-        self.pm, self.kalshi, self.fail, self.tracked = {}, {}, set(), []
+        self.pm, self.kalshi, self.fail, self.crash, self.tracked = {}, {}, set(), set(), []
         self.venues = {"polymarket": self._read("polymarket", self.pm), "kalshi": self._read("kalshi", self.kalshi)}
 
     def rankings(self, tour):
@@ -48,6 +50,8 @@ class Feeds:
         def read(tour, now, tracked):
             if venue in self.fail:
                 raise ProviderError(f"{venue} down")
+            if venue in self.crash:
+                raise KeyError(f"{venue} changed shape")
             self.tracked.append((venue, tour, list(tracked)))
             return [l for l in source.get(now, []) if l.tour == tour]
         return read
@@ -319,3 +323,145 @@ def test_a_deep_ranking_list_is_stored_once(world):
     feeds.deep_rankings = lambda tour: ("2026-12-07", [("w1", "Wendy Wide", 301)])
     run(T_LISTED); run(T_EARLY)
     assert [(o["id"], o["rows"]) for o in repo.observations("wta")] == [("wta:wta:2026-12-07", [["w1", "Wendy Wide", 301]])]
+
+
+def test_an_unexpected_venue_error_costs_only_that_venue(world):
+    repo, feeds, run, histories = world
+    feeds.crash.add("kalshi")
+    run(T_LISTED)
+    assert set(repo.fixture(KEY)["listings"]) == {"polymarket"}
+    kalshi = repo.health()["providers"]["kalshi:atp"]
+    assert kalshi["ok"] is False and kalshi["error"].startswith("KeyError")
+
+
+def test_one_failing_step_is_recorded_and_the_other_steps_and_tour_still_run(world, monkeypatch):
+    repo, feeds, run, histories = world
+    real, graded = worker._forecast, []
+
+    def forecast(repo, history, tour, *rest):
+        if tour == "atp":
+            raise RuntimeError("boom")
+        return real(repo, history, tour, *rest)
+
+    monkeypatch.setattr(worker, "_forecast", forecast)
+    monkeypatch.setattr(worker, "_grade", lambda repo, history, tour, now, done: graded.append(tour))
+    run(T_LISTED)
+    summary = run(T_DUE)
+    health = repo.health()
+    assert graded == ["atp", "wta", "atp", "wta"]                   # atp's grade and all of wta still ran
+    assert health["last_cycle"] == T_DUE and summary["fixtures"] == 1
+    assert health["step_errors"] == [{"step": "forecast", "tour": "atp", "error": "RuntimeError: boom"}]
+    monkeypatch.setattr(worker, "_forecast", real)
+    run(T_DUE)
+    assert repo.health()["step_errors"] == []                       # a clean cycle clears it
+    assert repo.forecast(PRIMARY) is not None
+
+
+def test_a_clean_cycle_clears_the_last_cycle_failure(world):
+    repo, feeds, run, histories = world
+    repo.set_health({"error": "RuntimeError: old", "error_at": T_LISTED})
+    run(T_DUE)
+    health = repo.health()
+    assert health.get("error") is None and health.get("error_at") is None
+
+
+def test_the_lease_is_renewed_between_tours_and_a_lost_lease_stops_the_cycle(world):
+    repo, feeds, run, histories = world
+    answers = iter([True, False])
+    summary = worker.cycle(repo, feeds, histories, T_LISTED, True, renew=lambda: next(answers))
+    assert summary["lease_lost"] == 1 and repo.fixture(KEY) is not None   # the first tour ran
+    assert all(tour == "atp" for _, tour, _ in feeds.tracked)            # the second never started
+    assert "last_cycle" not in repo.health()                            # and nothing more was written
+
+
+class Clock:
+    def __init__(self, at):
+        self.at = at
+
+    def __call__(self):
+        return self.at
+
+
+def tick(repo, feeds, state, now, load, clock, owner="me"):
+    return worker.tick(repo, feeds, state, now, owner=owner, ttl=900, clock=clock, load=load,
+                       forecasts_enabled=False)
+
+
+def test_the_lease_is_renewed_after_the_history_load(store):
+    repo, feeds, clock = Repository(store), Feeds(), Clock(1000.0)
+    state = {"histories": {}, "loaded_on": None}
+
+    def load():                                   # the load takes most of the lease's life
+        clock.at = 1800.0
+        return {"atp": history("atp"), "wta": history("wta")}
+
+    assert tick(repo, feeds, state, T_LISTED, load, clock) is not None
+    assert store.get("TennisRuns", "worker:lease")["expires"] == 1800.0 + 900
+
+
+def test_a_lease_lost_during_the_history_load_skips_the_cycle(store):
+    repo, feeds, clock = Repository(store), Feeds(), Clock(1000.0)
+    feeds.pm[T_LISTED] = [listing(T_LISTED)]
+    state = {"histories": {}, "loaded_on": None}
+
+    def load():                                   # past the lease's end, and another worker took it
+        clock.at = 2000.0
+        assert repo.acquire_lease("other", 2000.0, 900)
+        return {"atp": history("atp"), "wta": history("wta")}
+
+    assert tick(repo, feeds, state, T_LISTED, load, clock) is None
+    assert repo.fixture(KEY) is None and "last_cycle" not in repo.health()
+
+
+def test_a_successful_history_load_clears_the_last_load_failure(store):
+    repo, feeds, clock = Repository(store), Feeds(), Clock(1000.0)
+    state = {"histories": {}, "loaded_on": None}
+
+    def broken():
+        raise OSError("disk")
+
+    tick(repo, feeds, state, T_LISTED, broken, clock)
+    assert repo.health()["data_error"] == "OSError: disk" and state["loaded_on"] is None
+    tick(repo, feeds, state, "2026-12-15T12:05:00Z", lambda: {"atp": history("atp"), "wta": history("wta")}, clock)
+    health = repo.health()
+    assert health.get("data_error") is None and health.get("data_error_at") is None
+    assert state["loaded_on"] == "2026-12-15"
+
+
+def test_yesterdays_histories_are_released_before_todays_are_built(store):
+    repo, feeds, clock = Repository(store), Feeds(), Clock(1000.0)
+    state = {"histories": {"atp": history("atp"), "wta": history("wta")}, "loaded_on": "2026-12-14"}
+    old, alive = weakref.ref(state["histories"]["wta"]), []
+
+    def load():
+        gc.collect()
+        alive.append(old() is not None)
+        return {"atp": history("atp"), "wta": history("wta")}
+
+    tick(repo, feeds, state, T_LISTED, load, clock)
+    assert alive == [False]
+
+
+def test_the_larger_tour_is_loaded_first_one_at_a_time(monkeypatch, tmp_path):
+    from tennis import archive, data
+    from tennis.providers import tml
+
+    def offline():
+        raise ProviderError("offline")
+
+    order = []
+    monkeypatch.setattr(archive, "verify", lambda raw: None)
+    monkeypatch.setattr(tml, "listing", offline)
+    monkeypatch.setattr(data, "load", lambda raw, season, tour: order.append(tour) or history(tour))
+    loaded = worker.load_histories(tmp_path, tmp_path)
+    assert order == ["wta", "atp"] and {t: h.tour for t, h in loaded.items()} == {"atp": "atp", "wta": "wta"}
+
+
+def test_quotes_past_the_retention_window_are_pruned_once_a_day(store, monkeypatch):
+    monkeypatch.delenv("RETAIN_TENNIS_QUOTES_DAYS", raising=False)
+    repo, feeds, clock = Repository(store), Feeds(), Clock(1000.0)
+    for at in ("2025-11-01T00:00:00Z", "2026-12-14T00:00:00Z"):
+        repo.add_quote({"fixture_key": "k", "venue": "kalshi", "observed_at": at})
+    state = {"histories": {}, "loaded_on": None}
+    tick(repo, feeds, state, T_LISTED, lambda: {"atp": history("atp"), "wta": history("wta")}, clock)
+    assert [q["observed_at"] for q in repo.quotes("k")] == ["2026-12-14T00:00:00Z"]

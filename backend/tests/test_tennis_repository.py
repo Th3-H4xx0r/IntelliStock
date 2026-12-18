@@ -81,6 +81,13 @@ def test_quotes_come_back_in_time_order_and_do_not_duplicate(repo):
     assert [q["observed_at"] for q in repo.quotes("k")] == ["2026-12-18T01:00:00Z", "2026-12-18T03:00:00Z"]
 
 
+def test_quotes_observed_before_a_cutoff_are_pruned(repo):
+    for at in ("2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z", "2026-12-18T01:00:00Z"):
+        repo.add_quote({"fixture_key": "k", "venue": "kalshi", "observed_at": at})
+    assert repo.prune_quotes("2026-10-02T00:00:00Z") == 1          # [lo, cutoff): the cutoff itself stays
+    assert [q["observed_at"] for q in repo.quotes("k")] == ["2026-10-02T00:00:00Z", "2026-12-18T01:00:00Z"]
+
+
 def test_an_observation_is_kept_as_first_seen(repo):
     assert repo.save_observation({"id": "espn:atp:2026-12-10", "provider": "espn", "rows": [1]}) is True
     assert repo.save_observation({"id": "espn:atp:2026-12-10", "provider": "espn", "rows": [2]}) is False

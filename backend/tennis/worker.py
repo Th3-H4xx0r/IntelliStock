@@ -9,6 +9,7 @@ tables. It holds no broker or venue credentials and cannot place an order.
 """
 from __future__ import annotations
 
+import gc
 import os
 import signal
 import socket
@@ -20,6 +21,7 @@ from tennis import forward, names
 from tennis.providers import ProviderError
 
 TOURS = ("atp", "wta")
+LOAD_ORDER = ("wta", "atp")      # the larger history first: the peak is then its load beside the smaller one
 QUOTE_WINDOW = 7 * 3600          # keep quotes from seven hours before the start
 GRADE_WINDOW_DAYS = 45
 EXPIRE_DAYS = 21
@@ -53,9 +55,18 @@ def _same(a, b) -> bool:
     return a is not None and all(a.get(k) == b.get(k) for k in keys)
 
 
-def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool) -> Counter:
-    """One pass. histories maps tour -> data.History, or None when it is not loaded."""
-    done, providers = Counter(fixtures=0, quotes=0, forecasts=0, skips=0, grades=0), {}
+def _short(exc) -> str:
+    return f"{type(exc).__name__}: {str(exc)[:300]}"
+
+
+def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool, renew=lambda: True) -> Counter:
+    """One pass. histories maps tour -> data.History, or None when it is not loaded.
+
+    A failing read costs only its source and a failing step only itself; both
+    are recorded in health and the rest of the pass goes on. renew() keeps the
+    lease before each tour; once it is lost the pass stops and writes nothing more.
+    """
+    done, providers, failed = Counter(fixtures=0, quotes=0, forecasts=0, skips=0, grades=0), {}, []
     tracked = repo.open_fixtures()
 
     def attempt(name, read):
@@ -63,9 +74,17 @@ def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool) -> Counter:
             value = read()
             providers[name] = {"ok": True, "at": now}
             return value
-        except ProviderError as exc:
-            providers[name] = {"ok": False, "at": now, "error": str(exc)[:300]}
+        except Exception as exc:                          # an unexpected error, too, costs only this source
+            message = str(exc)[:300] if isinstance(exc, ProviderError) else _short(exc)
+            providers[name] = {"ok": False, "at": now, "error": message}
             return None
+
+    def step(name, tour, work) -> None:
+        try:
+            work()
+        except Exception as exc:                          # one step's failure costs only that step
+            failed.append({"step": name, "tour": tour, "error": _short(exc)})
+            print(f"tennis-worker: {name} {tour} failed: {_short(exc)}", flush=True)
 
     for tour in TOURS:
         page = attempt(f"espn:{tour}", lambda: feeds.rankings(tour))
@@ -87,6 +106,9 @@ def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool) -> Counter:
     known, data_state = _Known(repo), {}
     events = {(venue, entry["event_key"]): f for f in tracked for venue, entry in f.get("listings", {}).items()}
     for tour in TOURS:
+        if not renew():
+            done["lease_lost"] += 1
+            return done                                   # another worker holds the lease now
         history = histories.get(tour)
         data_state[tour] = "missing" if history is None else history.fingerprint
         listings = []
@@ -96,42 +118,51 @@ def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool) -> Counter:
             listings += attempt(f"{venue}:{tour}", lambda: read(tour, now, keys)) or []
         if history is None:
             continue
-        fixtures, held = forward.merge(listings, history.directory, history.table, known, approved,
-                                       {k: f for k, f in events.items() if f["tour"] == tour})
-        for item in held:
-            if repo.alias(item["provider"], item["tour"], item["key"]) is None:
-                repo.save_alias(item)
-                done["quarantined"] += 1
-        by_event = {}
-        for fixture in fixtures:
-            known.seen[fixture["id"]] = repo.upsert_fixture(fixture, now)
-            done["fixtures"] += 1
-            for venue, entry in fixture["listings"].items():
-                by_event[venue, entry["event_key"]] = fixture
-        for listing in listings:
-            fixture = by_event.get((listing.venue, listing.event_key))
-            if fixture is None:
-                continue
-            ahead = forward._seconds(fixture["scheduled_start"], now)
-            if listing.state == "open" and 0 < ahead <= QUOTE_WINDOW:
-                done["quotes"] += repo.add_quote(forward.quote_doc(listing, fixture, now))
-            outcome = forward.outcome_from_listing(listing, fixture)
-            if outcome and not _same(repo.latest_outcome(fixture["id"]), outcome):
-                latest = repo.latest_outcome(fixture["id"])
-                if not (latest and latest.get("final")):          # a venue never overrides the record
-                    repo.add_outcome(fixture["id"], {**outcome, "at": now})
-
+        step("capture", tour, lambda: _capture(repo, history, tour, listings, known, approved, events, now, done))
         if forecasts_enabled:
-            _forecast(repo, history, tour, approved, now, done)
-        _grade(repo, history, tour, now, done)
+            step("forecast", tour, lambda: _forecast(repo, history, tour, approved, now, done))
+        step("grade", tour, lambda: _grade(repo, history, tour, now, done))
 
+    step("expire", None, lambda: _expire(repo, now))
+    repo.set_health({"last_cycle": now, "forecasts_enabled": bool(forecasts_enabled),
+                     "providers": providers, "data": data_state, "summary": dict(done),
+                     "refresh_errors": sorted(getattr(feeds, "refresh_errors", {})),
+                     "step_errors": failed, "error": None, "error_at": None})     # a clean pass clears the last failure
+    return done
+
+
+def _capture(repo, history, tour, listings, known, approved, events, now, done) -> None:
+    """One tour's listings as fixtures, quotes and venue results."""
+    fixtures, held = forward.merge(listings, history.directory, history.table, known, approved,
+                                   {k: f for k, f in events.items() if f["tour"] == tour})
+    for item in held:
+        if repo.alias(item["provider"], item["tour"], item["key"]) is None:
+            repo.save_alias(item)
+            done["quarantined"] += 1
+    by_event = {}
+    for fixture in fixtures:
+        known.seen[fixture["id"]] = repo.upsert_fixture(fixture, now)
+        done["fixtures"] += 1
+        for venue, entry in fixture["listings"].items():
+            by_event[venue, entry["event_key"]] = fixture
+    for listing in listings:
+        fixture = by_event.get((listing.venue, listing.event_key))
+        if fixture is None:
+            continue
+        ahead = forward._seconds(fixture["scheduled_start"], now)
+        if listing.state == "open" and 0 < ahead <= QUOTE_WINDOW:
+            done["quotes"] += repo.add_quote(forward.quote_doc(listing, fixture, now))
+        outcome = forward.outcome_from_listing(listing, fixture)
+        if outcome and not _same(repo.latest_outcome(fixture["id"]), outcome):
+            latest = repo.latest_outcome(fixture["id"])
+            if not (latest and latest.get("final")):          # a venue never overrides the record
+                repo.add_outcome(fixture["id"], {**outcome, "at": now})
+
+
+def _expire(repo, now) -> None:
     for fixture in repo.open_fixtures():
         if fixture["scheduled_start"] < _shift(now, days=-EXPIRE_DAYS):
             repo.upsert_fixture({**fixture, "status": "expired", "settled": True}, now)
-    repo.set_health({"last_cycle": now, "forecasts_enabled": bool(forecasts_enabled),
-                     "providers": providers, "data": data_state, "summary": dict(done),
-                     "refresh_errors": sorted(getattr(feeds, "refresh_errors", {}))})
-    return done
 
 
 def _forecast(repo, history, tour, approved, now, done) -> None:
@@ -218,6 +249,40 @@ def run_once(repo, feeds, histories, now: str, forecasts_enabled: bool, *, owner
     return cycle(repo, feeds, histories, now, forecasts_enabled)
 
 
+def tick(repo, feeds, state, now: str, *, owner: str, ttl: float, clock, load, forecasts_enabled: bool):
+    """One pass of the loop: the day's history load, then a cycle. None without the lease.
+
+    The lease is renewed after the load, which can take minutes, and before each
+    tour, so a second worker cannot take over halfway through a pass.
+    """
+    def renew() -> bool:
+        return repo.acquire_lease(owner, clock(), ttl)
+
+    if not renew():
+        return None
+    if state["loaded_on"] != now[:10]:
+        state["histories"] = {}                           # yesterday's go first: two days never share memory
+        gc.collect()
+        try:
+            state["histories"], state["loaded_on"] = load(), now[:10]
+            repo.set_health({"data_error": None, "data_error_at": None})
+        except Exception as exc:                          # keep capturing health; retry next cycle
+            repo.set_health({"data_error": _short(exc), "data_error_at": now})
+        _prune_quotes(repo, now)
+        if not renew():
+            return None
+    return cycle(repo, feeds, state["histories"], now, forecasts_enabled, renew=renew)
+
+
+def _prune_quotes(repo, now: str) -> None:
+    """Drop quotes older than the TennisQuotes retention window (db/schema.py)."""
+    from db import schema
+
+    days = schema.spec("TennisQuotes").retention.days()
+    if days:
+        repo.prune_quotes(_shift(now, days=-days))
+
+
 class LiveFeeds:
     """The real providers. Each call is a public GET."""
 
@@ -287,7 +352,11 @@ def load_histories(raw_dir, tml_dir) -> dict:
             tml.download(season, tml_dir)
     except ProviderError as exc:
         print(f"tennis-worker: season files not refreshed: {exc}", flush=True)
-    return {tour: data.load(raw_dir, tml_dir, tour) for tour in TOURS}
+    histories = {}
+    for tour in LOAD_ORDER:                               # one tour at a time
+        histories[tour] = data.load(raw_dir, tml_dir, tour)
+        gc.collect()                                      # its frames go now, not at some later collection
+    return histories
 
 
 def _stop(signum, frame) -> None:
@@ -328,19 +397,15 @@ def main() -> None:
             started = time.time()
             now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
-                if repo.acquire_lease(owner, started, 3 * pause):
-                    if state["loaded_on"] != now[:10]:
-                        try:
-                            state["histories"], state["loaded_on"] = load_histories(raw_dir, tml_dir), now[:10]
-                        except Exception as exc:          # keep capturing health; retry next cycle
-                            repo.set_health({"data_error": f"{type(exc).__name__}: {str(exc)[:300]}",
-                                             "data_error_at": now})
-                    summary = cycle(repo, feeds, state["histories"], now, enabled("TENNIS_FORECASTS_ENABLED"))
+                summary = tick(repo, feeds, state, now, owner=owner, ttl=3 * pause, clock=time.time,
+                               load=lambda: load_histories(raw_dir, tml_dir),
+                               forecasts_enabled=enabled("TENNIS_FORECASTS_ENABLED"))
+                if summary is not None:
                     print(f"tennis-worker: {now} {dict(summary)}", flush=True)
             except Exception as exc:                      # the loop must outlive any one failure
-                print(f"tennis-worker: cycle failed: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
+                print(f"tennis-worker: cycle failed: {_short(exc)}", flush=True)
                 try:
-                    repo.set_health({"error": f"{type(exc).__name__}: {str(exc)[:300]}", "error_at": now})
+                    repo.set_health({"error": _short(exc), "error_at": now})
                 except Exception:
                     pass
             time.sleep(max(5.0, pause - (time.time() - started)))
