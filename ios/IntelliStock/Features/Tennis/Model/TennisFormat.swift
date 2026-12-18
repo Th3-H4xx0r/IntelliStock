@@ -74,6 +74,7 @@ nonisolated enum TennisFormat {
         switch tab {
         case .upcoming: "No upcoming matches are listed"
         case .results: "No results in the last 30 days"
+        case .trading: TennisTradingFormat.emptyList
         case .quality: "No graded matches yet"
         }
     }

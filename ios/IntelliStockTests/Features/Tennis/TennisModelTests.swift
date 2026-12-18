@@ -43,7 +43,7 @@ import Testing
         #expect(model.tour == .both)
         #expect(model.state.isLoading)
         #expect(TennisModel.interval == .seconds(60))
-        #expect(TennisTab.allCases.map(\.label) == ["Upcoming", "Results", "Model quality"])
+        #expect(TennisTab.allCases.map(\.label) == ["Upcoming", "Results", "Paper trading", "Model quality"])
         #expect(TennisTour.allCases.map(\.label) == ["Both", "ATP", "WTA"])
     }
 

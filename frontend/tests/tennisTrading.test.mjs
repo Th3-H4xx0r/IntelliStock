@@ -51,6 +51,7 @@ test('tradeRow describes a bet and its result', () => {
   assert.deepEqual([lost.result, lost.tone, lost.demo], ['Lost −$31.04', 'text-loss', 'Order refused'])
   assert.equal(tradeRow({ ...base, status: 'void', demo: { status: 'no_account' } }).result, 'Void, stake returned')
   assert.equal(tradeRow({ ...base, status: 'open', demo: { status: 'no_account' } }).demo, 'Paper only')
+  assert.equal(tradeRow({ ...base, status: 'open', demo: { status: 'unsent' } }).demo, 'Sending')
 })
 
 test('tradeRow explains a skip in plain words', () => {

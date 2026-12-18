@@ -81,6 +81,8 @@ nonisolated enum Route: Hashable, Sendable {
     case learning
     /// Tennis forecasts (Sports tab › Tennis) (`/tennis`).
     case tennis
+    /// One tennis instance's bets and skips: `/tennis/instances/{id}`.
+    case tennisInstance(String)
     /// The AI analysis screen ("why it moved"), optionally opened on a
     /// symbol: `/analysis`, `/analysis/NVDA`.
     case analysis(String?)
@@ -150,6 +152,7 @@ nonisolated enum Route: Hashable, Sendable {
             case ("kalshi", _) where parts[1] == "instances": self = .kalshiInstance(parts[2])
             case ("kalshi", _) where parts[1] == "backtests": self = .kalshiBacktestResult(parts[2])
             case ("crypto", _) where parts[1] == "instances": self = .cryptoInstance(parts[2])
+            case ("tennis", _) where parts[1] == "instances": self = .tennisInstance(parts[2])
             default: return nil
             }
         case 4:

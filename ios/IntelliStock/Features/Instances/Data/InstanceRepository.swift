@@ -10,9 +10,10 @@ nonisolated struct InstanceRepository: Sendable {
     func listInstances() async throws -> [Instance] {
         let data = try await client.get("/instances")
         return data["instances"].objectElements
-            // Kalshi + crypto bots each have their own dedicated screen, so
-            // they're excluded from the general equity instances list.
-            .filter { $0["kind"] != "kalshi" && $0["kind"] != "crypto" }
+            // Kalshi, crypto and tennis instances each have their own
+            // dedicated screen, so they're excluded from the general equity
+            // instances list.
+            .filter { $0["kind"] != "kalshi" && $0["kind"] != "crypto" && $0["kind"] != "tennis" }
             .map(Instance.init(json:))
     }
 

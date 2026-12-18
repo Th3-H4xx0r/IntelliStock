@@ -27,6 +27,7 @@ struct RouteDestination: View {
         case .nexus: NexusView()
         case .learning: LearningView()
         case .tennis: TennisView()
+        case .tennisInstance(let id): TennisInstanceView(instanceId: id)
         case .analysis(let symbol): AnalysisView(symbol: symbol)
         case .models: ModelsView()
         case .tokenUsage: TokenUsageView()

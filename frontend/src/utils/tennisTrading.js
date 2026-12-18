@@ -10,7 +10,7 @@ export const SKIP_LABELS = {
 }
 
 const DEMO_LABELS = {
-  no_account: 'Paper only', pending: 'Sending', rejected: 'Order refused', resting: 'Order resting',
+  no_account: 'Paper only', unsent: 'Sending', pending: 'Sending', rejected: 'Order refused', resting: 'Order resting',
   executed: 'Order filled', filled: 'Order filled', canceled: 'Order cancelled',
 }
 

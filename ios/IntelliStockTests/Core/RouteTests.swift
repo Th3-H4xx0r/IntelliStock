@@ -25,6 +25,7 @@ struct RouteTests {
         ("/nexus", .nexus),
         ("/learning", .learning),
         ("/tennis", .tennis),
+        ("/tennis/instances/t1", .tennisInstance("t1")),
         ("/analysis", .analysis(nil)),
         ("/analysis/NVDA", .analysis("NVDA")),
         ("/analysis/BRK%2FB", .analysis("BRK/B")),
@@ -44,6 +45,8 @@ struct RouteTests {
     @Test func tennisPathRoundTrips() {
         #expect(Route.tennis.path == "/tennis")
         #expect(Route(path: Route.tennis.path) == .tennis)
+        #expect(Route.tennisInstance("t 1").path == "/tennis/instances/t%201")
+        #expect(Route(path: Route.tennisInstance("t 1").path) == .tennisInstance("t 1"))
     }
 
     @Test func unknownPathsAndTabRootsAreNotRoutes() {

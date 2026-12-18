@@ -1,14 +1,15 @@
 import Foundation
 import Observation
 
-/// The screen's three views.
+/// The screen's four views, in the web page's order.
 nonisolated enum TennisTab: String, CaseIterable, Hashable, Sendable {
-    case upcoming, results, quality
+    case upcoming, results, trading, quality
 
     var label: String {
         switch self {
         case .upcoming: "Upcoming"
         case .results: "Results"
+        case .trading: "Paper trading"
         case .quality: "Model quality"
         }
     }
@@ -23,6 +24,8 @@ nonisolated struct TennisSnapshot: Sendable {
     var page: TennisForecastPage?
     /// Model quality.
     var metrics: TennisMetrics?
+    /// Paper trading.
+    var trading: TennisTradingList?
 }
 
 nonisolated enum TennisContent: Sendable {
@@ -42,7 +45,8 @@ nonisolated enum TennisContent: Sendable {
 
 /// The Tennis screen: /tennis/health, then the selected view's data,
 /// refreshed every 60 s (paused in the background) like Token usage.
-/// Read-only: every request is a GET.
+/// The forecast views only read; Paper trading also starts, stops and
+/// deletes tennis instances, which bet with paper money.
 @Observable
 final class TennisModel {
     static let interval: Duration = .seconds(60)
@@ -50,6 +54,8 @@ final class TennisModel {
     private(set) var tab: TennisTab = .upcoming
     private(set) var tour: TennisTour = .both
     private(set) var state: Loadable<TennisContent> = .loading
+    /// A start, stop or delete is in flight.
+    private(set) var busy = false
 
     @ObservationIgnored private let repository: () -> TennisRepository
 
@@ -112,7 +118,42 @@ final class TennisModel {
         case .upcoming: snapshot.page = try await repo.forecasts(.upcoming, tour: tour)
         case .results: snapshot.page = try await repo.forecasts(.results, tour: tour)
         case .quality: snapshot.metrics = try await repo.metrics(tour: tour)
+        // Instances bet on both tours by their own settings: no tour filter.
+        case .trading: snapshot.trading = try await repo.trading.list()
         }
         return .on(snapshot)
+    }
+
+    // MARK: Paper trading
+
+    /// Start a stopped instance or stop a running one, then reload. Returns
+    /// the message to show when the server refuses.
+    func startStop(_ instance: TennisTradingInstance) async -> String? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        let trading = repository().trading
+        do {
+            if instance.running {
+                try await trading.stop(instance.id)
+            } else {
+                try await trading.start(instance.id)
+            }
+        } catch where error.isCancellationOrTaskCancelled {
+            return nil
+        } catch {
+            return TennisTradingFormat.errorText(error)
+        }
+        await refreshNow()
+        return nil
+    }
+
+    /// `DELETE /instances/{id}?force=true`, then reload. Throws so the
+    /// caller can report.
+    func delete(_ id: String) async throws {
+        busy = true
+        defer { busy = false }
+        try await repository().trading.delete(id)
+        await refreshNow()
     }
 }
