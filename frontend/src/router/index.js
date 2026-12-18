@@ -130,6 +130,18 @@ const routes = [
     meta: { requiresAuth: true },
   },
   {
+    path: '/tennis',
+    name: 'tennis',
+    component: () => import('../views/TennisView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
+    path: '/tennis',
+    name: 'tennis',
+    component: () => import('../views/TennisView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
     path: '/strategies',
     name: 'strategies',
     component: () => import('../views/StrategiesView.vue'),

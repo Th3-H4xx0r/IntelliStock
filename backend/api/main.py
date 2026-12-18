@@ -2721,6 +2721,13 @@ from api import brokerage_reveal  # noqa: E402
 
 app.include_router(brokerage_reveal.build_router(get_current_user))
 
+# --- /tennis/*: read-only tennis forecast pages. Prediction only: every route
+# is a GET over the Tennis* tables. Off unless TENNIS_ENABLED=1 ---
+from api import tennis_routes  # noqa: E402
+
+if tennis_routes.enabled():
+    app.include_router(tennis_routes.build_router(get_current_user))
+
 
 @app.get("/tickers", response_class=JSONResponse, operation_id="tickers", openapi_extra=mcp_policy("read"))
 def api_tickers(conn=Depends(conn_dependency), current_user: dict = Depends(get_current_user)):

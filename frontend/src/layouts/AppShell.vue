@@ -6,6 +6,7 @@ import { fullscreenMode } from '../composables/useFullscreen.js'
 import ChatbotDock from '../components/ChatbotDock.vue'
 import SymbolSearch from '../components/SymbolSearch.vue'
 import { openSymbolSearch, symbolSearchShortcut } from '../composables/useSymbolSearch.js'
+import { probeTennis, tennisOn } from '../composables/useTennisSwitch.js'
 // new-logo.png lives in /public/ — served at the root URL without a
 // content hash. If the bytes change and you hit cache issues, bust
 // it with a query string at the call site rather than at the import.
@@ -60,7 +61,7 @@ function logout() {
 }
 
 // Grouped in the original order: trading desk, research tools, settings.
-const navGroups = [
+const baseNavGroups = [
   { label: 'Trading', items: [
     { label: 'Dashboard',  icon: 'dashboard',       to: '/dashboard'   },
     { label: 'AI Analysis', icon: 'insights',       to: '/analysis'    },
@@ -85,6 +86,13 @@ const navGroups = [
   ] },
 ]
 
+// Tennis forecasts appear only while the API serves them (TENNIS_ENABLED=1).
+const navGroups = computed(() => baseNavGroups.map((group) => (
+  group.label === 'Research' && tennisOn.value
+    ? { ...group, items: [...group.items, { label: 'Tennis', icon: 'sports_tennis', to: '/tennis' }] }
+    : group
+)))
+
 watch(
   () => route.fullPath,
   () => {
@@ -93,6 +101,7 @@ watch(
 )
 
 onMounted(() => {
+  probeTennis()
   onResize()
   window.addEventListener('resize', onResize)
   window.addEventListener('keydown', onGlobalKeydown)

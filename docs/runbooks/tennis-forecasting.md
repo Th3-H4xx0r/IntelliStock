@@ -79,3 +79,31 @@ of the pull request plus `docker compose rm -sf tennis-worker`.
 - A WTA season-file id is trusted only when the archive's name for it matches.
 - A tracked market that can no longer be read is listed under
   `refresh_errors` in health; the rest of that venue's read is kept.
+
+## Model versions and promotion
+
+Every forecast stores the id of the model that made it. Promoting a new model
+never rewrites an earlier forecast.
+
+```
+python -m tennis.train reference --raw DIR --save     # the verified 18-input recipe, fitted for the year
+python -m tennis.train candidate --raw DIR --save     # same weights + a confidence scale per tier, with its evaluation
+python -m tennis.train list
+python -m tennis.train promote MODEL_ID               # dry run: prints what would change
+python -m tennis.train promote MODEL_ID --confirm     # a person runs this; nothing else promotes
+```
+
+A candidate is judged on years it never saw: the scale is fitted on
+walk-forward scores for 2015-2023, judged on 2024-2025, and 2026 is not read.
+It passes only if main-tour log loss falls by more than resampling noise.
+`promote` refuses a model that did not pass unless given `--override REASON`,
+and the reason is stored with the pointer.
+
+**First candidate, 2026-12-17 (`temp18-2026`): failed, not promoted.** On
+2024-2025 the scale changed main-tour log loss by +0.000005 (ATP, 5,631
+matches) and -0.0004 (WTA, 5,134 matches), both inside noise. It did help WTA
+lower tiers (-0.0004, 33,153 matches, interval below zero), which is not the
+population the venues list. The reference model is already well calibrated;
+`ref18-2026` stays the model to promote.
+
+Rollback: `promote` the earlier id with `--confirm`.

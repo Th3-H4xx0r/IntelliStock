@@ -13,7 +13,7 @@ import numpy as np
 
 from tennis import names
 from tennis.history import FEATURES, valid_result
-from tennis.model import contributions, predict, validate_artifact
+from tennis.model import contributions, predict, probability, validate_artifact
 from tennis.timeline import RANK_MAX_AGE, RANK_MIN_AGE, Timeline
 
 LAG = 28
@@ -224,7 +224,7 @@ def forecast(fixture: dict, cohort: str, clock: Clock, history, artifact, now: s
     if not np.isfinite(x).all():
         return skip("features_invalid")
     entry = artifact["tours"][fixture["tour"]]
-    p = float(predict(entry["weights"], x))
+    p = probability(entry, x, fixture.get("tier"))
     return {
         **base, "id": f"forward:{fixture['id']}:primary", "status": "issued",
         "p_a": p, "pick": "a" if p > 0.5 else "b",

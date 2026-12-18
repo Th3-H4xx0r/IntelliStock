@@ -90,6 +90,10 @@ class Repository:
     def latest_grade(self, forecast_id):
         return self._latest("TennisGrades", "forecast_id", forecast_id)
 
+    def grades(self, forecast_id) -> list:
+        return sorted(self.s.get_all("TennisGrades", forecast_id, index="forecast_id"),
+                      key=lambda r: r["revision"])
+
     # observations and aliases -------------------------------------------------
     def save_observation(self, doc: dict) -> bool:
         return self.s.insert("TennisObservations", doc, conflict="error").inserted == 1
@@ -119,17 +123,32 @@ class Repository:
         if old is None:
             self.s.insert("TennisModels", doc, conflict="error")
 
+    def models(self) -> list:
+        return self.s.run(self.s.between("TennisModels", "", "\x7f"))
+
+    # stored replay summaries ---------------------------------------------------
+    def save_run(self, doc: dict) -> None:
+        if not str(doc["id"]).startswith("replay:"):
+            raise ValueError("run ids start with replay:")
+        self.s.insert("TennisRuns", doc, conflict="error")
+
+    def runs(self) -> list:
+        return self.s.run(self.s.between("TennisRuns", "replay:", "replay;"))
+
+    def run(self, run_id):
+        return self.s.get("TennisRuns", run_id) if str(run_id).startswith("replay:") else None
+
     def champion(self):
         pointer = self.s.get("TennisRuns", CHAMPION_ID)
         return self.model(pointer["model_id"]) if pointer else None
 
-    def set_champion(self, model_id: str, now: str) -> None:
+    def set_champion(self, model_id: str, now: str, note: str | None = None) -> None:
         if self.model(model_id) is None:
             raise ValueError(f"no such model: {model_id}")
         old = self.s.get("TennisRuns", CHAMPION_ID) or {}
         past = old.get("history", []) + ([{"model_id": old["model_id"], "until": now}] if old else [])
         self.s.insert("TennisRuns", {"id": CHAMPION_ID, "model_id": model_id, "since": now,
-                                     "history": past}, conflict="replace")
+                                     "note": note, "history": past}, conflict="replace")
 
     # worker lease and health --------------------------------------------------
     def acquire_lease(self, owner: str, now: float, ttl: float) -> bool:
