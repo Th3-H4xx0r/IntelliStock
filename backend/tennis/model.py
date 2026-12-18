@@ -50,6 +50,24 @@ def contributions(weights: np.ndarray, row) -> list[tuple[str, float]]:
     return sorted(zip(FEATURES, map(float, parts)), key=lambda kv: -abs(kv[1]))
 
 
+def validate_artifact(doc: dict) -> None:
+    """Raise ValueError unless doc is an intact artifact this code can serve."""
+    import hashlib
+    import json
+
+    body = {k: v for k, v in doc.items() if k != "sha256"}
+    if hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest() != doc.get("sha256"):
+        raise ValueError("model artifact checksum does not match its contents")
+    if tuple(doc.get("features") or ()) != FEATURES or doc.get("lag") != 28:
+        raise ValueError("model artifact has unexpected features or result lag")
+    for tour in ("atp", "wta"):
+        entry = (doc.get("tours") or {}).get(tour) or {}
+        values = [*(entry.get("weights") or []), entry.get("rank_weight")]
+        if len(values) != len(FEATURES) + 1 or not all(
+                isinstance(v, (int, float)) and np.isfinite(v) for v in values):
+            raise ValueError(f"model artifact has unusable weights for {tour}")
+
+
 def walk(days, x, y, lag: int, start_year: int = 2000, stop_year: int = 2025):
     """Refit every 1 January on labels released by then; score that year frozen.
 
