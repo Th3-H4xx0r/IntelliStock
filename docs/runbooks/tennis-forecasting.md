@@ -12,6 +12,7 @@ cannot place an order. Design: `docs/superpowers/specs/2026-12-17-tennis-forecas
 | `TENNIS_WORKER_ENABLED=1` | The `tennis-worker` service captures fixtures, quotes, ranking snapshots and results. Off: it idles. |
 | `TENNIS_FORECASTS_ENABLED=1` | The worker also issues forecasts. Needs the worker on and a promoted model. |
 | `TENNIS_CYCLE_SECONDS` | Seconds between cycles (default 300, minimum 60). |
+| `RETAIN_TENNIS_QUOTES_DAYS` | Days of venue quotes kept (default 400). |
 
 Turn capture on first. A ranking snapshot is usable only when it is 10 to 35
 days old, and only snapshots the worker itself stored exist, so forecasting
@@ -25,6 +26,11 @@ cannot start until capture has run for at least 10 days.
    the current season files into the `tennis_data` volume, and creates its tables.
 2. Check health: the `worker:health` row of `TennisRuns` lists each provider's
    last result, the data fingerprint per tour and the last cycle's counts.
+   `step_errors` lists the steps that failed in the last cycle (`capture`,
+   `forecast`, `grade` or `expire`, with the tour and the message); the other
+   steps and the other tour still ran. `error` (the last cycle failed outright)
+   and `data_error` (the last history load failed) are set to null by the next
+   clean cycle and the next good load.
 3. Store the reference model as a candidate, then promote it by hand:
 
        docker compose exec tennis-worker python -m tennis.train reference --raw /data/tennis/raw --save
@@ -79,6 +85,16 @@ of the pull request plus `docker compose rm -sf tennis-worker`.
 - A WTA season-file id is trusted only when the archive's name for it matches.
 - A tracked market that can no longer be read is listed under
   `refresh_errors` in health; the rest of that venue's read is kept.
+- The worker holds a lease for three cycles and renews it after the daily
+  history load and before each tour; a worker that loses it stops the cycle.
+- The daily history load drops the previous day's histories before building
+  the new ones, and loads WTA (the larger) before ATP, so two days never share
+  memory. If the load fails the worker has no history until a load succeeds:
+  health shows `data: missing` and `data_error`, nothing is captured or
+  forecast, and the load is retried every cycle.
+- Quotes are kept 400 days (`RETAIN_TENNIS_QUOTES_DAYS`), long enough for the
+  longest window `/tennis/metrics` accepts. The worker deletes older ones once a
+  day; `scripts/pg_retention.py --tables TennisQuotes` applies the same window.
 
 ## Model versions and promotion
 

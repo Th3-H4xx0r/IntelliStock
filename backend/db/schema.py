@@ -455,7 +455,13 @@ _SPECS = [
     TableSpec("TennisGrades", indexed_fields=("forecast_id",)),
     TableSpec("TennisObservations", indexed_fields=("provider",)),
     TableSpec("TennisOutcomes", indexed_fields=("fixture_key",)),
-    TableSpec("TennisQuotes", indexed_fields=("fixture_key",), notify=False),
+    # A quote per open match per venue every cycle in the seven hours before the
+    # start. Kept 400 days: /tennis/metrics compares forecasts with venue prices
+    # over windows of up to 400 days (api/tennis_routes.py MAX_WINDOW_DAYS) and
+    # the paper trader reads only the last day. The worker prunes once a day.
+    TableSpec("TennisQuotes", indexed_fields=("fixture_key", "observed_at"), notify=False,
+              retention=RetentionSpec(field="observed_at", days_env="RETAIN_TENNIS_QUOTES_DAYS",
+                                      default_days=400)),
     TableSpec("TennisTrades", indexed_fields=("instance_id",)),   # paper bets, written by tennis_trader
 ]
 
