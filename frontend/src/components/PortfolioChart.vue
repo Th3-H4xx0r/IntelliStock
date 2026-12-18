@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import VueApexCharts from 'vue3-apexcharts'
 import { getToken } from '../utils/auth.js'
 
@@ -8,8 +8,18 @@ const props = defineProps({
   // 'card' — bordered tile (Kalshi pages, chat). 'hero' — the dashboard's
   // headline figure and large chart, drawn straight on the page.
   variant: { type: String, default: 'card' },
+  // Draw this series instead of fetching the account's history (the Tennis
+  // page passes an instance's paper account). Same shape as portfolioData
+  // below; the caller owns the range, so the range buttons hide.
+  history: { type: Object, default: null },
+  // Optional wording: the line under the name, the caption beside the
+  // change, and the text of an empty chart.
+  label: { type: String, default: '' },
+  caption: { type: String, default: '' },
+  emptyText: { type: String, default: '' },
 })
 const isHero = computed(() => props.variant === 'hero')
+const isExternal = computed(() => props.history != null)
 
 const API_BASE = import.meta.env.DEV
   ? '/api'
@@ -170,10 +180,12 @@ const changeCaption = computed(() => {
       ? { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
       : { month: 'short', day: 'numeric', year: 'numeric' })
   }
+  if (props.caption) return props.caption
   return isKalshi.value ? 'Today' : RANGE_CAPTIONS[activeRange.value] || ''
 })
 
 const brokerageLabel = computed(() => {
+  if (props.label) return props.label
   const type = String(props.account.brokerage_type || '').toLowerCase()
   const name = type === 'alpaca' ? 'Alpaca' : type === 'kalshi' ? 'Kalshi' : (props.account.brokerage_type || 'Brokerage')
   const paper = type === 'alpaca' ? props.account.alpaca_paper : /paper|demo/i.test(props.account.account_name || '')
@@ -389,7 +401,11 @@ const chartOptions = computed(() => {
   }
 })
 
-onMounted(() => loadHistory(activeRange.value))
+watch(() => props.history, (h) => { if (h) portfolioData.value = h })
+onMounted(() => {
+  if (isExternal.value) portfolioData.value = props.history
+  else loadHistory(activeRange.value)
+})
 </script>
 
 <template>
@@ -449,7 +465,7 @@ onMounted(() => loadHistory(activeRange.value))
       <div v-if="loading" class="absolute inset-0"></div>
 
       <div v-else-if="!portfolioData || !portfolioData.timestamps?.length" class="absolute inset-0 flex items-center justify-center">
-        <p class="text-sm text-slate-500">{{ error || 'No data for this range' }}</p>
+        <p class="text-sm text-slate-500">{{ error || emptyText || 'No data for this range' }}</p>
       </div>
 
       <VueApexCharts
@@ -465,7 +481,7 @@ onMounted(() => loadHistory(activeRange.value))
          snapshot series and takes no range, so the buttons would offer a
          filter that does nothing. -->
     <div
-      v-if="!isKalshi"
+      v-if="!isKalshi && !isExternal"
       class="flex items-center gap-1"
       :class="isHero ? 'mt-4 pb-4 border-b border-white/[0.06]' : 'px-4 py-3 border-t border-white/[0.05]'"
     >

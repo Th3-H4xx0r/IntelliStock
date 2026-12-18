@@ -50,6 +50,52 @@ export function pct(value, digits = 1) {
   return `${(Number(value) * 100).toFixed(digits)}%`
 }
 
+/** A change with its sign: "+10.4%", "−3.2%"; a value that rounds to zero has none. */
+export function signedPct(value, digits = 1) {
+  if (value == null || !Number.isFinite(Number(value))) return '—'
+  const body = (Math.abs(Number(value)) * 100).toFixed(digits)
+  if (Number(body) === 0) return `${body}%`
+  return `${Number(value) > 0 ? '+' : '−'}${body}%`
+}
+
+/** Gain or loss colour for a number with a direction; a zero or a gap keeps the neutral colour. */
+export function toneOf(value, neutral = 'text-slate-100') {
+  const n = Number(value)
+  if (value == null || !Number.isFinite(n) || n === 0) return neutral
+  return n > 0 ? 'text-gain' : 'text-loss'
+}
+
+// A small label pill, drawn from the app's own message colours (ui-error, msg-ok).
+const CHIP = 'inline-flex items-center gap-1.5 h-6 px-2 rounded-md border text-xs font-medium tabular-nums whitespace-nowrap'
+const CHIP_TONES = {
+  gain: 'border-gain/20 bg-gain/5 text-gain',
+  loss: 'border-loss/20 bg-loss/5 text-loss',
+  neutral: 'border-white/[0.06] bg-raised text-slate-300',
+}
+
+export function chipClass(tone = 'neutral') {
+  return `${CHIP} ${CHIP_TONES[tone] || CHIP_TONES.neutral}`
+}
+
+/** An edge as a chip: green above zero, red below, plain at zero or when missing. */
+export function edgeChip(edge) {
+  const label = signedPct(edge)
+  if (label === '—') return { label, tone: 'neutral' }
+  const r = Math.round(Number(edge) * 1000)
+  return { label, tone: r > 0 ? 'gain' : r < 0 ? 'loss' : 'neutral' }
+}
+
+const JUDGE_N = 30          // below this many graded matches, a difference is not coloured
+
+/** How far the model's hit rate is ahead of another's, in points; coloured once the sample can judge it. */
+export function leadOver(model, other, n) {
+  if (model == null || other == null) return { label: '—', tone: 'text-slate-100' }
+  const pts = (Number(model) - Number(other)) * 100
+  const body = Math.abs(pts).toFixed(1)
+  const label = Number(body) === 0 ? `${body} pts` : `${pts > 0 ? '+' : '−'}${body} pts`
+  return { label, tone: n >= JUDGE_N ? toneOf(Number(body) === 0 ? 0 : pts) : 'text-slate-100' }
+}
+
 function fixed(value, digits = 3) {
   return value == null || Number.isNaN(Number(value)) ? '—' : Number(value).toFixed(digits)
 }
@@ -106,6 +152,16 @@ export function gradeLabel(grade) {
   return { label: word, tone: grade.correct ? 'live' : 'error' }
 }
 
+const NOTES = { incomplete: 'Retirement or walkover', void: 'Market voided' }
+
+/** A graded result as a chip: Correct is green, Wrong is red. */
+export function gradeChip(grade) {
+  if (!grade) return { label: 'Pending', tone: 'neutral', note: '' }
+  if (!grade.graded) return { label: 'Not graded', tone: 'neutral', note: NOTES[grade.excluded] || grade.excluded || '' }
+  const note = grade.final ? '' : 'Awaiting the match record'
+  return grade.correct ? { label: 'Correct', tone: 'gain', note } : { label: 'Wrong', tone: 'loss', note }
+}
+
 /** One table row for a forecast; every probability is restated for the picked player. */
 export function matchRow(row) {
   const base = {
@@ -117,24 +173,33 @@ export function matchRow(row) {
     start: row.scheduled_start || null,
     state: row.state || null,
     cohort: row.cohort ? cohortLabel(row.cohort) : '—',
+    fixtureKey: row.fixture_key || null,
   }
   if (row.status !== 'issued') {
     return { ...base, pick: '—', confidence: '—', ranking: '—', elo: '—', kalshi: '—', polymarket: '—',
-      reasons: [], result: { label: skipLabel(row.reason), tone: 'off' } }
+      kalshiLate: false, polymarketLate: false, edge: edgeChip(null),
+      reasons: [], result: { label: skipLabel(row.reason), tone: 'off' },
+      resultChip: { label: 'Not forecast', tone: 'neutral', note: SKIPS[row.reason] || row.reason || '' } }
   }
-  const forA = row.p_a > 0.5
+  const forA = row.pick ? row.pick === 'a' : row.p_a > 0.5
   const side = (p) => (p == null ? null : forA ? p : 1 - p)
   const quotes = row.quotes || {}
+  const model = side(row.p_a)
+  const kalshi = side(quotes.kalshi?.mid_a)
   return {
     ...base,
     pick: forA ? row.a_name : row.b_name,
-    confidence: pct(side(row.p_a)),
+    confidence: pct(model),
     ranking: pct(side(row.p_rank)),
     elo: pct(side(row.p_elo)),
-    kalshi: pct(side(quotes.kalshi?.mid_a)),
+    kalshi: pct(kalshi),
     polymarket: pct(side(quotes.polymarket?.mid_a)),
+    kalshiLate: Boolean(quotes.kalshi?.late),          // the venue listed the match after the forecast
+    polymarketLate: Boolean(quotes.polymarket?.late),
+    edge: edgeChip(model == null || kalshi == null ? null : model - kalshi),   // model minus Kalshi, for the pick
     reasons: (row.top_contributors || []).slice(0, 3).map(([name]) => contributorLabel(name)),
     result: gradeLabel(row.grade),
+    resultChip: gradeChip(row.grade),
   }
 }
 
@@ -166,6 +231,8 @@ export function venueRows(block) {
       modelBrier: fixed(v.model?.brier),
       venueBrier: fixed(v.venue?.brier),
       note: sampleNote(v.n),
+      modelTone: leadOver(v.model?.accuracy, v.venue?.accuracy, v.n).tone,             // right more often: green
+      brierTone: leadOver(v.venue?.brier, v.model?.brier, v.n).tone,                  // lower error: green
     }
   })
 }
@@ -193,6 +260,7 @@ export function replayRows(summary) {
   if (!summary) return []
   return GROUPS.filter(([key]) => summary[key]).map(([key, group]) => {
     const g = summary[key]
+    const lead = leadOver(g.model?.accuracy, g.ranking?.accuracy, g.model?.n)    // against the higher-ranked rule
     return {
       group,
       n: String(g.model?.n ?? '—'),
@@ -200,6 +268,8 @@ export function replayRows(summary) {
       ranking: pct(g.ranking?.accuracy),
       elo: pct(g.elo?.accuracy),
       brier: fixed(g.model?.brier),
+      lead: lead.label,
+      leadTone: lead.tone,
     }
   })
 }
