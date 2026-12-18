@@ -163,3 +163,11 @@ def test_a_match_with_no_forecast_shows_its_latest_reason_not_its_first(setup, s
     repo.insert_forecast({**base, "id": "forward:k9:skip:missing_rank", "reason": "missing_rank", "issued_at": "2026-12-16T12:00:00Z"})
     rows = [r for r in client.get("/tennis/forecasts?when=upcoming").json()["rows"] if r["fixture_key"] == "k9"]
     assert [r["reason"] for r in rows] == ["ranking_stale"]
+
+
+def test_a_row_says_whether_the_match_is_live(setup, store):
+    client, _state, _app = setup
+    repo = Repository(store)
+    repo.upsert_fixture({**repo.fixture("k3"), "state": "live"}, NOW)
+    rows = {r["fixture_key"]: r for r in client.get("/tennis/forecasts?when=upcoming").json()["rows"]}
+    assert rows["k3"]["state"] == "live" and rows["k4"]["state"] is None

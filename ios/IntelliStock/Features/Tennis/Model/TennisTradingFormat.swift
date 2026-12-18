@@ -207,7 +207,7 @@ extension TennisTradeRow {
         let b = t.bName.flatMap { $0.isEmpty ? nil : $0 } ?? "Player B"
         let match = "\(a) v \(b)"
         let tournament = t.tournament.flatMap { $0.isEmpty ? nil : $0 }
-        let decided = t.decidedAt.map { fmtDateTime($0) }
+        let decided = t.decidedAt.map { TennisFormat.when($0) }
         let edge = t.edge.map { TennisFormat.pct($0) }
         guard t.isBuy else {
             self.init(

@@ -115,6 +115,7 @@ export function matchRow(row) {
     surface: row.surface || '—',
     tour: (row.tour || '').toUpperCase(),
     start: row.scheduled_start || null,
+    state: row.state || null,
     cohort: row.cohort ? cohortLabel(row.cohort) : '—',
   }
   if (row.status !== 'issued') {
@@ -201,4 +202,24 @@ export function replayRows(summary) {
       brier: fixed(g.model?.brier),
     }
   })
+}
+
+// A match time in the viewer's own timezone, with the zone named: "Dec 17, 22:05 CST".
+export function whenLocal(iso, timeZone) {
+  if (!iso) return '—'
+  const parts = new Intl.DateTimeFormat('en-US', {
+    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short', timeZone,
+  }).formatToParts(new Date(iso))
+  const get = (type) => parts.find((p) => p.type === type)?.value
+  return `${get('month')} ${get('day')}, ${get('hour')}:${get('minute')} ${get('timeZoneName')}`
+}
+
+// What a match is doing now, from the venue's state and the clock.
+export function matchStatus(state, start, now = new Date().toISOString()) {
+  if (state === 'live') return { label: 'Live now', dot: 'ui-dot-live', verb: 'started' }
+  if (state === 'closed') return { label: 'Finished', dot: 'ui-dot-off', verb: 'started' }
+  const past = start && new Date(start) <= new Date(now)
+  if (state === 'open' && past) return { label: 'Start time passed', dot: 'ui-dot-warn', verb: 'was due' }
+  if (past) return { label: '', dot: '', verb: 'started' }
+  return { label: '', dot: '', verb: 'starts' }
 }
