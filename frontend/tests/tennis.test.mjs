@@ -2,8 +2,9 @@ import { test } from 'node:test'
 import { whenLocal, matchStatus } from '../src/utils/tennis.js'
 import assert from 'node:assert/strict'
 import {
-  FEATURE_LABELS, calibrationRows, cohortLabel, contributorLabel, forecastQuery, gradeLabel, healthState,
-  interval, matchRow, metricsQuery, pct, replayRows, sampleNote, skipLabel, venueRows,
+  FEATURE_LABELS, calibrationRows, chipClass, cohortLabel, contributorLabel, edgeChip, forecastQuery, gradeChip,
+  gradeLabel, healthState, interval, leadOver, matchRow, metricsQuery, pct, replayRows, sampleNote, signedPct,
+  skipLabel, toneOf, venueRows,
 } from '../src/utils/tennis.js'
 
 test('pct formats a share and leaves gaps as a dash', () => {
@@ -100,7 +101,8 @@ test('venueRows put the model and each venue on the same matches', () => {
   const rows = venueRows(block)
   assert.deepEqual(rows[0], {
     venue: 'Kalshi', matched: '4 of 10', modelAccuracy: '75.0%', venueAccuracy: '50.0%',
-    modelBrier: '0.200', venueBrier: '0.220', note: '4 graded matches: too few to judge' })
+    modelBrier: '0.200', venueBrier: '0.220', note: '4 graded matches: too few to judge',
+    modelTone: 'text-slate-100', brierTone: 'text-slate-100' })      // too few matches to call it
   assert.equal(rows[1].venue, 'Polymarket')
   assert.equal(rows[1].modelAccuracy, '—')
   assert.deepEqual(venueRows(null), [])
@@ -123,7 +125,9 @@ test('replayRows flatten a stored replay summary', () => {
     main_2024_2025: { model: { n: 5, accuracy: 0.6, brier: 0.24 }, ranking: { accuracy: 0.6 }, elo: { accuracy: 0.6 } },
   })
   assert.deepEqual(rows.map((r) => r.group), ['All matches', 'ATP, main tour', 'Main tour, 2024 to 2025'])
-  assert.deepEqual(rows[0], { group: 'All matches', n: '90', model: '67.0%', ranking: '64.0%', elo: '66.0%', brier: '0.210' })
+  assert.deepEqual(rows[0], { group: 'All matches', n: '90', model: '67.0%', ranking: '64.0%', elo: '66.0%', brier: '0.210',
+    lead: '+3.0 pts', leadTone: 'text-gain' })
+  assert.equal(rows[2].leadTone, 'text-slate-100')            // 5 matches: too few to colour
   assert.deepEqual(replayRows(null), [])
 })
 
@@ -144,4 +148,83 @@ test('matchStatus says what the match is doing now', () => {
   assert.deepEqual(matchStatus(null, '2026-12-10T09:00:00Z', now), { label: '', dot: '', verb: 'started' })
   assert.equal(matchRow({ id: 'x', status: 'skipped', reason: 'started', a_name: 'A', b_name: 'B', state: 'live',
     scheduled_start: '2026-12-18T04:05:00Z' }).state, 'live')
+})
+
+test('signedPct puts a sign on a change and a dash on a gap', () => {
+  assert.equal(signedPct(0.10436168436592547), '+10.4%')
+  assert.equal(signedPct(-0.0321), '−3.2%')
+  assert.equal(signedPct(0), '0.0%')
+  assert.equal(signedPct(0.00004), '0.0%')               // rounds to nothing: no sign
+  assert.equal(signedPct(null), '—')
+  assert.equal(signedPct(undefined), '—')
+  assert.equal(signedPct(Number.NaN), '—')
+})
+
+test('toneOf colours only a number with a direction', () => {
+  assert.equal(toneOf(5), 'text-gain')
+  assert.equal(toneOf(-0.2), 'text-loss')
+  assert.equal(toneOf(0), 'text-slate-100')
+  assert.equal(toneOf(null), 'text-slate-100')
+  assert.equal(toneOf(undefined, 'text-slate-400'), 'text-slate-400')
+})
+
+test('chipClass draws a chip from the gain and loss tokens', () => {
+  assert.match(chipClass('gain'), /text-gain/)
+  assert.match(chipClass('gain'), /bg-gain\/5/)
+  assert.match(chipClass('loss'), /text-loss/)
+  assert.match(chipClass('neutral'), /text-slate-300/)
+  assert.equal(chipClass('mystery'), chipClass('neutral'))
+  assert.equal(chipClass(), chipClass('neutral'))
+})
+
+test('edgeChip is green above zero, red below and plain when missing', () => {
+  assert.deepEqual(edgeChip(0.10436168436592547), { label: '+10.4%', tone: 'gain' })
+  assert.deepEqual(edgeChip(-0.031), { label: '−3.1%', tone: 'loss' })
+  assert.deepEqual(edgeChip(0.0004), { label: '0.0%', tone: 'neutral' })
+  assert.deepEqual(edgeChip(null), { label: '—', tone: 'neutral' })
+})
+
+test('matchRow compares the model with Kalshi for the picked player', () => {
+  const base = { id: 'f', status: 'issued', a_name: 'Alan Able', b_name: 'Bob Baker', fixture_key: 'wta|1|2|3', quotes: {} }
+  const b = matchRow({ ...base, p_a: 0.3, pick: 'b',
+    quotes: { kalshi: { mid_a: 0.44, late: false }, polymarket: { mid_a: 0.4, late: true } } })
+  assert.equal(b.pick, 'Bob Baker')
+  assert.equal(b.confidence, '70.0%')
+  assert.equal(b.kalshi, '56.0%')                       // Kalshi's price for Bob is 1 - mid_a
+  assert.equal(b.polymarket, '60.0%')
+  assert.deepEqual(b.edge, { label: '+14.0%', tone: 'gain' })
+  assert.equal(b.kalshiLate, false)
+  assert.equal(b.polymarketLate, true)
+  assert.equal(b.fixtureKey, 'wta|1|2|3')
+  const a = matchRow({ ...base, p_a: 0.6, pick: 'a', quotes: { kalshi: { mid_a: 0.7 } } })
+  assert.deepEqual(a.edge, { label: '−10.0%', tone: 'loss' })
+  assert.deepEqual(matchRow({ ...base, p_a: 0.6, pick: 'a', quotes: { kalshi: null } }).edge, { label: '—', tone: 'neutral' })
+  assert.equal(matchRow({ ...base, p_a: 0.6, pick: 'b' }).pick, 'Bob Baker')       // the API's pick wins
+  const skip = matchRow({ ...base, status: 'skipped', reason: 'started' })
+  assert.deepEqual(skip.edge, { label: '—', tone: 'neutral' })
+  assert.equal(skip.kalshiLate, false)
+  assert.deepEqual(skip.resultChip, { label: 'Not forecast', tone: 'neutral', note: 'first seen after the match began' })
+})
+
+test('gradeChip colours a result green or red', () => {
+  assert.deepEqual(gradeChip({ graded: true, correct: true, final: true }), { label: 'Correct', tone: 'gain', note: '' })
+  assert.deepEqual(gradeChip({ graded: true, correct: false, final: false }), { label: 'Wrong', tone: 'loss', note: 'Awaiting the match record' })
+  assert.deepEqual(gradeChip({ graded: false, excluded: 'void' }), { label: 'Not graded', tone: 'neutral', note: 'Market voided' })
+  assert.deepEqual(gradeChip(null), { label: 'Pending', tone: 'neutral', note: '' })
+  assert.deepEqual(matchRow({ id: 'r', status: 'issued', a_name: 'A', b_name: 'B', p_a: 0.7,
+    grade: { graded: true, correct: true, final: true } }).resultChip, { label: 'Correct', tone: 'gain', note: '' })
+})
+
+test('leadOver says how far the model is ahead of a simple rule', () => {
+  assert.deepEqual(leadOver(0.673, 0.642, 120), { label: '+3.1 pts', tone: 'text-gain' })
+  assert.deepEqual(leadOver(0.6, 0.642, 120), { label: '−4.2 pts', tone: 'text-loss' })
+  assert.deepEqual(leadOver(0.673, 0.642, 12), { label: '+3.1 pts', tone: 'text-slate-100' })   // too few to judge
+  assert.deepEqual(leadOver(null, 0.6, 100), { label: '—', tone: 'text-slate-100' })
+})
+
+test('venueRows colour the model only when the sample can judge it', () => {
+  const block = { graded: 60, kalshi: { n: 40, model: { accuracy: 0.7, brier: 0.21 }, venue: { accuracy: 0.65, brier: 0.2 } } }
+  const [k] = venueRows(block)
+  assert.equal(k.modelTone, 'text-gain')                // right more often than Kalshi
+  assert.equal(k.brierTone, 'text-loss')                // but a worse (higher) Brier score
 })
