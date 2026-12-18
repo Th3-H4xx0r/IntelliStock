@@ -80,17 +80,10 @@ struct TennisTradingFormatTests {
 
     // MARK: Bets
 
-    @Test func betsAreHeadedWithTheInstancesName() {
-        #expect(TennisTradingFormat.betsTitle("Underdogs") == "Underdogs: bets and skips")
-    }
-
-    /// The note under Bets' heading, and the demo account's problem when it has one.
-    @Test func theBetsNoteSaysWhenTheDemoAccountHasAProblem() {
-        #expect(TennisTradingFormat.betsNote(instance([:])) == TennisTradingFormat.bookNote)
-        #expect(
-            TennisTradingFormat.betsNote(instance(["health": ["error": "demo login failed"]]))
-                == "Newest first. Profit counts the paper bet at the real Kalshi price, less Kalshi's fee · Demo account problem: demo login failed"
-        )
+    /// The demo account's problem, for the hero; none when it has none.
+    @Test func theHeroSaysWhenTheDemoAccountHasAProblem() {
+        #expect(TennisTradingFormat.problemNote(instance([:])) == nil)
+        #expect(TennisTradingFormat.problemNote(instance(["health": ["error": "demo login failed"]])) == "Demo account problem: demo login failed")
     }
 
     @Test func aPresetTheServerNoLongerListsReadsAsCustom() throws {
@@ -120,70 +113,36 @@ struct TennisTradingFormatTests {
         #expect(TennisInstanceStatus.crashed.tone == .error)
     }
 
-    // MARK: Trade rows
-
-    @Test func anOpenBet() {
-        let row = TennisTradeRow(trade(["status": "open"]))
-        #expect(row.match == "Alan Able v Bob Baker")
-        #expect(row.tournament == "Doha")
-        #expect(row.decision == "Bought Bob Baker: 71 at 42¢")
-        #expect(row.isBet)
-        #expect(row.edge == "6.3%")
-        #expect(row.stake == "$29.82")
-        #expect(row.demo == "Order resting")
-        #expect(row.result == "Open")
-        #expect(row.resultTone == .flat)
-    }
+    // MARK: Bet and skip rows
 
     @Test func aBetOnPlayerANamesA() {
-        #expect(TennisTradeRow(trade(["side": "a"])).decision == "Bought Alan Able: 71 at 42¢")
+        #expect(TennisBetDisplay(trade(["side": "a"])).backed == "Alan Able")
+        #expect(TennisBetDisplay(trade(["side": "b"])).backed == "Bob Baker")
     }
 
-    @Test func settledBetsSayWonOrLostWithTheProfit() {
-        let won = TennisTradeRow(trade(["status": "settled", "won": true, "pnl_cents": 3996,
-                                        "demo": ["status": "resting", "closed": true, "filled": 30]]))
-        #expect(won.result == "Won +$39.96")
-        #expect(won.resultTone == .gain)
+    @Test func settledBetsSayHowMuchOfTheDemoOrderFilled() {
+        let won = TennisBetDisplay(trade(["status": "settled", "won": true, "pnl_cents": 3996,
+                                          "demo": ["status": "resting", "closed": true, "filled": 30]]))
+        #expect(won.pnl == TennisSigned(text: "+$39.96", tone: .gain))
         #expect(won.demo == "Filled 30 of 71")
 
-        let lost = TennisTradeRow(trade(["status": "settled", "won": false, "pnl_cents": -3104,
-                                         "demo": ["status": "rejected", "error": "x"]]))
-        #expect(lost.result == "Lost \u{2212}$31.04")
-        #expect(lost.resultTone == .loss)
+        let lost = TennisBetDisplay(trade(["status": "settled", "won": false, "pnl_cents": -3104,
+                                           "demo": ["status": "rejected", "error": "x"]]))
+        #expect(lost.pnl == TennisSigned(text: "\u{2212}$31.04", tone: .loss))
         #expect(lost.demo == "Order refused")
     }
 
-    @Test func aVoidMatchReturnsTheStake() {
-        let row = TennisTradeRow(trade(["status": "void", "demo": ["status": "no_account"]]))
-        #expect(row.result == "Void, stake returned")
-        #expect(row.resultTone == .flat)
-        #expect(row.demo == "Paper only")
-    }
-
-    @Test func aSkipSaysWhyAndShowsNoStake() {
-        let row = TennisTradeRow(trade(["action": "skip", "status": "skipped", "reason": "no_edge", "edge": 0.0332,
-                                        "side": .null, "price_cents": .null, "contracts": .null, "stake_cents": .null,
-                                        "demo": .null]))
-        #expect(row.decision == "No bet: the price was too close to the model")
-        #expect(!row.isBet)
-        #expect(row.edge == "3.3%")
-        #expect(row.stake == nil)
-        #expect(row.demo == nil)
-        #expect(row.result == nil)
+    @Test func aPaperOnlyBetSaysSo() {
+        #expect(TennisBetDisplay(trade(["status": "void", "demo": ["status": "no_account"]])).demo == "Paper only")
     }
 
     @Test func missingNamesAndNumbersFallBack() {
-        let row = TennisTradeRow(TennisTrade(json: ["id": "x", "action": "skip", "reason": "mystery"]))
-        #expect(row.match == "Player A v Player B")
-        #expect(row.tournament == nil)
-        #expect(row.decided == nil)
-        #expect(row.edge == nil)
-        #expect(row.decision == "No bet: mystery")
-    }
-
-    @Test func theDecisionTimeIsTheUtcStampInLocalTime() {
-        let row = TennisTradeRow(trade([:]))
-        #expect(row.decided == TennisFormat.when("2026-12-20T04:10:00Z"))
+        let skip = TennisSkipDisplay(TennisTrade(json: ["id": "x", "action": "skip", "reason": "mystery"]))
+        #expect(skip.match == "Player A v Player B")
+        #expect(skip.place == "—")
+        #expect(skip.edge == TennisSigned(text: "—", tone: .flat))
+        #expect(skip.reason == "Mystery")
+        #expect(skip.wouldBack == nil)
     }
 
     @Test(arguments: [
@@ -196,11 +155,8 @@ struct TennisTradingFormatTests {
     ])
     func skipReasonsInPlainWords(reason: String, text: String) {
         #expect(TennisTradingFormat.skipReason(reason) == text)
-        #expect(TennisTradeRow(trade(["action": "skip", "reason": .string(reason)])).decision == "No bet: \(text)")
-    }
-
-    @Test func aSkipWithNoReasonIsJustNoBet() {
-        #expect(TennisTradeRow(trade(["action": "skip", "reason": .null])).decision == "No bet")
+        #expect(TennisSkipDisplay(trade(["action": "skip", "reason": .string(reason)])).reason
+            == text.prefix(1).uppercased() + text.dropFirst())
     }
 
     @Test(arguments: [
@@ -214,14 +170,14 @@ struct TennisTradingFormatTests {
         ("expired", "Order expired"),
     ])
     func demoExchangeWords(status: String, text: String) {
-        #expect(TennisTradeRow(trade(["demo": ["status": .string(status)]])).demo == text)
+        #expect(TennisBetDisplay(trade(["demo": ["status": .string(status)]])).demo == text)
     }
 
     @Test func aClosedOrderSaysHowMuchFilledUnlessRefused() {
-        #expect(TennisTradeRow(trade(["demo": ["status": "canceled", "closed": true]])).demo == "Filled 0 of 71")
-        #expect(TennisTradeRow(trade(["demo": ["status": "rejected", "closed": true]])).demo == "Order refused")
-        #expect(TennisTradeRow(trade(["demo": .null])).demo == nil)
-        #expect(TennisTradeRow(trade(["demo": [:]])).demo == nil)
+        #expect(TennisBetDisplay(trade(["demo": ["status": "canceled", "closed": true]])).demo == "Filled 0 of 71")
+        #expect(TennisBetDisplay(trade(["demo": ["status": "rejected", "closed": true]])).demo == "Order refused")
+        #expect(TennisBetDisplay(trade(["demo": .null])).demo == nil)
+        #expect(TennisBetDisplay(trade(["demo": [:]])).demo == nil)
     }
 
     @Test func theAccountLineNamesTheDemoAccount() {

@@ -43,18 +43,6 @@ nonisolated enum TennisFormat {
         return f.string(from: date) + name
     }
 
-    /// What a match is doing now, or nil when it simply has not started.
-    static func status(state: String?, start: (any DartDateInput)?, now: Date = Date()) -> String? {
-        switch state {
-        case "live": return "Live now"
-        case "closed": return "Finished"
-        case "open":
-            guard let date = parseDateTime(start), date <= now else { return nil }
-            return "Start time passed"
-        default: return nil
-        }
-    }
-
     /// `0.675` → `67.5%`; null → an em dash.
     static func pct(_ value: Double?, digits: Int = 1) -> String {
         guard let value, value.isFinite else { return dash }
@@ -145,26 +133,40 @@ extension TennisGradeLabel {
 /// probability shown is restated for the pick. A skipped match shows no
 /// numbers, only why it was not forecast.
 nonisolated struct TennisMatchDisplay: Equatable, Sendable {
+    let fixtureKey: String
     /// `A v B`.
     let title: String
     /// `tournament · surface`.
     let subtitle: String
+    /// The start in local time with the zone named.
     let start: String
+    /// What the match is doing now.
+    let phase: TennisMatchPhase
     /// `Not forecast: …` for a skipped match.
     let skipNote: String?
     let pickName: String?
+    /// The player the pick is against.
+    let opponent: String?
     let model: String
     let kalshi: String
     let polymarket: String
+    /// The model's probability for the pick minus Kalshi's; nil without both.
+    let edge: TennisSigned?
+    /// The venue listed the match after the forecast was issued.
+    let kalshiLate: Bool
+    let polymarketLate: Bool
     let grade: TennisGradeLabel
 
-    init(_ f: TennisForecast) {
+    init(_ f: TennisForecast, now: Date = Date()) {
         let dash = TennisFormat.dash
+        fixtureKey = f.fixtureKey
         title = "\(f.aName) v \(f.bName)"
         subtitle = "\(f.tournament ?? dash) · \(f.surface ?? dash)"
-        let status = TennisFormat.status(state: f.state, start: f.scheduledStart).map { " · \($0)" } ?? ""
-        start = (f.scheduledStart.map { TennisFormat.when($0) } ?? dash) + status
+        start = f.scheduledStart.map { TennisFormat.when($0) } ?? dash
+        phase = TennisMatchPhase(state: f.state, start: f.scheduledStart, now: now)
         grade = TennisGradeLabel(f.grade)
+        kalshiLate = f.kalshi?.late ?? false
+        polymarketLate = f.polymarket?.late ?? false
         if f.isSkipped {
             skipNote = TennisFormat.skipNote(f.reason)
         } else {
@@ -172,16 +174,23 @@ nonisolated struct TennisMatchDisplay: Equatable, Sendable {
         }
         guard !f.isSkipped, let pA = f.pA else {
             pickName = nil
+            opponent = nil
             model = dash
             kalshi = dash
             polymarket = dash
+            edge = nil
             return
         }
-        let pickIsA = pA > 0.5
+        // The server's pick when it sends one; else A when the model gives A more than half.
+        let pickIsA = f.pick.map { $0 == "a" } ?? (pA > 0.5)
         pickName = pickIsA ? f.aName : f.bName
-        model = TennisFormat.pct(TennisFormat.forPick(pA, pickIsA: pickIsA))
-        kalshi = TennisFormat.pct(TennisFormat.forPick(f.kalshi?.midA, pickIsA: pickIsA))
+        opponent = pickIsA ? f.bName : f.aName
+        let pModel = TennisFormat.forPick(pA, pickIsA: pickIsA)
+        let pKalshi = TennisFormat.forPick(f.kalshi?.midA, pickIsA: pickIsA)
+        model = TennisFormat.pct(pModel)
+        kalshi = TennisFormat.pct(pKalshi)
         polymarket = TennisFormat.pct(TennisFormat.forPick(f.polymarket?.midA, pickIsA: pickIsA))
+        edge = pModel.flatMap { m in pKalshi.map { TennisSigned.pct(m - $0) } }
     }
 }
 
@@ -271,6 +280,8 @@ nonisolated struct TennisVenueRow: Hashable, Sendable {
     let market: String
     /// `Too few to judge` under 30 matches with a price.
     let note: String?
+    /// The model's accuracy minus the market's, in points; nil without both.
+    var gap: TennisSigned? = nil
 }
 
 nonisolated struct TennisQualityDisplay: Equatable, Sendable {
@@ -279,6 +290,9 @@ nonisolated struct TennisQualityDisplay: Equatable, Sendable {
     let sample: String
     /// The higher-ranked and higher-rated player, on the same matches.
     let baselines: [TennisLabelledValue]
+    /// The model's accuracy over each simple rule's, in points.
+    let vsRanking: TennisSigned
+    let vsRating: TennisSigned
     let brier: String
     let logLoss: String
     let counts: [TennisLabelledValue]
@@ -294,6 +308,8 @@ nonisolated struct TennisQualityDisplay: Equatable, Sendable {
             TennisLabelledValue(label: "Higher-ranked player", value: TennisFormat.pct(m.ranking.accuracy)),
             TennisLabelledValue(label: "Higher-rated player", value: TennisFormat.pct(m.elo.accuracy)),
         ]
+        vsRanking = .points(Self.gap(m.model.accuracy, m.ranking.accuracy))
+        vsRating = .points(Self.gap(m.model.accuracy, m.elo.accuracy))
         brier = TennisFormat.fixed(m.model.brier)
         logLoss = TennisFormat.fixed(m.model.logLoss)
 
@@ -330,11 +346,18 @@ nonisolated struct TennisQualityDisplay: Equatable, Sendable {
                     matched: "\(n) of \(graded) graded matches",
                     model: TennisFormat.pct(block?.model.accuracy),
                     market: TennisFormat.pct(block?.venue.accuracy),
-                    note: n < TennisFormat.minimumSample ? "Too few to judge" : nil
+                    note: n < TennisFormat.minimumSample ? "Too few to judge" : nil,
+                    gap: Self.gap(block?.model.accuracy, block?.venue.accuracy).map { TennisSigned.points($0) }
                 )
             }
         } else {
             venues = []
         }
+    }
+
+    /// `a − b`, or nil without both.
+    private static func gap(_ a: Double?, _ b: Double?) -> Double? {
+        guard let a, let b, a.isFinite, b.isFinite else { return nil }
+        return a - b
     }
 }

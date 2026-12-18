@@ -145,6 +145,23 @@ nonisolated struct TennisTradingSummary: Hashable, Sendable {
     let stakedCents: Int?
     /// Profit over the money staked on settled bets; nil before any settle.
     let roi: Double?
+
+    // Newer servers send these; an older one leaves them out (nil).
+
+    /// Paper money not tied up in open bets.
+    var cashCents: Int? = nil
+    /// Paper money in open bets, at cost.
+    var atRiskCents: Int? = nil
+    /// The open bets' profit or loss at the live Kalshi price.
+    var unrealizedCents: Int? = nil
+    /// `equityCents` plus `unrealizedCents`: the account's value now.
+    var markedEquityCents: Int? = nil
+    /// Settled bets won, 0...1.
+    var winRate: Double? = nil
+    /// The bets' mean edge, as a fraction.
+    var avgEdge: Double? = nil
+    /// What the model expects the open bets to make.
+    var expectedCents: Int? = nil
 }
 
 extension TennisTradingSummary {
@@ -159,9 +176,23 @@ extension TennisTradingSummary {
             open: j["open"].intOr(0),
             skipped: j["skipped"].intOr(0),
             stakedCents: j["staked_cents"].int,
-            roi: j["roi"].double
+            roi: j["roi"].double,
+            cashCents: tennisCents(j["cash_cents"]),
+            atRiskCents: tennisCents(j["at_risk_cents"]),
+            unrealizedCents: tennisCents(j["unrealized_cents"]),
+            markedEquityCents: tennisCents(j["marked_equity_cents"]),
+            winRate: j["win_rate"].double,
+            avgEdge: j["avg_edge"].double,
+            expectedCents: tennisCents(j["expected_cents"])
         )
     }
+}
+
+/// Cents the server may send with a fraction (a live price times the
+/// contracts), to the nearest cent; nil when absent or not a number.
+nonisolated func tennisCents(_ j: JSON) -> Int? {
+    guard let value = j.double, value.isFinite else { return nil }
+    return Int(value.rounded())
 }
 
 /// The Kalshi demo account an instance also sends its orders to.
@@ -209,6 +240,8 @@ nonisolated struct TennisDemoOrder: Hashable, Sendable {
     let filled: Int?
     /// The order is done: what filled is all that will.
     let closed: Bool
+    /// The exchange's reason when it refused the order.
+    var error: String? = nil
 }
 
 /// One decision: a paper bet (`action` `buy`) or a skip, with why.
@@ -234,6 +267,25 @@ nonisolated struct TennisTrade: Hashable, Sendable, Identifiable {
     let won: Bool?
     let pnlCents: Int?
     let demo: TennisDemoOrder?
+    /// The model's probability that the backed player wins.
+    let p: Double?
+    /// The model's probability that player A wins.
+    let pA: Double?
+    let fixtureKey: String?
+    /// UTC, `YYYY-MM-DDTHH:MM:SSZ`.
+    let scheduledStart: String?
+    let settledAt: String?
+    /// What the match is doing: `open` (not started), `live` or `closed`.
+    let matchState: String?
+    /// The backed side's live price per contract, in cents.
+    let markCents: Double?
+    let markAt: String?
+    /// The contracts at the live price.
+    let valueCents: Int?
+    /// An open bet's profit or loss at the live price, after the fee.
+    let unrealizedCents: Int?
+    /// The profit if the backed player wins, after the fee.
+    let toWinCents: Int?
 
     var isBuy: Bool { action == "buy" }
 
@@ -255,8 +307,24 @@ nonisolated struct TennisTrade: Hashable, Sendable, Identifiable {
         won = j["won"].boolValue
         pnlCents = j["pnl_cents"].int
         demo = j["demo"].isObject
-            ? TennisDemoOrder(status: j["demo"]["status"].string, filled: j["demo"]["filled"].int, closed: j["demo"]["closed"].bool)
+            ? TennisDemoOrder(
+                status: j["demo"]["status"].string,
+                filled: j["demo"]["filled"].int,
+                closed: j["demo"]["closed"].bool,
+                error: j["demo"]["error"].string.flatMap { $0.isEmpty ? nil : $0 }
+            )
             : nil
+        p = j["p"].double
+        pA = j["p_a"].double
+        fixtureKey = j["fixture_key"].string.flatMap { $0.isEmpty ? nil : $0 }
+        scheduledStart = j["scheduled_start"].string
+        settledAt = j["settled_at"].string
+        matchState = j["state"].string
+        markCents = j["mark_cents"].double.flatMap { $0.isFinite ? $0 : nil }
+        markAt = j["mark_at"].string
+        valueCents = tennisCents(j["value_cents"])
+        unrealizedCents = tennisCents(j["unrealized_cents"])
+        toWinCents = tennisCents(j["to_win_cents"])
     }
 }
 
@@ -272,6 +340,53 @@ nonisolated struct TennisInstanceBook: Hashable, Sendable {
         summary = TennisTradingSummary(json: j["summary"])
         trades = j["trades"].objectElements.map(TennisTrade.init(json:))
     }
+
+    /// The matches the instance bet on (skips are not bets).
+    var betFixtureKeys: Set<String> {
+        Set(trades.filter(\.isBuy).compactMap(\.fixtureKey))
+    }
+}
+
+/// One point of an instance's value over time.
+nonisolated struct TennisEquityPoint: Hashable, Sendable {
+    let at: Date
+    let equityCents: Int
+}
+
+/// GET /tennis/instances/{id}/equity: the paper account's value over time,
+/// oldest first, open bets valued at the live Kalshi price.
+nonisolated struct TennisEquity: Hashable, Sendable {
+    let startCents: Int?
+    let points: [TennisEquityPoint]
+
+    /// A point without a readable time or value is left out.
+    init(json j: JSON) {
+        startCents = j["start_cents"].int
+        points = j["points"].objectElements.compactMap { p in
+            guard let at = p["t"].string.flatMap({ DartDateTime.tryParse($0) }),
+                  let cents = tennisCents(p["equity_cents"])
+            else { return nil }
+            return TennisEquityPoint(at: at, equityCents: cents)
+        }
+    }
+}
+
+/// The linked Kalshi demo account, in dollars.
+nonisolated struct TennisDemoBalance: Hashable, Sendable {
+    let value: Double
+    let cash: Double
+    /// Open positions on the demo exchange.
+    let positions: Int
+}
+
+/// What an instance's hero shows beside its book. Neither is needed for
+/// the book: each is nil when it could not be read (an older server has no
+/// value history; a demo account can be down), and `demoError` says why
+/// the demo account could not be read.
+nonisolated struct TennisInstanceExtras: Hashable, Sendable {
+    var equity: TennisEquity?
+    var demo: TennisDemoBalance?
+    var demoError: String?
 }
 
 /// The instance list's data, above every view of the Tennis screen: the
@@ -337,6 +452,50 @@ nonisolated struct TennisTradingRepository: Sendable {
     /// GET /tennis/instances/{id}/trades
     func book(_ id: String) async throws -> TennisInstanceBook {
         TennisInstanceBook(json: try await client.get("/tennis/instances/\(id)/trades"))
+    }
+
+    /// GET /tennis/instances/{id}/equity
+    func equity(_ id: String) async throws -> TennisEquity {
+        TennisEquity(json: try await client.get("/tennis/instances/\(id)/equity"))
+    }
+
+    /// The linked Kalshi demo account's value, cash and open positions
+    /// (`/brokerages/{id}/kalshi/portfolio` and `/positions`).
+    func demoBalance(_ brokerageId: String) async throws -> TennisDemoBalance {
+        let kalshi = KalshiRepository(client: client)
+        async let portfolio = kalshi.portfolio(brokerageId)
+        async let positions = kalshi.positions(brokerageId)
+        let p = try await portfolio
+        return TennisDemoBalance(value: p.value, cash: p.cash, positions: try await positions.count)
+    }
+
+    /// The value history and, when one is linked, the demo account, read
+    /// together. A failure of either is kept off the book; only
+    /// cancellation throws.
+    func extras(_ id: String, account: String?) async throws -> TennisInstanceExtras {
+        async let equity = Self.attempt { try await self.equity(id) }
+        async let demo = Self.attempt { () async throws -> TennisDemoBalance? in
+            guard let account else { return nil }
+            return try await self.demoBalance(account)
+        }
+        var extras = TennisInstanceExtras()
+        if case .success(let value) = try await equity { extras.equity = value }
+        switch try await demo {
+        case .success(let value): extras.demo = value
+        case .failure(let error): extras.demoError = TennisTradingFormat.errorText(error)
+        }
+        return extras
+    }
+
+    /// `work`'s failure as a value; cancellation still throws.
+    private static func attempt<Value: Sendable>(_ work: () async throws -> Value) async throws -> Result<Value, any Error> {
+        do {
+            return .success(try await work())
+        } catch where error.isCancellationOrTaskCancelled {
+            throw error
+        } catch {
+            return .failure(error)
+        }
     }
 
     /// POST /tennis/instances; returns the new instance's id. It starts stopped.

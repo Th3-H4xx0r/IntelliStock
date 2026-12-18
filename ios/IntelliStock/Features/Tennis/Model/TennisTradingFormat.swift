@@ -20,6 +20,10 @@ nonisolated enum TennisTradingFormat {
         "no_edge": "the price was too close to the model",
         "outside_strategy": "outside this strategy's rules",
         "no_price": "no usable Kalshi price before the start",
+        "no_kalshi_market": "Kalshi had no market for the match",
+        "no_quote": "no usable Kalshi price",
+        "stale_quote": "the Kalshi price was too old",
+        "started": "the match had already started",
         "too_small": "the stake would not buy one contract",
         "no_forecast": "no forecast was issued",
     ]
@@ -49,10 +53,39 @@ nonisolated enum TennisTradingFormat {
         skipReasons[reason] ?? reason
     }
 
-    /// `No bet: <why>`.
-    static func skipDecision(_ reason: String?) -> String {
-        guard let reason, !reason.isEmpty else { return "No bet" }
-        return "No bet: " + skipReason(reason)
+    /// Why a match was skipped, as a sentence: `The price was too close to the model`.
+    static func skipSentence(_ reason: String?) -> String {
+        guard let reason, !reason.isEmpty else { return "No reason given" }
+        let words = skipReason(reason)
+        return words.prefix(1).uppercased() + words.dropFirst()
+    }
+
+    /// Dollars (a Kalshi balance) as `$1,001.40`; nil is a dash.
+    static func dollarAmount(_ dollars: Double?) -> String {
+        guard let dollars, dollars.isFinite else { return TennisFormat.dash }
+        return self.dollars(Int((dollars * 100).rounded()))
+    }
+
+    /// A price per contract: `73¢`, `58.5¢` (one decimal at most); nil is a dash.
+    static func cents(_ value: Double?) -> String {
+        guard let value, value.isFinite else { return TennisFormat.dash }
+        return (value < 0 ? minus : "") + centsNumber(abs(value)) + "¢"
+    }
+
+    /// A non-negative price to one decimal, without a trailing `.0`.
+    static func centsNumber(_ value: Double) -> String {
+        let tenths = (value * 10).rounded() / 10
+        return tenths == tenths.rounded() ? String(Int(tenths)) : dartToStringAsFixed(tenths, 1)
+    }
+
+    /// The change from `startCents` to `valueCents`: `+$4.04 (+0.4%)`, in
+    /// its colour. Nil without both; no percent from a zero start.
+    static func change(_ valueCents: Int?, from startCents: Int?) -> TennisSigned? {
+        guard let valueCents, let startCents else { return nil }
+        let diff = valueCents - startCents
+        let money = TennisSigned.money(diff)
+        guard startCents != 0 else { return money }
+        return TennisSigned(text: "\(money.text) (\(TennisSigned.pct(Double(diff) / Double(startCents)).text))", tone: money.tone)
     }
 
     /// What the demo exchange did with the bet's order; nil when there is
@@ -68,14 +101,9 @@ nonisolated enum TennisTradingFormat {
 
     static func deleteTitle(_ name: String) -> String { "Delete \(name)?" }
 
-    /// Bets' heading: `Underdogs: bets and skips`.
-    static func betsTitle(_ name: String) -> String { "\(name): bets and skips" }
-
-    /// The note under Bets' heading, with the demo account's problem when it has one.
-    static func betsNote(_ instance: TennisTradingInstance) -> String {
-        [bookNote, instance.healthError.map { "Demo account problem: \($0)" }]
-            .compactMap { $0 }
-            .joined(separator: " · ")
+    /// The demo account's last problem, for the hero; nil when it has none.
+    static func problemNote(_ instance: TennisTradingInstance) -> String? {
+        instance.healthError.map { "Demo account problem: \($0)" }
     }
 
     /// The account line on an instance's screen.
@@ -122,6 +150,51 @@ nonisolated enum TennisMoneyTone: Hashable, Sendable {
             return
         }
         self = cents > 0 ? .gain : cents < 0 ? .loss : .flat
+    }
+}
+
+/// A signed figure as the screen shows it, with the colour it reads in:
+/// gain for a plus, loss for a minus, quiet grey for what rounds to zero
+/// or is missing. Losses carry U+2212.
+nonisolated struct TennisSigned: Hashable, Sendable {
+    let text: String
+    let tone: TennisMoneyTone
+
+    /// A missing figure: a dash, uncoloured.
+    static let missing = TennisSigned(text: TennisFormat.dash, tone: .flat)
+
+    /// A fraction as a percent with one decimal: `0.104` → `+10.4%`.
+    static func pct(_ fraction: Double?) -> TennisSigned {
+        guard let fraction, fraction.isFinite else { return missing }
+        return make(fraction, magnitude: dartToStringAsFixed(abs(fraction) * 100, 1), suffix: "%")
+    }
+
+    /// A difference of two fractions in percentage points: `0.05` → `+5.0 pts`.
+    static func points(_ fraction: Double?) -> TennisSigned {
+        guard let fraction, fraction.isFinite else { return missing }
+        return make(fraction, magnitude: dartToStringAsFixed(abs(fraction) * 100, 1), suffix: " pts")
+    }
+
+    /// A price move per contract: `+1.5¢`.
+    static func cents(_ cents: Double?) -> TennisSigned {
+        guard let cents, cents.isFinite else { return missing }
+        return make(cents, magnitude: TennisTradingFormat.centsNumber(abs(cents)), suffix: "¢")
+    }
+
+    /// Profit or loss in cents: `+$4.04`, `−$27.76`, `$0.00`.
+    static func money(_ cents: Int?) -> TennisSigned {
+        guard let cents else { return missing }
+        return TennisSigned(text: TennisTradingFormat.dollars(cents, signed: true), tone: TennisMoneyTone(cents: cents))
+    }
+
+    /// `magnitude` is the figure as shown, unsigned: one that reads as zero
+    /// carries no sign and no colour.
+    private static func make(_ value: Double, magnitude: String, suffix: String) -> TennisSigned {
+        let shown = Double(magnitude) ?? 0
+        guard shown != 0 else { return TennisSigned(text: magnitude + suffix, tone: .flat) }
+        return value > 0
+            ? TennisSigned(text: "+" + magnitude + suffix, tone: .gain)
+            : TennisSigned(text: TennisTradingFormat.minus + magnitude + suffix, tone: .loss)
     }
 }
 
@@ -175,79 +248,22 @@ nonisolated struct TennisInstanceRow: Equatable, Sendable {
 extension TennisInstanceRow {
     nonisolated init(_ instance: TennisTradingInstance, strategies: TennisStrategies?) {
         let s = instance.summary
+        // The value at the live price when the server sends it; the profit
+        // since the start, open bets included, else the settled profit.
+        let value = s.markedEquityCents ?? s.equityCents
+        let profit = value.flatMap { v in s.startCents.map { v - $0 } } ?? s.pnlCents
         self.init(
             id: instance.id,
             name: instance.name,
             strategy: strategies?.strategyName(instance.preset) ?? "Custom",
             status: TennisInstanceStatus(instance),
             account: instance.account?.name ?? TennisTradingFormat.paperOnly,
-            value: TennisTradingFormat.dollars(s.equityCents),
-            profit: TennisTradingFormat.dollars(s.pnlCents, signed: true),
-            profitTone: TennisMoneyTone(cents: s.pnlCents),
+            value: TennisTradingFormat.dollars(value),
+            profit: TennisTradingFormat.dollars(profit, signed: true),
+            profitTone: TennisMoneyTone(cents: profit),
             record: s.bets > 0 ? "\(s.won) won, \(s.settled - s.won) lost, \(s.open) open" : "No bets yet",
             roi: TennisFormat.pct(s.roi),
             running: instance.running
-        )
-    }
-}
-
-/// One decision in an instance's book. A skip has no stake, order or result.
-nonisolated struct TennisTradeRow: Equatable, Sendable {
-    let id: String
-    /// `A v B`.
-    let match: String
-    let tournament: String?
-    /// When it was decided, in local time.
-    let decided: String?
-    /// `Bought Bob Baker: 71 at 42¢` or `No bet: <why>`.
-    let decision: String
-    let isBet: Bool
-    let edge: String?
-    let stake: String?
-    /// What the demo exchange did with the order.
-    let demo: String?
-    /// `Open`, `Won +$39.96`, `Lost −$31.04` or `Void, stake returned`.
-    let result: String?
-    let resultTone: TennisMoneyTone
-}
-
-extension TennisTradeRow {
-    nonisolated init(_ t: TennisTrade) {
-        let a = t.aName.flatMap { $0.isEmpty ? nil : $0 } ?? "Player A"
-        let b = t.bName.flatMap { $0.isEmpty ? nil : $0 } ?? "Player B"
-        let match = "\(a) v \(b)"
-        let tournament = t.tournament.flatMap { $0.isEmpty ? nil : $0 }
-        let decided = t.decidedAt.map { TennisFormat.when($0) }
-        let edge = t.edge.map { TennisFormat.pct($0) }
-        guard t.isBuy else {
-            self.init(
-                id: t.id, match: match, tournament: tournament, decided: decided,
-                decision: TennisTradingFormat.skipDecision(t.reason), isBet: false, edge: edge,
-                stake: nil, demo: nil, result: nil, resultTone: .flat
-            )
-            return
-        }
-        let player = t.side == "a" ? a : b
-        let result: String
-        let tone: TennisMoneyTone
-        switch t.status {
-        case "settled":
-            let won = t.won == true
-            result = "\(won ? "Won" : "Lost") \(TennisTradingFormat.dollars(t.pnlCents, signed: true))"
-            tone = won ? .gain : .loss
-        case "void":
-            result = "Void, stake returned"
-            tone = .flat
-        default:
-            result = "Open"
-            tone = .flat
-        }
-        self.init(
-            id: t.id, match: match, tournament: tournament, decided: decided,
-            decision: "Bought \(player): \(t.contracts ?? 0) at \(t.priceCents ?? 0)¢", isBet: true, edge: edge,
-            stake: TennisTradingFormat.dollars(t.stakeCents),
-            demo: TennisTradingFormat.demoLabel(t.demo, contracts: t.contracts),
-            result: result, resultTone: tone
         )
     }
 }

@@ -208,4 +208,138 @@ struct TennisTradingRepositoryTests {
         let client = stub.client
         #expect(TennisRepository(client: client).trading.client === client)
     }
+
+    // MARK: Live marks, the value history and the demo account
+
+    /// The fields the live marks added are read when the server sends them.
+    @Test func theSummaryReadsTheLiveMarkFields() throws {
+        let s = try TennisTradingFixtures.markedSummaryValue()
+        #expect(s.cashCents == 82960)
+        #expect(s.atRiskCents == 17040)
+        #expect(s.unrealizedCents == -2131)
+        #expect(s.markedEquityCents == 97869)
+        #expect(s.winRate == nil)
+        #expect(s.avgEdge == 0.0917)
+        #expect(s.expectedCents == 1520)
+    }
+
+    /// An older server leaves every new field out: each reads as nil.
+    @Test func anOlderSummaryLeavesTheNewFieldsNil() throws {
+        let s = try TennisTradingFixtures.bookValue().summary
+        #expect(s.cashCents == nil)
+        #expect(s.atRiskCents == nil)
+        #expect(s.unrealizedCents == nil)
+        #expect(s.markedEquityCents == nil)
+        #expect(s.winRate == nil)
+        #expect(s.avgEdge == nil)
+        #expect(s.expectedCents == nil)
+        #expect(TennisTradingSummary(json: ["win_rate": 0.5]).winRate == 0.5)
+    }
+
+    @Test func aBetReadsItsLiveMark() throws {
+        let t = try TennisTradingFixtures.markedBetValue()
+        #expect(t.p == 0.8481586843659255)
+        #expect(t.fixtureKey == "wta|213889|221354|739964")
+        #expect(t.scheduledStart == "2026-12-18T10:30:00Z")
+        #expect(t.markCents == 70.5)
+        #expect(t.markAt == "2026-12-18T06:50:00Z")
+        // Fractional cents round to the nearest cent.
+        #expect(t.valueCents == 4865)
+        #expect(t.unrealizedCents == -269)
+        #expect(t.toWinCents == 1767)
+        #expect(t.matchState == "open")
+        #expect(t.settledAt == nil)
+        #expect(t.demo == TennisDemoOrder(status: "resting", filled: nil, closed: false))
+    }
+
+    @Test func aBetFromAnOlderServerHasNoMark() throws {
+        let t = try TennisTradingFixtures.bookValue().trades[0]
+        #expect(t.p == 0.5)
+        #expect(t.markCents == nil)
+        #expect(t.markAt == nil)
+        #expect(t.valueCents == nil)
+        #expect(t.unrealizedCents == nil)
+        #expect(t.toWinCents == nil)
+        #expect(t.matchState == nil)
+        #expect(TennisTrade(json: ["demo": ["status": "rejected", "error": "insufficient funds"]]).demo?.error == "insufficient funds")
+    }
+
+    @Test func theBookListsTheMatchesItBetOn() throws {
+        let book = try TennisTradingFixtures.bookValue()
+        // Skips are not bets.
+        #expect(book.betFixtureKeys == ["atp:finals:sinner-alcaraz", "wta:brisbane:cole-diaz"])
+    }
+
+    @Test func theValueHistoryDecodesOldestFirst() async throws {
+        let stub = DataStub(json: TennisTradingFixtures.equity)
+        let equity = try await repo(stub).equity("t1")
+        #expect(stub.last?.method == "GET")
+        #expect(stub.last?.path == "/tennis/instances/t1/equity")
+        #expect(equity.startCents == 100000)
+        #expect(equity.points.map(\.equityCents) == [99904, 99773])
+        #expect(equity.points.map(\.at) == [
+            DartDateTime.tryParse("2026-12-18T06:33:56Z")!,
+            DartDateTime.tryParse("2026-12-18T07:00:51Z")!,
+        ])
+    }
+
+    /// A point without a time or a value is left out; an empty history is empty.
+    @Test func theValueHistoryDropsUnreadablePoints() {
+        let equity = TennisEquity(json: ["points": [
+            ["t": "2026-12-18T06:33:56Z", "equity_cents": 99904],
+            ["t": "not a time", "equity_cents": 1],
+            ["t": "2026-12-18T07:00:51Z"],
+        ]])
+        #expect(equity.startCents == nil)
+        #expect(equity.points.map(\.equityCents) == [99904])
+        #expect(TennisEquity(json: ["start_cents": 100000, "points": []]).points.isEmpty)
+    }
+
+    @Test func theDemoAccountReadsItsBalanceAndPositions() async throws {
+        let stub = DataStub()
+        stub.handler = { request in
+            request.path.hasSuffix("/positions") ? (200, TennisTradingFixtures.kalshiPositions) : (200, TennisTradingFixtures.kalshiPortfolio)
+        }
+        let balance = try await repo(stub).demoBalance("d1")
+        #expect(Set(stub.requests.map(\.path)) == ["/brokerages/d1/kalshi/portfolio", "/brokerages/d1/kalshi/positions"])
+        #expect(stub.requests.allSatisfy { $0.method == "GET" })
+        #expect(balance == TennisDemoBalance(value: 1001.4, cash: 1000.83, positions: 1))
+    }
+
+    /// The hero's extras load beside the book, and neither failure stops it:
+    /// an older server has no value history, and a demo account can be down.
+    @Test func extrasReadTheHistoryAndTheDemoAccount() async throws {
+        let stub = DataStub()
+        stub.handler = { request in
+            switch request.path {
+            case "/tennis/instances/t1/equity": (200, TennisTradingFixtures.equity)
+            case "/brokerages/d1/kalshi/portfolio": (200, TennisTradingFixtures.kalshiPortfolio)
+            case "/brokerages/d1/kalshi/positions": (200, TennisTradingFixtures.kalshiPositions)
+            default: (404, TennisFixtures.notFound)
+            }
+        }
+        let extras = try await repo(stub).extras("t1", account: "d1")
+        #expect(extras.equity?.points.count == 2)
+        #expect(extras.demo == TennisDemoBalance(value: 1001.4, cash: 1000.83, positions: 1))
+        #expect(extras.demoError == nil)
+    }
+
+    @Test func extrasTolerateFailures() async throws {
+        let stub = DataStub()
+        stub.handler = { request in
+            request.path.hasPrefix("/brokerages") ? (502, #"{"detail": "demo login failed"}"#) : (404, TennisFixtures.notFound)
+        }
+        let extras = try await repo(stub).extras("t1", account: "d1")
+        #expect(extras.equity == nil)
+        #expect(extras.demo == nil)
+        #expect(extras.demoError == "demo login failed")
+    }
+
+    @Test func aPaperOnlyInstanceAsksForNoDemoAccount() async throws {
+        let stub = DataStub(json: TennisTradingFixtures.equity)
+        let extras = try await repo(stub).extras("t2", account: nil)
+        #expect(stub.requests.map(\.path) == ["/tennis/instances/t2/equity"])
+        #expect(extras.demo == nil)
+        #expect(extras.demoError == nil)
+    }
 }

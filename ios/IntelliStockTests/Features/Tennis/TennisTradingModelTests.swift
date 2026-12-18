@@ -24,6 +24,9 @@ import Testing
             case ("GET", "/tennis/instances"): return (200, instances)
             case ("GET", "/tennis/instances/t1/trades"): return book
             case ("GET", "/tennis/instances/t2/trades"): return (200, TennisTradingFixtures.freshBook)
+            case ("GET", "/tennis/instances/t1/equity"): return (200, TennisTradingFixtures.equity)
+            case ("GET", "/brokerages/d1/kalshi/portfolio"): return (200, TennisTradingFixtures.kalshiPortfolio)
+            case ("GET", "/brokerages/d1/kalshi/positions"): return (200, TennisTradingFixtures.kalshiPositions)
             case ("GET", "/brokerages"): return (200, TennisTradingFixtures.brokerages)
             case ("POST", "/tennis/instances"): return write.0 == 200 ? (200, TennisTradingFixtures.created) : write
             case ("GET", _): return (404, TennisFixtures.notFound)
@@ -48,6 +51,11 @@ import Testing
         return nil
     }
 
+    private func extras(_ model: TennisModel) -> TennisInstanceExtras? {
+        if case .on(let s)? = model.state.value { return s.extras }
+        return nil
+    }
+
     // MARK: The list and Bets
 
     /// The web page calls the view Bets: the picked instance's bets.
@@ -56,14 +64,20 @@ import Testing
         #expect(TennisTab.trading.label == "Bets")
     }
 
-    /// Until one is picked, Bets shows the first instance's, as the web page does.
+    /// Until one is picked, Bets shows the first instance's, as the web page
+    /// does, with its value over time and its demo account for the hero.
     @Test func betsReadsTheInstancesThenTheFirstInstancesBets() async throws {
         let stub = routedStub()
         let model = screen(stub)
         await model.setTab(.trading)
         #expect(stub.requests.first?.path == "/tennis/health")
-        #expect(Set(stub.requests.dropFirst().dropLast().map(\.path)) == ["/tennis/strategies", "/tennis/instances"])
-        #expect(stub.requests.last?.path == "/tennis/instances/t1/trades")
+        #expect(Set(stub.requests.dropFirst().prefix(2).map(\.path)) == ["/tennis/strategies", "/tennis/instances"])
+        #expect(Set(stub.requests.dropFirst(3).map(\.path)) == [
+            "/tennis/instances/t1/trades", "/tennis/instances/t1/equity",
+            "/brokerages/d1/kalshi/portfolio", "/brokerages/d1/kalshi/positions",
+        ])
+        #expect(extras(model)?.equity?.points.count == 2)
+        #expect(extras(model)?.demo == TennisDemoBalance(value: 1001.4, cash: 1000.83, positions: 1))
         // The tour filter does not apply to instances.
         #expect(stub.requests.allSatisfy { $0.queryItems.isEmpty })
         let list = try #require(trading(model))
@@ -81,11 +95,15 @@ import Testing
         let model = screen(stub)
         await model.refreshNow()
         #expect(model.tab == .upcoming)
-        #expect(!stub.requests.contains { $0.path.hasSuffix("/trades") })
+        // Upcoming reads only the first instance's bets, to mark its matches.
+        #expect(stub.requests.filter { $0.path.hasSuffix("/trades") }.map(\.path) == ["/tennis/instances/t1/trades"])
 
+        let before = stub.requests.count
         await model.showBets("t2")
         #expect(model.tab == .trading)
-        #expect(stub.requests.last?.path == "/tennis/instances/t2/trades")
+        #expect(stub.requests.dropFirst(before).contains { $0.path == "/tennis/instances/t2/trades" })
+        // A paper-only instance has no demo account to read.
+        #expect(!stub.requests.dropFirst(before).contains { $0.path.hasPrefix("/brokerages") })
         #expect(book(model)?.instance.id == "t2")
         #expect(book(model)?.trades.isEmpty == true)
         #expect(model.selectedInstance == "t2")
@@ -100,7 +118,8 @@ import Testing
         let stub = routedStub()
         let model = screen(stub)
         await model.showBets("t9")
-        #expect(stub.requests.last?.path == "/tennis/instances/t1/trades")
+        #expect(stub.requests.contains { $0.path == "/tennis/instances/t1/trades" })
+        #expect(!stub.requests.contains { $0.path == "/tennis/instances/t9/trades" })
         #expect(book(model)?.instance.id == "t1")
         #expect(model.selectedInstance == "t1")
     }
@@ -202,11 +221,16 @@ import Testing
         let stub = routedStub()
         let model = detail(stub)
         #expect(model.state.isLoading)
-        #expect(TennisInstanceModel.interval == .seconds(60))
+        #expect(TennisInstanceModel.interval == .seconds(30))
         await model.refreshNow()
-        #expect(Set(stub.requests.map(\.path)) == ["/tennis/instances/t1/trades", "/tennis/strategies"])
+        #expect(Set(stub.requests.map(\.path)) == [
+            "/tennis/instances/t1/trades", "/tennis/strategies", "/tennis/instances/t1/equity",
+            "/brokerages/d1/kalshi/portfolio", "/brokerages/d1/kalshi/positions",
+        ])
         let loaded = try #require(model.state.value)
         #expect(loaded.book.trades.count == 3)
+        #expect(loaded.extras.equity?.points.count == 2)
+        #expect(loaded.extras.demo?.positions == 1)
         #expect(loaded.strategies.presets.count == 3)
         #expect(loaded.book.instance.name == "Underdogs")
     }
@@ -248,7 +272,7 @@ import Testing
         #expect(stub.last?.queryItems == ["force": "true"])
     }
 
-    @Test func theInstanceScreenPollsEverySixtySecondsAndPausesInTheBackground() async {
+    @Test func theInstanceScreenPollsEveryThirtySecondsAndPausesInTheBackground() async {
         let stub = routedStub()
         let model = detail(stub)
         let clock = ManualClock()
@@ -256,17 +280,17 @@ import Testing
         let poll = Task { await model.poll(lifecycle: lifecycle, sleep: clock.sleep) }
 
         #expect(await eventually { model.state.value != nil && clock.pendingCount == 1 })
-        #expect(clock.requested == [.seconds(60)])
-        #expect(stub.requests.count == 2)
+        #expect(clock.requested == [.seconds(30)])
+        #expect(stub.requests.count == 5)
 
         lifecycle.handle(.background)
         #expect(await eventually { clock.pendingCount == 0 })
         await clock.advance(by: .seconds(600))
-        #expect(stub.requests.count == 2)
+        #expect(stub.requests.count == 5)
 
         lifecycle.handle(.active)
-        await clock.advance(by: .seconds(60))
-        #expect(await eventually { stub.requests.count == 4 })
+        await clock.advance(by: .seconds(30))
+        #expect(await eventually { stub.requests.count == 10 })
 
         poll.cancel()
         await poll.value
