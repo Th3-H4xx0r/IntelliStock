@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from tennis.providers import ProviderError, http, iso
-from tennis.providers import espn, kalshi, polymarket, tml
+from tennis.providers import espn, kalshi, polymarket, tml, wta
 
 FX = Path(__file__).parent / "fixtures" / "tennis"
 NOW = "2026-12-18T01:00:00Z"
@@ -169,7 +169,8 @@ def test_tml_frame_keeps_names_ages_and_the_archive_columns(tmp_path):
     frame = tml.frame(path, "main")
     assert frame.iloc[0].winner_id == "B0BI" and frame.iloc[0].tier == "main"
     assert frame.iloc[0].winner_name == "Sebastian Baez" and frame.iloc[0].loser_age == 28.6
-    assert "winner_rank" not in frame.columns          # the feed's rank is never used
+    assert (frame.iloc[0].winner_rank, frame.iloc[0].loser_rank) == (43, 38)     # each player's rank that week
+    assert "draw_size" not in frame.columns
 
 
 class FakeResponse:
@@ -204,3 +205,41 @@ def test_get_json_raises_provider_error_when_attempts_run_out(monkeypatch, reply
     with pytest.raises(ProviderError):
         http.get_json("https://x/y", attempts=3)
     assert len(calls) == (1 if reply.status_code == 404 else 3)       # a 404 is not retried
+
+
+def test_wta_ranking_pages_parse_to_date_and_rows():
+    row = lambda i, name, rank: {"player": {"id": i, "fullName": name}, "ranking": rank,      # noqa: E731
+                                 "rankedAt": "2026-12-07T00:00:00Z"}
+    pages = [[row(324166, "Elena Rybakina", 1)], [row(9, "Wendy Wide", 301)]]
+    assert wta.parse(pages) == ("2026-12-07", [("324166", "Elena Rybakina", 1), ("9", "Wendy Wide", 301)])
+    with pytest.raises(ProviderError):
+        wta.parse([[]])
+    with pytest.raises(ProviderError):
+        wta.parse([[row(1, "A", 1), row(1, "A", 2)]])
+    with pytest.raises(ProviderError):
+        wta.parse([[{"player": {}, "ranking": 1}]])
+
+
+def test_tml_frame_keeps_the_rank_columns_when_the_file_has_them(tmp_path):
+    import pandas as pd
+    from tennis.archive import COLUMNS
+    cols = COLUMNS + tml.EXTRA
+    pd.DataFrame([[1] * len(cols)], columns=cols).to_csv(tmp_path / "2026.csv", index=False)
+    assert "winner_rank" not in tml.frame(tmp_path / "2026.csv", "main").columns          # an older file
+    pd.DataFrame([[1] * (len(cols) + 2)], columns=cols + tml.RANKS).to_csv(tmp_path / "2026.csv", index=False)
+    assert list(tml.frame(tmp_path / "2026.csv", "main")[tml.RANKS].iloc[0]) == [1, 1]
+
+
+def test_this_weeks_tournaments_give_a_new_event_its_surface(tmp_path):
+    from tennis import data, tournaments
+    (tmp_path / "challenger_ongoing_tourneys.csv").write_text(
+        "tourney_name,surface,tourney_level,tourney_date,winner_name\nGuanzate,Hard,C,20261214,X\n")
+    (tmp_path / "wta_ongoing_tourneys.csv").write_text("")
+    frames = data.ongoing_frames(tmp_path, "atp")
+    assert [(tour, tier) for tour, tier, _ in frames] == [("atp", "aux")]
+    found = tournaments.from_history(frames).resolve("atp", "Guanzate")
+    assert (found.surface, found.tier) == ("Hard", "aux")
+    assert data.ongoing_frames(tmp_path, "wta") == [] and data.ongoing_frames(None, "atp") == []
+    listing = {"files": [{"name": "ongoing_tourneys.csv", "url": "https://stats.tennismylife.org/data/ongoing_tourneys.csv"},
+                         {"name": "2026.csv", "url": "https://stats.tennismylife.org/data/2026.csv"}]}
+    assert [f.name for f in tml.ongoing(listing)] == ["ongoing_tourneys.csv"]

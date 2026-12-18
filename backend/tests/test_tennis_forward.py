@@ -413,3 +413,31 @@ def test_same_family_name_and_birth_date_links_a_respelled_given_name():
     out = data.merge_season("atp", Directory(base), frame)
     assert out.a == [7] and out.incomplete == set() and out.new_players == []
     assert out.linked == [("S0SS", "Aleksandr Shevchenko", 7)]
+
+
+def test_season_rows_carry_each_players_rank_that_week():
+    born_a, born_b = date(2000, 1, 1).toordinal(), date(1999, 1, 1).toordinal()
+    base = [Player(1, "atp", "Alan Able", born_a, MON - 400), Player(2, "atp", "Bob Baker", born_b, MON - 400)]
+    day = date(2026, 11, 16).toordinal()
+    frame = season([[20261116, "t1", "A1", "B2", "R32", "6-4 6-4", "Hard", 3, 80, "Doha", "C",
+                     "Alan Able", "Bob Baker", (day - born_a) / 365.25, (day - born_b) / 365.25]])
+    assert data.merge_season("atp", Directory(base), frame).ranks == []          # a file without rank columns
+    frame["winner_rank"], frame["loser_rank"] = [230.0], [float("nan")]
+    assert data.merge_season("atp", Directory(base), frame).ranks == [(day, 1, 230)]
+
+
+def test_each_player_is_ranked_by_the_latest_rank_seen_in_the_last_25_days():
+    d = lambda m, dd: date(2026, m, dd).toordinal()                      # noqa: E731
+    lists = [{"id": "espn:atp:2026-11-26", "provider": "espn", "tour": "atp", "as_of": "2026-11-26",
+              "rows": [["e1", "Alan Able", 5]]},
+             {"id": "wta:wta:2026-11-23", "provider": "wta", "tour": "wta", "as_of": "2026-11-23",
+              "rows": [["w1", "Alan Able", 1]]}]
+    seen = [(d(11, 16), 2, 230), (d(11, 30), 2, 229), (d(10, 19), "tml:Z9", 440), (d(11, 26), 1, 9)]
+    out = dict(forward.rank_releases(lists, seen, DIRECTORY, "atp"))
+    assert out[d(11, 13)] == {"tml:Z9": 440}                             # 25 days old: still counted
+    assert out[d(11, 25)] == {2: 230}                                    # 26 days old: dropped
+    assert out[d(12, 4)] == {1: 5, 2: 229}                               # a list beats a match row of its day
+    assert out[d(12, 22)] == {2: 229}
+    assert max(out) == d(11, 30) + 26 and out[max(out)] == {}            # nothing is carried past 25 days
+    assert sorted(out) == list(range(min(out), max(out) + 1))            # one table a day
+    assert forward.rank_releases([], [], DIRECTORY, "atp") == []

@@ -23,6 +23,8 @@ TOURS = ("atp", "wta")
 QUOTE_WINDOW = 7 * 3600          # keep quotes from seven hours before the start
 GRADE_WINDOW_DAYS = 45
 EXPIRE_DAYS = 21
+RANK_LISTS = ("espn", "wta", "tennisabstract")      # providers whose stored ranking lists are read
+DEEP_EVERY = 3600                                    # seconds between reads of a full-depth list
 
 
 def enabled(name: str) -> bool:
@@ -71,6 +73,14 @@ def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool) -> Counter:
             as_of, rows = page
             done["ranking_snapshots"] += repo.save_observation({
                 "id": f"espn:{tour}:{as_of}", "provider": "espn", "tour": tour, "as_of": as_of,
+                "rows": [list(r) for r in rows], "first_seen": now})
+
+    for tour in getattr(feeds, "deep_tours", ()):
+        page = attempt(f"ranks:{tour}", lambda: feeds.deep_rankings(tour))
+        if page and page[1]:
+            as_of, rows = page
+            done["ranking_snapshots"] += repo.save_observation({
+                "id": f"wta:{tour}:{as_of}", "provider": "wta", "tour": tour, "as_of": as_of,
                 "rows": [list(r) for r in rows], "first_seen": now})
 
     approved = {(a["provider"], a["tour"], a["key"]): a.get("player") for a in repo.aliases("approved")}
@@ -134,8 +144,9 @@ def _forecast(repo, history, tour, approved, now, done) -> None:
             due.append((fixture, cohort))
     if not due:
         return
-    history.rankings = forward.snapshot_releases(
-        repo.observations("espn"), history.directory, tour, approved)
+    lists = [o for provider in RANK_LISTS for o in repo.observations(provider)]
+    history.rankings = forward.rank_releases(
+        lists, getattr(history, "rank_obs", ()), history.directory, tour, approved)
     clock, model = forward.Clock(history), repo.champion()
     for fixture, cohort in sorted(due, key=lambda d: d[0]["anchor_day"]):
         if _already_forecast(repo, fixture):
@@ -211,8 +222,9 @@ class LiveFeeds:
     """The real providers. Each call is a public GET."""
 
     def __init__(self):
-        from tennis.providers import espn, kalshi, polymarket
-        self._espn, self._kalshi, self._pm = espn, kalshi, polymarket
+        from tennis.providers import espn, kalshi, polymarket, wta
+        self._espn, self._kalshi, self._pm, self._wta = espn, kalshi, polymarket, wta
+        self.deep_tours, self._deep_at = ("wta",), 0.0
         self._milestones, self.refresh_errors = (None, None), {}
         self.venues = {"polymarket": self._polymarket, "kalshi": self._kalshi_read}
 
@@ -220,6 +232,14 @@ class LiveFeeds:
         if tour == TOURS[0]:
             self.refresh_errors = {}                     # first read of a cycle
         return self._espn.fetch(tour)
+
+    def deep_rankings(self, tour):
+        """The WTA's full list, read at most once every DEEP_EVERY seconds; None in between."""
+        if tour != "wta" or time.time() - self._deep_at < DEEP_EVERY:
+            return None
+        page = self._wta.fetch()
+        self._deep_at = time.time()
+        return page
 
     def _each(self, refresh, keys) -> list:
         """Refresh tracked keys; one dead key costs only itself, and is reported in health."""
@@ -262,7 +282,8 @@ def load_histories(raw_dir, tml_dir) -> dict:
     except (ValueError, OSError):
         archive.download(raw_dir)
     try:
-        for season in tml.files(tml.listing(), 2026):
+        listing = tml.listing()
+        for season in tml.files(listing, 2026) + tml.ongoing(listing):
             tml.download(season, tml_dir)
     except ProviderError as exc:
         print(f"tennis-worker: season files not refreshed: {exc}", flush=True)

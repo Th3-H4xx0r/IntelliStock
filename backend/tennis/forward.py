@@ -180,11 +180,42 @@ def snapshot_releases(observations, directory, tour: str, approved=None) -> list
         day = date.fromisoformat(obs["as_of"]).toordinal()
         ranks = {}
         for _, name, rank in obs["rows"]:
-            found = _who(directory, "espn", tour, name, day, approved)
+            found = _who(directory, obs.get("provider", "espn"), tour, name, day, approved)
             if found.status == "resolved":
                 ranks[found.player.key] = int(rank)
         out.append((day, ranks))
     return sorted(out, key=lambda r: r[0])
+
+
+RANK_WINDOW = RANK_MAX_AGE - RANK_MIN_AGE
+RANK_HISTORY = 120          # days of rank sightings kept; nothing older can still be in use
+
+
+def rank_releases(observations, seen, directory, tour: str, approved=None) -> list:
+    """One (day, {player: rank}) table for every day, oldest first.
+
+    A table holds each player's latest rank sighted in the RANK_WINDOW days to
+    its date: on a stored ranking list, or in seen, the (day, player, rank)
+    rows read from match files. The timeline adopts a table at RANK_MIN_AGE
+    days old, so every rank in use is RANK_MIN_AGE to RANK_MAX_AGE days old.
+    The last table, a day past the window, is empty: nothing is carried on.
+    """
+    by_day = {}
+    for day, player, rank in seen:
+        by_day.setdefault(int(day), {})[player] = int(rank)
+    for day, ranks in snapshot_releases(observations, directory, tour, approved):
+        by_day.setdefault(day, {}).update(ranks)                # a list beats a match row of its day
+    if not by_day:
+        return []
+    days = sorted(by_day)
+    out = []
+    for day in range(max(days[0], days[-1] - RANK_HISTORY), days[-1] + RANK_WINDOW + 2):
+        table = {}
+        for d in days:
+            if day - RANK_WINDOW <= d <= day:
+                table.update(by_day[d])
+        out.append((day, table))
+    return out
 
 
 # forecasts --------------------------------------------------------------------

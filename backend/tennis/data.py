@@ -38,6 +38,7 @@ class Season:
     suspects: list = field(default_factory=list)     # (new key, name, archive key it may be)
     linked: list = field(default_factory=list)       # (season id, name, archive key) by surname and birth date
     results: dict = field(default_factory=dict)
+    ranks: list = field(default_factory=list)        # (day, player, official rank that week)
 
 
 @dataclass
@@ -56,6 +57,7 @@ class History:
     results: dict
     fingerprint: str
     rankings: list = field(default_factory=list)     # (day, {player: rank}) releases, oldest first
+    rank_obs: list = field(default_factory=list)     # (day, player, rank) read from the season files
 
 
 def merge_season(tour: str, directory: Directory, frame) -> Season:
@@ -108,6 +110,9 @@ def merge_season(tour: str, directory: Directory, frame) -> Season:
     for row in d.itertuples(index=False):
         w = player(str(row.winner_id), row.winner_name, row.winner_age, row.day)
         l = player(str(row.loser_id), row.loser_name, row.loser_age, row.day)
+        for key, rank in ((w, getattr(row, "winner_rank", None)), (l, getattr(row, "loser_rank", None))):
+            if key is not None and pd.notna(rank) and float(rank) >= 1:
+                out.ranks.append((int(row.day), key, int(float(rank))))
         if w is None or l is None:
             out.incomplete.update(k for k in (w, l) if k is not None)
             continue
@@ -129,6 +134,25 @@ def season_files(tml_dir, tour: str, min_year: int = 2026) -> list:
         m = _SEASON.match(path.name)
         if m and int(m.group(1)) >= min_year and ("wta" if m.group(2) else "atp") == tour:
             found.append((path, "aux" if m.group(3) else "main"))
+    return found
+
+
+def ongoing_frames(tml_dir, tour: str) -> list:
+    """(tour, tier, frame) for this week's tournament files, for the tournament table only."""
+    from tennis.providers import tml
+
+    found = []
+    for name, (file_tour, tier) in sorted(tml.ONGOING.items()):
+        path = Path(tml_dir) / name if tml_dir else None
+        if file_tour != tour or path is None or not path.exists():
+            continue
+        try:
+            frame = pd.read_csv(path, usecols=["tourney_name", "surface", "tourney_level", "tourney_date"],
+                                dtype={"tourney_level": str})
+        except (ValueError, pd.errors.EmptyDataError):
+            continue
+        if len(frame):
+            found.append((tour, tier, frame))
     return found
 
 
@@ -160,6 +184,7 @@ def load(raw_dir, tml_dir, tour: str) -> History:
         frame = tml.frame(path, tier)
         frames.append((tour, tier, frame))
         seasons.append(merge_season(tour, directory, frame))
+    frames += ongoing_frames(tml_dir, tour)
 
     days = list(meta.day) + [x for s in seasons for x in s.days]
     order = np.argsort(np.asarray(days), kind="stable")
@@ -189,4 +214,5 @@ def load(raw_dir, tml_dir, tour: str) -> History:
     return History(
         tour=tour, days=pick(days), a=pick(a), b=pick(b), surface=pick(surface), labels=pick(marks),
         totals=table[order], dob=born, directory=final, table=tournaments.from_history(frames),
-        incomplete=incomplete, results=results, fingerprint=digest.hexdigest())
+        incomplete=incomplete, results=results, fingerprint=digest.hexdigest(),
+        rank_obs=[r for s in seasons for r in s.ranks])
