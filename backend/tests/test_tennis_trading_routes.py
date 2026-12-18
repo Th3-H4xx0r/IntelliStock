@@ -1,0 +1,83 @@
+"""Tennis instances over the API: create, edit, list, and read a book."""
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from api import tennis_trading_routes as routes
+from tennis.repository import Repository
+
+NOW = "2026-12-20T04:10:00Z"
+
+
+@pytest.fixture
+def api(store):
+    store.insert("BrokerageAccounts", {"id": "demo1", "brokerage_type": "kalshi", "kalshi_environment": "demo",
+                                       "account_name": "Tennis demo", "kalshi_private_key": "secret"})
+    store.insert("BrokerageAccounts", {"id": "live1", "brokerage_type": "kalshi", "kalshi_environment": "live",
+                                       "account_name": "Real"})
+    store.insert("Instances", {"id": "eq", "name": "equities"})
+    app = FastAPI()
+    app.include_router(routes.build_router(lambda: {"username": "u"}, db=store, repo=Repository(store),
+                                           clock=lambda: NOW, new_id=iter(["t1", "t2", "t3"]).__next__))
+    return TestClient(app), store
+
+
+def test_strategies_lists_the_presets_and_the_default_settings(api):
+    body = api[0].get("/tennis/strategies").json()
+    assert body["defaults"]["min_edge"] == 0.04
+    assert [p["id"] for p in body["presets"]][0] == "edge-quarter-kelly"
+
+
+def test_create_makes_a_stopped_tennis_instance(api):
+    client, store = api
+    made = client.post("/tennis/instances", json={"name": "Underdogs", "preset": "underdog-value",
+                                                  "config": {"bankroll_dollars": 500}})
+    assert made.status_code == 200 and made.json()["id"] == "t1"
+    row = store.get("Instances", "t1")
+    assert (row["kind"], row["runCommand"], row["tennis_config"]["side"]) == ("tennis", False, "underdog")
+    assert row["tennis_config"]["bankroll_dollars"] == 500.0
+
+
+@pytest.mark.parametrize("body,status", [
+    ({"name": "x", "brokerage_id": "live1"}, 400),          # never a live account
+    ({"name": "x", "brokerage_id": "nope"}, 404),
+    ({"name": "x", "preset": "martingale"}, 400),
+    ({"name": "  "}, 400),
+    ({"name": "x", "brokerage_id": "demo1"}, 200),
+])
+def test_create_checks_its_inputs(api, body, status):
+    assert api[0].post("/tennis/instances", json=body).status_code == status
+
+
+def test_list_shows_only_tennis_instances_with_their_books(api):
+    client, store = api
+    client.post("/tennis/instances", json={"name": "A", "brokerage_id": "demo1"})
+    store.insert("TennisTrades", {"id": "trade:t1:f1", "instance_id": "t1", "action": "buy", "status": "settled",
+                                  "decided_at": NOW, "stake_cents": 4980, "fee_cents": 140, "pnl_cents": 3180, "won": True})
+    rows = client.get("/tennis/instances").json()["instances"]
+    assert [r["id"] for r in rows] == ["t1"]
+    assert rows[0]["running"] is False and rows[0]["account"] == {"id": "demo1", "name": "Tennis demo"}
+    assert rows[0]["summary"]["equity_cents"] == 103_180 and rows[0]["config"]["min_edge"] == 0.04
+    assert "secret" not in str(rows)
+
+
+def test_edit_changes_the_strategy_and_keeps_what_was_not_sent(api):
+    client, store = api
+    client.post("/tennis/instances", json={"name": "A", "preset": "favourites"})
+    assert client.patch("/tennis/instances/t1", json={"name": "B", "config": {"min_edge": 0.08}}).status_code == 200
+    row = store.get("Instances", "t1")
+    assert (row["name"], row["tennis_config"]["min_edge"], row["tennis_config"]["side"]) == ("B", 0.08, "favorite")
+    assert client.patch("/tennis/instances/eq", json={"name": "B"}).status_code == 404
+    assert client.patch("/tennis/instances/t1", json={"brokerage_id": "live1"}).status_code == 400
+
+
+def test_trades_returns_the_book_newest_first(api):
+    client, store = api
+    client.post("/tennis/instances", json={"name": "A"})
+    for n, at in ((1, "2026-12-19T04:00:00Z"), (2, "2026-12-20T04:00:00Z")):
+        store.insert("TennisTrades", {"id": f"trade:t1:f{n}", "instance_id": "t1", "action": "skip", "status": "skipped",
+                                      "reason": "no_edge", "decided_at": at})
+    body = client.get("/tennis/instances/t1/trades").json()
+    assert [t["id"] for t in body["trades"]] == ["trade:t1:f2", "trade:t1:f1"]
+    assert body["summary"]["skipped"] == 2 and body["instance"]["name"] == "A"
+    assert client.get("/tennis/instances/eq/trades").status_code == 404

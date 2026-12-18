@@ -51,7 +51,7 @@ export function instancesTradingAccount(instances, brokerageId) {
   if (brokerageId == null) return []
   return (instances || [])
     .filter(i => i && String(i.brokerage_id ?? '') === String(brokerageId)
-      && i.runCommand && i.kind !== 'kalshi' && i.kind !== 'crypto')
+      && i.runCommand && i.kind !== 'kalshi' && i.kind !== 'crypto' && i.kind !== 'tennis')
     .map(i => String(i.name || i.id))
 }
 

@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import AppShell from '../layouts/AppShell.vue'
+import TennisInstances from '../components/TennisInstances.vue'
 import { getToken } from '../utils/auth.js'
 import {
   PAGE_SIZE, calibrationRows, cohortLabel, contributorLabel, forecastQuery, healthState, interval, matchRow,
@@ -9,7 +10,7 @@ import {
 
 const API_BASE = import.meta.env.DEV ? '/api' : (import.meta.env.VITE_API_URL || '/api')
 const REFRESH_MS = 60_000
-const TABS = [['upcoming', 'Upcoming'], ['results', 'Results'], ['quality', 'Model quality'], ['history', 'Historical replay']]
+const TABS = [['upcoming', 'Upcoming'], ['results', 'Results'], ['trading', 'Paper trading'], ['quality', 'Model quality'], ['history', 'Historical replay']]
 
 const tab = ref('upcoming')
 const filters = reactive({ tour: '', surface: '', tournament: '', minConfidence: '', cohort: 'h6', dateFrom: '', dateTo: '', finalOnly: false, offset: 0 })
@@ -41,7 +42,9 @@ async function load(silent = false) {
   try {
     const healthNow = await getJson('/tennis/health')
     let next = {}
-    if (tab.value === 'upcoming' || tab.value === 'results') {
+    if (tab.value === 'trading') {
+      next = {}                                  // the instances panel loads itself
+    } else if (tab.value === 'upcoming' || tab.value === 'results') {
       next.page = await getJson(`/tennis/forecasts?${forecastQuery(tab.value, filters)}`)
     } else if (tab.value === 'quality') {
       next.metrics = await getJson(`/tennis/metrics?${metricsQuery(filters)}`)
@@ -103,10 +106,10 @@ onUnmounted(() => {
     <main class="ui-page">
       <header class="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
         <div class="min-w-0">
-          <h1 class="ui-page-title">Tennis forecasts</h1>
+          <h1 class="ui-page-title">Tennis</h1>
           <p class="ui-page-sub max-w-3xl">
             Match-winner forecasts for ATP and WTA singles, issued before play and graded afterwards.
-            Prediction only: nothing on this page places a trade
+            Instances under Paper trading bet on them with paper money; no real money is ever used
           </p>
           <p class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
             <span class="inline-flex items-center gap-1.5 text-slate-300"><span class="ui-dot" :class="state.dot"></span>{{ state.label }}</span>
@@ -135,7 +138,9 @@ onUnmounted(() => {
 
       <div v-if="loadError" class="mt-6 ui-error">{{ loadError }}</div>
 
-      <section v-if="tab !== 'history'" class="mt-6 flex flex-wrap items-end gap-3" aria-label="Filters">
+      <TennisInstances v-if="tab === 'trading'" />
+
+      <section v-if="tab !== 'history' && tab !== 'trading'" class="mt-6 flex flex-wrap items-end gap-3" aria-label="Filters">
         <label class="block"><span class="ui-field-label">Tour</span>
           <select v-model="filters.tour" class="ui-input w-28"><option value="">Both</option><option value="atp">ATP</option><option value="wta">WTA</option></select></label>
         <label class="block"><span class="ui-field-label">Surface</span>

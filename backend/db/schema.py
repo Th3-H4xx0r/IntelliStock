@@ -121,6 +121,7 @@ ALL_TABLES: tuple = (
     "SwingSectorMap", "SwingSignals", "SwingWheelRuns", "SwingWheelScans",
     "TennisAliases", "TennisFixtures", "TennisForecasts", "TennisGrades", "TennisModels",
     "TennisObservations", "TennisOutcomes", "TennisPlayers", "TennisQuotes", "TennisRuns",
+    "TennisTrades",
     "TickerDayFeatures", "TrendFilingsPIT", "TrendIngestProgress", "TrendMacroPIT",
     "TrendNewsPIT", "TrendResearchJobs", "TrendResearchLedger", "TrendThemesPIT",
     "Users",
@@ -455,6 +456,7 @@ _SPECS = [
     TableSpec("TennisObservations", indexed_fields=("provider",)),
     TableSpec("TennisOutcomes", indexed_fields=("fixture_key",)),
     TableSpec("TennisQuotes", indexed_fields=("fixture_key",), notify=False),
+    TableSpec("TennisTrades", indexed_fields=("instance_id",)),   # paper bets, written by tennis_trader
 ]
 
 TABLES: dict = {s.name: s for s in _SPECS}

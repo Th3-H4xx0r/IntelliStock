@@ -2727,6 +2727,8 @@ from api import tennis_routes  # noqa: E402
 
 if tennis_routes.enabled():
     app.include_router(tennis_routes.build_router(get_current_user))
+    from api import tennis_trading_routes  # noqa: E402 - tennis instances (paper trading, demo exchange only)
+    app.include_router(tennis_trading_routes.build_router(get_current_user))
 
 
 @app.get("/tickers", response_class=JSONResponse, operation_id="tickers", openapi_extra=mcp_policy("read"))

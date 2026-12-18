@@ -31,7 +31,7 @@ const instanceId = computed(() => route.params.id)
 // absent on equity rows created before the field existed, so anything that is
 // not explicitly one of those is an equity instance.
 const isStockInstance = computed(
-  () => !['crypto', 'kalshi'].includes(String(inst.value?.kind ?? '').toLowerCase()))
+  () => !['crypto', 'kalshi', 'tennis'].includes(String(inst.value?.kind ?? '').toLowerCase()))
 
 // The swing / wheel approval cards appear only on an equity instance whose
 // strategy document carries one of those lanes (spec 2026-09-24 section 10).

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 LEASE_ID = "worker:lease"
 HEALTH_ID = "worker:health"
+TRADER_PREFIX = "trader:"
 CHAMPION_ID = "pointer:champion"
 TRACKED = ("scheduled_start", "status", "state", "tournament", "surface")
 
@@ -149,6 +150,33 @@ class Repository:
         past = old.get("history", []) + ([{"model_id": old["model_id"], "until": now}] if old else [])
         self.s.insert("TennisRuns", {"id": CHAMPION_ID, "model_id": model_id, "since": now,
                                      "note": note, "history": past}, conflict="replace")
+
+    # paper trades (written only by tennis_trader) -------------------------------
+    def insert_trade(self, doc: dict) -> bool:
+        return self.s.insert("TennisTrades", doc, conflict="error").inserted == 1
+
+    def trade(self, trade_id):
+        return self.s.get("TennisTrades", trade_id)
+
+    def update_trade(self, trade_id, patch: dict) -> dict:
+        new = {**self.s.get("TennisTrades", trade_id), **patch}
+        self.s.replace("TennisTrades", trade_id, new)
+        return new
+
+    def trades(self, instance_id) -> list:
+        rows = self.s.get_all("TennisTrades", str(instance_id), index="instance_id")
+        return sorted(rows, key=lambda t: (t["decided_at"], t["id"]))
+
+    def open_trades(self, instance_id) -> list:
+        return [t for t in self.trades(instance_id) if t.get("status") == "open"]
+
+    def set_trader_health(self, instance_id, patch: dict) -> None:
+        self.s.insert("TennisRuns", {"id": f"{TRADER_PREFIX}{instance_id}", **patch}, conflict="replace")
+
+    def trader_health(self, instance_id) -> dict:
+        row = dict(self.s.get("TennisRuns", f"{TRADER_PREFIX}{instance_id}") or {})
+        row.pop("id", None)
+        return row
 
     # worker lease and health --------------------------------------------------
     def acquire_lease(self, owner: str, now: float, ttl: float) -> bool:
