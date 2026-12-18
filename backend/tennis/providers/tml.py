@@ -3,7 +3,8 @@
 Same columns as the Tennis Abstract archive. ATP files identify players by
 ATP's alphanumeric codes and WTA files by the archive's numbers, so ids are
 read as text and matched to the archive by name and age elsewhere. The feed's
-own rank columns are dropped: rankings come from dated snapshots only.
+rank columns are kept: each is the player's official rank in that week, and it
+is the only rank available for a player outside the stored ranking lists.
 Noncommercial data; files are downloaded to a local directory, never committed.
 """
 from __future__ import annotations
@@ -21,6 +22,9 @@ from tennis.providers.http import HEADERS, get_json
 
 LISTING = "https://stats.tennismylife.org/api/data-files"
 EXTRA = ["tourney_name", "tourney_level", "winner_name", "loser_name", "winner_age", "loser_age"]
+RANKS = ["winner_rank", "loser_rank"]          # each player's official rank in the tournament's week
+ONGOING = {"ongoing_tourneys.csv": ("atp", "main"), "challenger_ongoing_tourneys.csv": ("atp", "aux"),
+           "wta_ongoing_tourneys.csv": ("wta", "main")}   # this week's events: read for their surface only
 _NAME = re.compile(r"^(\d{4})(_wta)?(_challenger|_qual|_qualifying|_itf|_125)?\.csv$")
 
 
@@ -46,8 +50,15 @@ def files(listing, min_year: int) -> list:
     return sorted(out, key=lambda f: (f.tour, f.year, f.tier != "main", f.name))
 
 
+def ongoing(listing) -> list:
+    """This week's tournament files, which name events the season files do not have yet."""
+    return [SeasonFile(e["name"], e["url"], *ONGOING[e["name"]], 0, str(e.get("mtime")))
+            for e in (listing or {}).get("files") or [] if e.get("name") in ONGOING]
+
+
 def frame(path, tier: str):
-    d = pd.read_csv(path, usecols=COLUMNS + EXTRA, dtype={"winner_id": str, "loser_id": str})
+    ranks = [c for c in RANKS if c in pd.read_csv(path, nrows=0).columns]
+    d = pd.read_csv(path, usecols=COLUMNS + EXTRA + ranks, dtype={"winner_id": str, "loser_id": str})
     d["tier"] = tier
     return d
 

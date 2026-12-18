@@ -92,7 +92,7 @@ def test_one_forecast_at_the_cutoff_and_never_a_second(world):
     assert run(T_DUE)["forecasts"] == 1
     first = repo.forecast(f"forward:{KEY}:primary")
     assert first["cohort"] == "h6" and first["issued_at"] == T_DUE and first["model_id"] == "ref18-2026"
-    assert first["rank_day"] == "2026-12-01"
+    assert first["rank_day"] == "2026-12-04"                        # ranks as they stood ten days before the week began
     feeds.rank["atp"] = ("2026-12-02", [("e1", "Alan Able", 90), ("e2", "Bob Baker", 1)])
     again = run(T_DUE)                                              # same instant, again
     assert again["forecasts"] == 0 and again["quotes"] == 0
@@ -302,3 +302,20 @@ def test_a_stopped_worker_gives_up_its_lease_so_the_next_one_starts_at_once(stor
     finally:
         signal.signal(signal.SIGTERM, before)
     assert repo.acquire_lease("new", 1001.0, 900) is True
+
+
+def test_a_player_outside_the_list_is_ranked_from_his_recent_matches(world):
+    repo, feeds, run, histories = world
+    feeds.rank["atp"] = ("2026-12-01", [("e1", "Alan Able", 5)])              # Bob Baker is not on the list
+    histories["atp"].rank_obs = [(MON - 21, 2, 300)]
+    run(T_LISTED)
+    assert run(T_DUE)["forecasts"] == 1
+    assert repo.forecast(f"forward:{KEY}:primary")["features"]["rank"] != 0
+
+
+def test_a_deep_ranking_list_is_stored_once(world):
+    repo, feeds, run, histories = world
+    feeds.deep_tours = ("wta",)
+    feeds.deep_rankings = lambda tour: ("2026-12-07", [("w1", "Wendy Wide", 301)])
+    run(T_LISTED); run(T_EARLY)
+    assert [(o["id"], o["rows"]) for o in repo.observations("wta")] == [("wta:wta:2026-12-07", [["w1", "Wendy Wide", 301]])]

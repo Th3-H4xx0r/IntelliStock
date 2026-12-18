@@ -131,3 +131,21 @@ Linking a demo account (the one manual step):
 3. Edit the tennis instance and choose that account. It applies on the instance's next pass (one minute).
 
 Limits: a bet settles on the forecast's first grade, so a provisional venue result settles it and a later correction does not reopen it. A voided or never-resolved match returns the stake. If the process dies after the demo exchange accepted an order but before that was recorded, the retry is refused as a duplicate and the first order rests on the demo exchange until the market closes (play money only). Deleting an instance leaves its rows in `TennisTrades`.
+
+
+## Where a player's rank comes from
+
+The model needs a rank for both players that is 10 to 35 days old. Each day's
+table holds every player's latest rank sighted in the 25 days before it, from:
+
+- **ESPN** (`espn:<tour>:<date>`): the top 150 of each tour, stored each cycle.
+- **WTA feed** (`wta:wta:<date>`): the women's list to 1,500, read hourly.
+- **Season files**: the `winner_rank` / `loser_rank` columns of the TennisMyLife
+  match files, which is the only source for men outside the top 150. A man who
+  has not played a tour or Challenger match in that window has no rank and his
+  matches are skipped (`missing_rank`).
+- **One-off lists** (`tennisabstract:<tour>:<date>`): a full list loaded by hand
+  into `TennisObservations` with the same row shape `[id, name, rank]`.
+
+A tournament new this season gets its surface from TennisMyLife's "ongoing
+tournaments" files, downloaded with the season files once a day.

@@ -107,13 +107,14 @@ def build_router(current_user_dependency: Callable, repo=None, clock: Callable =
         latest = {}                         # a match's newest reason for having no forecast
         for r in rows:
             f = r["forecast"]
-            if f.get("status") != "issued" and (f.get("issued_at") or "", f["id"]) >= latest.get(f["fixture_key"], ("", "")):
-                latest[f["fixture_key"]] = (f.get("issued_at") or "", f["id"])
+            rank = (f.get("reason") != "started", f.get("issued_at") or "", f["id"])    # "it began" says least
+            if f.get("status") != "issued" and rank >= latest.get(f["fixture_key"], (False, "", "")):
+                latest[f["fixture_key"]] = rank
         kept = []
         for r in rows:                      # one row per match: its forecast, else its latest skip
             f = r["forecast"]
             if f.get("status") != "issued" and (f["fixture_key"] in issued
-                                                or latest[f["fixture_key"]][1] != f["id"]):
+                                                or latest[f["fixture_key"]][2] != f["id"]):
                 continue
             if (f["scheduled_start"] >= now) == (when == "upcoming"):
                 kept.append(r)

@@ -171,3 +171,16 @@ def test_a_row_says_whether_the_match_is_live(setup, store):
     repo.upsert_fixture({**repo.fixture("k3"), "state": "live"}, NOW)
     rows = {r["fixture_key"]: r for r in client.get("/tennis/forecasts?when=upcoming").json()["rows"]}
     assert rows["k3"]["state"] == "live" and rows["k4"]["state"] is None
+
+
+def test_a_match_that_began_keeps_the_reason_it_was_not_forecast(setup, store):
+    client, _state, _app = setup
+    repo = Repository(store)
+    base = {"fixture_key": "k8", "run_type": "forward", "status": "skipped", "tour": "atp", "tier": "main",
+            "surface": "Hard", "tournament": "Doha", "cohort": "h6", "scheduled_start": "2026-12-16T16:00:00Z",
+            "a_name": "A8", "b_name": "B8"}
+    repo.upsert_fixture({"id": "k8", "tour": "atp", "scheduled_start": "2026-12-16T16:00:00Z", "status": "open", "listings": {}}, NOW)
+    repo.insert_forecast({**base, "id": "forward:k8:skip:missing_rank", "reason": "missing_rank", "issued_at": "2026-12-16T10:00:00Z"})
+    repo.insert_forecast({**base, "id": "forward:k8:skip:started", "reason": "started", "issued_at": "2026-12-16T16:05:00Z"})
+    rows = [r for r in client.get("/tennis/forecasts?when=results").json()["rows"] if r["fixture_key"] == "k8"]
+    assert [r["reason"] for r in rows] == ["missing_rank"]
