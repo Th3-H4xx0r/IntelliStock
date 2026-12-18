@@ -127,9 +127,11 @@ def test_an_exact_name_wins_over_a_reordered_one():
 def test_duplicate_records_of_one_person_resolve_to_the_most_recent():
     d = Directory([Player(210084, "atp", "Jakub Mensik", 732000, DAY - 900),
                    Player(210150, "atp", "Jakub Mensik", 732000, DAY - 20),
-                   Player(1, "wta", "Ann Dup", 733000, DAY - 300), Player(2, "wta", "Ann Dup", None, DAY - 30)])
+                   Player(1, "wta", "Ann Dup", 733000, DAY - 300), Player(2, "wta", "Ann Dup", None, DAY - 30),
+                   Player(3, "wta", "No Dates", None, DAY - 300), Player(4, "wta", "No Dates", None, DAY - 30)])
     assert d.resolve("atp", "Jakub Mensik", DAY).player.key == 210150
-    assert d.resolve("wta", "Ann Dup", DAY).player.key == 2
+    assert d.resolve("wta", "Ann Dup", DAY).status == "ambiguous"      # one birth date missing: not provably one person
+    assert d.resolve("wta", "No Dates", DAY).status == "ambiguous"
 
 
 @pytest.mark.parametrize("raw", ["Alcaraz", "C. Alcaraz", "Nobody Here", "Never Played", ""])
