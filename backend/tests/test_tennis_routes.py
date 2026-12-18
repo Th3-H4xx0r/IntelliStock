@@ -184,3 +184,12 @@ def test_a_match_that_began_keeps_the_reason_it_was_not_forecast(setup, store):
     repo.insert_forecast({**base, "id": "forward:k8:skip:started", "reason": "started", "issued_at": "2026-12-16T16:05:00Z"})
     rows = [r for r in client.get("/tennis/forecasts?when=results").json()["rows"] if r["fixture_key"] == "k8"]
     assert [r["reason"] for r in rows] == ["missing_rank"]
+
+
+def test_a_price_first_seen_after_the_forecast_is_shown_and_marked_late(setup, store):
+    client, _state, _app = setup
+    Repository(store).add_quote({"fixture_key": "k3", "venue": "polymarket", "observed_at": "2026-12-10T11:00:00Z",
+                                 "mid_a": 0.58, "valid": True, "flags": []})
+    row = client.get("/tennis/forecasts?when=upcoming").json()["rows"][0]
+    assert row["quotes"]["polymarket"] == {"mid_a": 0.58, "observed_at": "2026-12-10T11:00:00Z", "late": True}
+    assert row["quotes"]["kalshi"] == {"mid_a": 0.66, "observed_at": "2026-12-10T09:00:00Z", "late": False}

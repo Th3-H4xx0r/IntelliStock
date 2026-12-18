@@ -60,11 +60,16 @@ def _brief(row: dict) -> dict:
     keep = ("id", "fixture_key", "tour", "tier", "tournament", "surface", "best_of", "a_name", "b_name",
             "scheduled_start", "issued_at", "cohort", "status", "reason", "p_a", "pick", "p_rank",
             "p_elo", "model_id", "rank_day", "min_box")
-    quotes = compare.at_forecast(f, row["quotes"]) if f.get("status") == "issued" else {}
+    # A venue that listed the match after the forecast still shows its price (the last
+    # one before the start), marked late; scoring only ever uses the price at the forecast.
+    issued = f.get("status") == "issued"
+    timely = compare.at_forecast(f, row["quotes"]) if issued else {}
+    quotes = {**(compare.at_close(f, row["quotes"]) if issued else {}), **timely}
     return {**{k: f.get(k) for k in keep},
             "top_contributors": (f.get("contributions") or [])[:5],
             "grade": g and {k: g.get(k) for k in ("graded", "correct", "y", "final", "excluded", "source")},
-            "quotes": {v: quotes[v] and {"mid_a": quotes[v]["mid_a"], "observed_at": quotes[v]["observed_at"]}
+            "quotes": {v: quotes[v] and {"mid_a": quotes[v]["mid_a"], "observed_at": quotes[v]["observed_at"],
+                                         "late": v not in timely}
                        if v in quotes else None for v in compare.VENUES}}
 
 

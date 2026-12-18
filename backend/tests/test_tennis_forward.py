@@ -98,6 +98,23 @@ def test_an_approved_alias_resolves_a_name_the_directory_cannot():
     assert fixtures == [] and quarantined[0]["reason"] == "identity_unknown"
 
 
+def test_an_approved_alias_overrides_the_directory():
+    # the archive can hold two records for one man; the operator points a venue's spelling at the right one
+    approved = {("polymarket", "atp", "bob baker"): "tml:Z9"}
+    (f,), _ = forward.merge([listing()], DIRECTORY, TABLE, {}, approved)
+    assert {f["a"], f["b"]} == {1, "tml:Z9"}
+
+
+def test_an_event_whose_player_was_corrected_joins_the_fixture_of_that_pair():
+    (wrong,), _ = merged([listing(venue="kalshi", event_key="k1")])                   # Bob Baker v Alan Able
+    (right,), _ = merged([listing(names=("Dan Dare", "Alan Able"))])                  # the other venue's fixture
+    known = {wrong["id"]: wrong, right["id"]: right}
+    events = {(v, e["event_key"]): f for f in known.values() for v, e in f["listings"].items()}
+    approved = {("kalshi", "atp", "bob baker"): "tml:Z9"}
+    (f,), _ = forward.merge([listing(venue="kalshi", event_key="k1")], DIRECTORY, TABLE, known, approved, events)
+    assert f["id"] == right["id"] and set(f["listings"]) == {"kalshi", "polymarket"}
+
+
 def test_a_listing_without_a_start_cannot_be_anchored():
     fixtures, quarantined = merged([listing(start=None)])
     assert fixtures == [] and quarantined[0]["reason"] == "start_unknown"
