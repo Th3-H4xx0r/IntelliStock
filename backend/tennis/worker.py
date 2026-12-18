@@ -101,8 +101,7 @@ def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool) -> Counter:
                 continue
             ahead = forward._seconds(fixture["scheduled_start"], now)
             if listing.state == "open" and 0 < ahead <= QUOTE_WINDOW:
-                repo.add_quote(forward.quote_doc(listing, fixture, now))
-                done["quotes"] += 1
+                done["quotes"] += repo.add_quote(forward.quote_doc(listing, fixture, now))
             outcome = forward.outcome_from_listing(listing, fixture)
             if outcome and not _same(repo.latest_outcome(fixture["id"]), outcome):
                 latest = repo.latest_outcome(fixture["id"])

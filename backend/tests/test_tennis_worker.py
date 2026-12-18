@@ -94,7 +94,8 @@ def test_one_forecast_at_the_cutoff_and_never_a_second(world):
     assert first["cohort"] == "h6" and first["issued_at"] == T_DUE and first["model_id"] == "ref18-2026"
     assert first["rank_day"] == "2026-12-01"
     feeds.rank["atp"] = ("2026-12-02", [("e1", "Alan Able", 90), ("e2", "Bob Baker", 1)])
-    assert run(T_DUE)["forecasts"] == 0                             # same instant, again
+    again = run(T_DUE)                                              # same instant, again
+    assert again["forecasts"] == 0 and again["quotes"] == 0
     feeds.pm["2026-12-17T09:20:00Z"] = [listing("2026-12-17T09:20:00Z", start="2026-12-17T16:00:00Z")]
     feeds.kalshi["2026-12-17T09:20:00Z"] = [listing("2026-12-17T09:20:00Z", venue="kalshi", event_key="K1",
                                                     names=("Alan Able", "Bob Baker"), start="2026-12-17T16:00:00Z")]

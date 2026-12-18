@@ -51,9 +51,9 @@ class Repository:
         return self.s.run(self.s.between("TennisForecasts", lo, hi, index="scheduled_start"))
 
     # quotes ---------------------------------------------------------------
-    def add_quote(self, doc: dict) -> None:
+    def add_quote(self, doc: dict) -> bool:
         row = {**doc, "id": f"{doc['fixture_key']}:{doc['venue']}:{doc['observed_at']}"}
-        self.s.insert("TennisQuotes", row, conflict="error")
+        return self.s.insert("TennisQuotes", row, conflict="error").inserted == 1
 
     def quotes(self, fixture_key) -> list:
         rows = self.s.get_all("TennisQuotes", fixture_key, index="fixture_key")
