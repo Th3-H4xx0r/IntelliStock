@@ -32,7 +32,7 @@ final class TourTests: XCTestCase {
         signIn(url: url, user: user, pass: pass)
 
         // Tab roots.
-        for (n, tab) in ["Dashboard", "Kalshi", "Instances", "Strategies"].enumerated() {
+        for (n, tab) in ["Dashboard", "Sports", "Instances", "Strategies"].enumerated() {
             tapTab(tab)
             settle(5)
             shot("1\(n)-tab-\(tab)")
@@ -121,7 +121,7 @@ final class TourTests: XCTestCase {
             back()
             settle(3)
             shot("hang-\(symbol)-back")
-            let kalshi = app.tabBars.buttons["Kalshi"]
+            let kalshi = app.tabBars.buttons["Sports"]
             XCTAssertTrue(kalshi.waitForExistence(timeout: 10), "tab bar gone after Back from \(symbol)")
             kalshi.tap()
             settle(2)
