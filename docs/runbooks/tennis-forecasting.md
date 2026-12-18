@@ -50,6 +50,12 @@ The listing is recorded as quarantined and the match is not forecast.
 
 The same command with provider `espn` fixes a ranked player who shows as unranked.
 
+An approved alias also overrides a name the worker did link. Use it when the
+archive holds two records for one player and a venue's spelling landed on the
+wrong one (the sign is one match listed twice, once per venue): approve the
+venue's spelling for the record with the birth date and the recent matches. On
+the next cycle that venue's listing joins the other venue's fixture.
+
 ## What a forecast is
 
 One per match, written once, never edited. It is issued six hours before the

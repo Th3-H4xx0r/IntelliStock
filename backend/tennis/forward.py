@@ -52,7 +52,7 @@ def _slot(tour: str, a, b, anchor: int, listing, known, batch, events):
     match, in this week or the one either side (a start can cross a Monday).
     """
     mine = events.get((listing.venue, listing.event_key))
-    if mine is not None:
+    if mine is not None and {mine.get("a", a), mine.get("b", b)} == {a, b}:     # not after a player was corrected
         return mine["id"]
     free = None
     for week in (anchor, anchor - 7, anchor + 7):
@@ -70,9 +70,13 @@ def _slot(tour: str, a, b, anchor: int, listing, known, batch, events):
 
 
 def _who(directory, provider: str, tour: str, raw, today: int, approved):
-    """Resolve a provider's name: the directory first, then an operator-approved alias."""
+    """Resolve a provider's name: an operator-approved alias first, then the directory.
+
+    The alias wins because the archive can hold two records for one player, and
+    only the operator can say which one a venue's spelling means.
+    """
     found = directory.resolve(tour, raw, today)
-    if found.status != "resolved" and approved:
+    if approved:
         player = directory.get(tour, approved.get((provider, tour, names.person(raw))))
         if player is not None:
             return type(found)("resolved", player, (player,))
