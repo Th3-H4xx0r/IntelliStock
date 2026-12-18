@@ -397,7 +397,10 @@ class KalshiClient:
         return d.get("settlements", []) or []
 
     def list_open_orders(self) -> list[str]:
-        d = self._request("GET", "/portfolio/events/orders", params={"status": "resting"})
+        # Orders are written under /portfolio/events/orders but LISTED at
+        # /portfolio/orders: a GET on the /events path is a 404 (seen on the
+        # demo exchange 2026-12-18), which left the kill-switch with nothing.
+        d = self._request("GET", "/portfolio/orders", params={"status": "resting"})
         return [o.get("order_id") for o in (d.get("orders", []) or []) if o.get("order_id")]
 
     def get_resting_orders(self) -> list[dict]:
@@ -405,7 +408,7 @@ class KalshiClient:
         set. New-API fields are *_dollars / *_fp (with legacy fallbacks). Empty when
         nothing is resting."""
         try:
-            d = self._request("GET", "/portfolio/events/orders", params={"status": "resting"})
+            d = self._request("GET", "/portfolio/orders", params={"status": "resting"})
         except Exception:
             return []
         out = []

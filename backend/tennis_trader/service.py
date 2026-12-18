@@ -144,7 +144,7 @@ def _find_order(client, trade: dict):
     cid, cursor = order_id(trade["id"]), None
     for _ in range(LOOKUP_PAGES):
         params = {"ticker": trade["ticker"], "limit": 200, **({"cursor": cursor} if cursor else {})}
-        reply = client._request("GET", "/portfolio/events/orders", params=params)
+        reply = client._request("GET", "/portfolio/orders", params=params)       # listed here, written under /events
         for order in reply.get("orders") or []:
             if str(order.get("client_order_id") or "").lower() == cid:
                 return order

@@ -49,7 +49,7 @@ class Demo:
             self.shards[body["source_exchange_shard"]] -= cents
             self.shards[body["destination_exchange_shard"]] = self.shards.get(body["destination_exchange_shard"], 0) + cents
             return {"transfer_id": "t1"}
-        if (method, path) == ("GET", "/portfolio/events/orders"):     # the account's orders, any state, any market
+        if (method, path) == ("GET", "/portfolio/orders"):            # the account's orders, any state, any market
             self.lookups.append(dict(params or {}))
             if self.down:
                 raise RuntimeError("503 unavailable")

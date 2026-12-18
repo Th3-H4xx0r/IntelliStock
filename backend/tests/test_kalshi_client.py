@@ -130,7 +130,7 @@ class _RoutingSession:
         self.deletes = []
 
     def request(self, method, url, headers=None, params=None, json=None, timeout=None):
-        if method == "GET" and url.endswith("/portfolio/events/orders"):
+        if method == "GET" and url.endswith("/portfolio/orders"):     # orders are LISTED here; written under /events
             return _Resp({"orders": [{"order_id": "o1"}, {"order_id": "o2"}]})
         if method == "DELETE":
             self.deletes.append(url)
@@ -162,5 +162,6 @@ def test_get_resting_orders_excludes_filled():
     ]})
     c = KalshiClient(key_id="abc", private_key_pem=pem, environment="demo", session=sess)
     out = c.get_resting_orders()
+    assert sess.calls[0]["url"].endswith("/trade-api/v2/portfolio/orders")       # GET /portfolio/events/orders is a 404
     assert [o["market_ticker"] for o in out] == ["MKT-C"]
     assert out[0]["contracts"] == 7 and out[0]["price_cents"] == 40

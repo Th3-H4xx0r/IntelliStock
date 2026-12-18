@@ -37,7 +37,8 @@ def test_all_tables_has_the_127_live_tables_plus_the_two_split_tables():
     # 2026-11-19: +4 for the MCP gate (McpApprovals, McpApprovalDevices, McpIdempotency, McpAudit).
     # 2026-12-02: +2 for the MCP settings saved in the app (McpSettings, McpAdminCommands).
     # 2026-12-18: +10 for prediction-only tennis forecasting (Tennis*).
-    assert len(schema.ALL_TABLES) == 163 + len(_LAZILY_CREATED)
+    # 2026-12-18: +1 for tennis paper-trading bets (TennisTrades).
+    assert len(schema.ALL_TABLES) == 164 + len(_LAZILY_CREATED)
     assert len(set(schema.ALL_TABLES)) == len(schema.ALL_TABLES)
     for name in ("BacktestResults", "PriceHistory", "GraphNexusTradeContexts",
                  "kalshi_decisions", "sports_fixtures", "Users",
