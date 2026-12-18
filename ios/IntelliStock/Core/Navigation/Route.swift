@@ -79,6 +79,8 @@ nonisolated enum Route: Hashable, Sendable {
     case agentRuns
     case nexus
     case learning
+    /// More › Tennis: prediction-only match forecasts (`/tennis`).
+    case tennis
     /// The AI analysis screen ("why it moved"), optionally opened on a
     /// symbol: `/analysis`, `/analysis/NVDA`.
     case analysis(String?)
@@ -117,6 +119,7 @@ nonisolated enum Route: Hashable, Sendable {
             case "agent-runs": self = .agentRuns
             case "nexus": self = .nexus
             case "learning": self = .learning
+            case "tennis": self = .tennis
             case "analysis": self = .analysis(nil)
             case "models": self = .models
             case "token-usage": self = .tokenUsage

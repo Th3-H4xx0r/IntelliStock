@@ -24,6 +24,7 @@ struct RouteTests {
         ("/agent-runs", .agentRuns),
         ("/nexus", .nexus),
         ("/learning", .learning),
+        ("/tennis", .tennis),
         ("/analysis", .analysis(nil)),
         ("/analysis/NVDA", .analysis("NVDA")),
         ("/analysis/BRK%2FB", .analysis("BRK/B")),
@@ -38,6 +39,11 @@ struct RouteTests {
     ])
     func parsesEveryGoRouterPath(path: String, route: Route) {
         #expect(Route(path: path) == route)
+    }
+
+    @Test func tennisPathRoundTrips() {
+        #expect(Route.tennis.path == "/tennis")
+        #expect(Route(path: Route.tennis.path) == .tennis)
     }
 
     @Test func unknownPathsAndTabRootsAreNotRoutes() {
