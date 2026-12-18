@@ -1,0 +1,143 @@
+{
+ "events": [
+  {
+   "event_ticker": "KXATPMATCH-26DEC13LANBLA",
+   "series_ticker": "KXATPMATCH",
+   "title": "Landaluce vs Blanch",
+   "sub_title": "Landaluce vs Blanch (Dec 13)",
+   "product_metadata": {
+    "competition": "Next Gen ATP Finals Men Singles",
+    "competition_scope": "Game"
+   },
+   "markets": [
+    {
+     "ticker": "KXATPMATCH-26DEC13LANBLA-LAN",
+     "yes_sub_title": "Martin Landaluce",
+     "custom_strike": {
+      "tennis_competitor": "1eaced97-cf86-4f2d-81ec-c7e44fd45eb3"
+     },
+     "yes_bid_dollars": "0.0000",
+     "yes_ask_dollars": "1.0000",
+     "last_price_dollars": "0.9900",
+     "result": "yes",
+     "settlement_value_dollars": "1.0000",
+     "settlement_ts": "2026-12-13T17:41:40.480587Z",
+     "status": "finalized",
+     "close_time": "2026-12-13T17:39:40Z",
+     "open_time": "2026-12-12T22:05:00Z",
+     "occurrence_datetime": "2026-12-13T19:00:00Z"
+    },
+    {
+     "ticker": "KXATPMATCH-26DEC13LANBLA-BLA",
+     "yes_sub_title": "Darwin Blanch",
+     "custom_strike": {
+      "tennis_competitor": "1a70aa62-dc09-4617-bc56-7eb1c81a2316"
+     },
+     "yes_bid_dollars": "0.0000",
+     "yes_ask_dollars": "1.0000",
+     "last_price_dollars": "0.0100",
+     "result": "no",
+     "settlement_value_dollars": "0.0000",
+     "settlement_ts": "2026-12-13T17:41:40.480587Z",
+     "status": "finalized",
+     "close_time": "2026-12-13T17:39:40Z",
+     "open_time": "2026-12-12T22:05:00Z",
+     "occurrence_datetime": "2026-12-13T19:00:00Z"
+    }
+   ]
+  },
+  {
+   "event_ticker": "KXATPMATCH-26DEC12KUMBLA",
+   "series_ticker": "KXATPMATCH",
+   "title": "Kumstat vs Blanch",
+   "sub_title": "Kumstat vs Blanch (Dec 12)",
+   "product_metadata": {
+    "competition": "Next Gen ATP Finals Men Singles",
+    "competition_scope": "Game"
+   },
+   "markets": [
+    {
+     "ticker": "KXATPMATCH-26DEC12KUMBLA-KUM",
+     "yes_sub_title": "Jan Kumstat",
+     "custom_strike": {
+      "tennis_competitor": "1c818786-15bf-4874-9898-135700581a35"
+     },
+     "yes_bid_dollars": "0.0000",
+     "yes_ask_dollars": "1.0000",
+     "last_price_dollars": "0.0100",
+     "result": "no",
+     "settlement_value_dollars": "0.0000",
+     "settlement_ts": "2026-12-12T21:36:20.387506Z",
+     "status": "finalized",
+     "close_time": "2026-12-12T21:34:20Z",
+     "open_time": "2026-12-12T06:51:00Z",
+     "occurrence_datetime": "2026-12-12T22:30:00Z"
+    },
+    {
+     "ticker": "KXATPMATCH-26DEC12KUMBLA-BLA",
+     "yes_sub_title": "Darwin Blanch",
+     "custom_strike": {
+      "tennis_competitor": "1a70aa62-dc09-4617-bc56-7eb1c81a2316"
+     },
+     "yes_bid_dollars": "0.0000",
+     "yes_ask_dollars": "1.0000",
+     "last_price_dollars": "0.9900",
+     "result": "yes",
+     "settlement_value_dollars": "1.0000",
+     "settlement_ts": "2026-12-12T21:36:20.387506Z",
+     "status": "finalized",
+     "close_time": "2026-12-12T21:34:20Z",
+     "open_time": "2026-12-12T06:51:00Z",
+     "occurrence_datetime": "2026-12-12T22:30:00Z"
+    }
+   ]
+  },
+  {
+   "event_ticker": "KXATPMATCH-26DEC12LANSAK",
+   "series_ticker": "KXATPMATCH",
+   "title": "Landaluce vs Sakamoto",
+   "sub_title": "Landaluce vs Sakamoto (Dec 12)",
+   "product_metadata": {
+    "competition": "Next Gen ATP Finals Men Singles",
+    "competition_scope": "Game"
+   },
+   "markets": [
+    {
+     "ticker": "KXATPMATCH-26DEC12LANSAK-LAN",
+     "yes_sub_title": "Martin Landaluce",
+     "custom_strike": {
+      "tennis_competitor": "1eaced97-cf86-4f2d-81ec-c7e44fd45eb3"
+     },
+     "yes_bid_dollars": "0.0000",
+     "yes_ask_dollars": "1.0000",
+     "last_price_dollars": "0.9900",
+     "result": "yes",
+     "settlement_value_dollars": "1.0000",
+     "settlement_ts": "2026-12-12T19:56:30.380448Z",
+     "status": "finalized",
+     "close_time": "2026-12-12T19:54:30Z",
+     "open_time": "2026-12-12T06:51:00Z",
+     "occurrence_datetime": "2026-12-12T21:00:00Z"
+    },
+    {
+     "ticker": "KXATPMATCH-26DEC12LANSAK-SAK",
+     "yes_sub_title": "Rei Sakamoto",
+     "custom_strike": {
+      "tennis_competitor": "71bb07dc-1e38-4234-a594-6224d9b1a196"
+     },
+     "yes_bid_dollars": "0.0000",
+     "yes_ask_dollars": "1.0000",
+     "last_price_dollars": "0.0100",
+     "result": "no",
+     "settlement_value_dollars": "0.0000",
+     "settlement_ts": "2026-12-12T19:56:30.380448Z",
+     "status": "finalized",
+     "close_time": "2026-12-12T19:54:30Z",
+     "open_time": "2026-12-12T06:51:00Z",
+     "occurrence_datetime": "2026-12-12T21:00:00Z"
+    }
+   ]
+  }
+ ],
+ "cursor": ""
+}

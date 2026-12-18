@@ -14,6 +14,8 @@ import numpy as np
 
 from tennis.history import FEATURES
 
+TEMPERATURE_RANGE = (0.25, 4.0)
+
 
 def fit(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     """Effective weights for p(A) = sigmoid(x @ w). y must be 0 or 1."""
@@ -40,6 +42,15 @@ def predict(weights: np.ndarray, x: np.ndarray) -> np.ndarray:
     return 1 / (1 + np.exp(-(np.asarray(x) @ np.asarray(weights))))
 
 
+def probability(entry: dict, x, tier=None) -> float:
+    """p(A) from one tour's artifact entry, with its per-tier temperature if it has one.
+
+    A temperature T scales the log-odds, so it changes confidence and never the pick.
+    """
+    scale = (entry.get("temperature") or {}).get(tier, 1.0)
+    return float(1 / (1 + np.exp(-scale * float(np.asarray(x, dtype=float) @ np.asarray(entry["weights"])))))
+
+
 def contributions(weights: np.ndarray, row) -> list[tuple[str, float]]:
     """Signed log-odds contribution of each feature, largest first.
 
@@ -48,6 +59,27 @@ def contributions(weights: np.ndarray, row) -> list[tuple[str, float]]:
     """
     parts = np.asarray(row, dtype=float) * np.asarray(weights, dtype=float)
     return sorted(zip(FEATURES, map(float, parts)), key=lambda kv: -abs(kv[1]))
+
+
+def validate_artifact(doc: dict) -> None:
+    """Raise ValueError unless doc is an intact artifact this code can serve."""
+    import hashlib
+    import json
+
+    body = {k: v for k, v in doc.items() if k != "sha256"}
+    if hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest() != doc.get("sha256"):
+        raise ValueError("model artifact checksum does not match its contents")
+    if tuple(doc.get("features") or ()) != FEATURES or doc.get("lag") != 28:
+        raise ValueError("model artifact has unexpected features or result lag")
+    for tour in ("atp", "wta"):
+        entry = (doc.get("tours") or {}).get(tour) or {}
+        values = [*(entry.get("weights") or []), entry.get("rank_weight")]
+        if len(values) != len(FEATURES) + 1 or not all(
+                isinstance(v, (int, float)) and np.isfinite(v) for v in values):
+            raise ValueError(f"model artifact has unusable weights for {tour}")
+        for value in (entry.get("temperature") or {}).values():
+            if not (isinstance(value, (int, float)) and TEMPERATURE_RANGE[0] <= value <= TEMPERATURE_RANGE[1]):
+                raise ValueError(f"model artifact has an unusable temperature for {tour}")
 
 
 def walk(days, x, y, lag: int, start_year: int = 2000, stop_year: int = 2025):

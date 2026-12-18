@@ -119,6 +119,8 @@ ALL_TABLES: tuple = (
     "PointInTimeManifests", "PriceHistory", "PushDevices", "Stocks", "Strategies",
     "SwingDailyBars", "SwingIndexMembership", "SwingIvSnapshots", "SwingMacroDaily",
     "SwingSectorMap", "SwingSignals", "SwingWheelRuns", "SwingWheelScans",
+    "TennisAliases", "TennisFixtures", "TennisForecasts", "TennisGrades", "TennisModels",
+    "TennisObservations", "TennisOutcomes", "TennisPlayers", "TennisQuotes", "TennisRuns",
     "TickerDayFeatures", "TrendFilingsPIT", "TrendIngestProgress", "TrendMacroPIT",
     "TrendNewsPIT", "TrendResearchJobs", "TrendResearchLedger", "TrendThemesPIT",
     "Users",
@@ -443,6 +445,16 @@ _SPECS = [
     TableSpec("kalshi_scan_budget", pk_field="window"),
     TableSpec("kalshi_capital_plan", pk_field="instance_id"),
     TableSpec("KalshiHistFixtures", pk_field="fixture_key"),
+    # Prediction-only tennis forecasting (backend/tennis). Additive; only
+    # tennis/repository.py reads or writes these.
+    TableSpec("TennisAliases", indexed_fields=("status",)),
+    TableSpec("TennisFixtures", indexed_fields=("scheduled_start", "status")),
+    TableSpec("TennisForecasts",
+              indexed_fields=("run_type", "status", "scheduled_start", "tour")),
+    TableSpec("TennisGrades", indexed_fields=("forecast_id",)),
+    TableSpec("TennisObservations", indexed_fields=("provider",)),
+    TableSpec("TennisOutcomes", indexed_fields=("fixture_key",)),
+    TableSpec("TennisQuotes", indexed_fields=("fixture_key",), notify=False),
 ]
 
 TABLES: dict = {s.name: s for s in _SPECS}

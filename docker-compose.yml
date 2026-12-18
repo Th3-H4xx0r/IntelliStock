@@ -535,6 +535,40 @@ services:
     # Lose this before the live broker under memory pressure.
     oom_score_adj: 1000
 
+  tennis-worker:
+    # Prediction-only tennis forecasting (backend/tennis/worker.py). Reads public
+    # match listings, rankings and results with GET requests and writes only the
+    # Tennis* tables. No env_file on purpose: it is given no broker, venue or
+    # LLM credential, so it cannot trade. Idles unless TENNIS_WORKER_ENABLED=1;
+    # issues forecasts only when TENNIS_FORECASTS_ENABLED=1 as well.
+    # Runbook: docs/runbooks/tennis-forecasting.md
+    image: intellistock-backend
+    container_name: intellistock-tennis-worker
+    command: ["python", "-m", "tennis.worker"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - tennis_data:/data/tennis
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-IntelliStock}
+      - POSTGRES_USER=${POSTGRES_USER:-intellistock}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - PG_DSN=${PG_DSN:-}
+      - TENNIS_WORKER_ENABLED=${TENNIS_WORKER_ENABLED:-0}
+      - TENNIS_FORECASTS_ENABLED=${TENNIS_FORECASTS_ENABLED:-0}
+      - TENNIS_CYCLE_SECONDS=${TENNIS_CYCLE_SECONDS:-300}
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 2G
+    # Lose this before the live broker under memory pressure.
+    oom_score_adj: 1000
+
   postgres:
     build:
       context: ./docker/postgres        # FROM postgres:17 + postgresql-17-partman
@@ -629,6 +663,7 @@ volumes:
   live_trading_logs: # Per-instance broker log files; mounted on backend + api + per-instance broker containers
     name: live_trading_logs  # Must match LIVE_TRADING_LOG_VOLUME; plain name for Docker SDK
   f14_mirror_data: # forward_mirror.py's yfinance/FRED cache
+  tennis_data: # tennis-worker's copy of the public match archive and season files
   codex_auth: # OpenAI Codex CLI OAuth state (~/.codex/auth.json) — RW shared by api/backend/backtest-engine
     name: codex_auth  # Plain name so spawned broker containers can mount it directly via Docker SDK
   app_updates: # iOS over-the-air update builds (api service only)
