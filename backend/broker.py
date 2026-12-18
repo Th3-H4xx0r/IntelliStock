@@ -5221,6 +5221,22 @@ def _subscribe_residual_sleeve_marks(live_adapter, base_symbols,
              "red")
 
 
+def _market_data_stream_enabled(instance_row) -> bool:
+    """False only when the Instances row sets market_data_stream to false
+    (or "false"/"off"/"0"/"no"). Alpaca allows ONE market-data websocket per
+    login, and an instance that never needs it (f14-paper: its orders bypass
+    the engine) takes it from one that does. Absent, None or anything else
+    keeps the stream on, so every other instance boots as before."""
+    value = instance_row.get("market_data_stream") if isinstance(
+        instance_row, dict) else None
+    if value is False:
+        return False
+    if isinstance(value, str) and value.strip().lower() in (
+            "false", "off", "0", "no"):
+        return False
+    return True
+
+
 def _live_candidate_marks_enabled(cached_strategies) -> bool:
     """Default ON — this is a defect repair, not a lever. Without candidate
     marks a pure-discovery live instance can never open a position: the mark
@@ -5305,6 +5321,10 @@ def _ensure_live_candidate_marks(live_adapter, run_once_results,
     missing = sorted(s for s in buys if _unusable(s))
     if not missing:
         return ([], [])
+    if getattr(live_adapter, "market_data_stream_enabled", True) is False:
+        # Instances.market_data_stream=false: no websocket will ever mark
+        # these, so waiting only ages the tick. Go straight to REST below.
+        wait_seconds = 0.0
     try:
         _ms = getattr(live_adapter, "_mark_stream", None)
         _current = set(_ms.subscribed_symbols()) if _ms is not None else set()
@@ -13778,6 +13798,15 @@ elif mode == MODE_LIVE:
             # Start the Alpaca stream only after the durable event sink is
             # bound; no fill can race the lifecycle authority at boot.
             if _is_alpaca_runtime:
+                if not _market_data_stream_enabled(_instance_row_for_clean_room):
+                    live_adapter.disable_market_data_stream()
+                    _log(
+                        "Alpaca market-data websocket OFF for this instance "
+                        "(Instances.market_data_stream=false): this login's "
+                        "one stream is left to another instance; marks come "
+                        "from broker positions and REST quotes",
+                        "yellow",
+                    )
                 _mark_status = live_adapter.start_market_marks(symbols or ())
                 if _mark_status.get("overflow"):
                     _log(

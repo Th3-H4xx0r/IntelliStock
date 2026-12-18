@@ -53,3 +53,9 @@ real-money account.
   account cash. It never adds cash.
 - The drawdown stop reads whole-account equity, which includes positions other
   instances left in this account.
+- This account's Alpaca login is shared with `f14-paper`, and Alpaca allows
+  one market-data websocket per login. Keep `market_data_stream: false` on the
+  `f14-paper` Instances row so this instance always gets it. Without the
+  stream its buys rely on one REST quote per tick, and the order gate refuses a
+  buy whose quote is over 30 s old. A refused buy is not retried until the next
+  weekly rebalance, so its sale proceeds stay as account cash.

@@ -163,6 +163,13 @@ Set these in the deployment's environment, then redeploy:
   `instance_id`.
 - `F14_MIRROR_BROKERAGE_ID`: a different paper brokerage row. It must still
   pass every safety check.
+- Instances row (not environment): `market_data_stream: false` on `f14-paper`
+  keeps the instance off Alpaca's market-data websocket. Set it with
+  `PATCH /instances/f14-paper {"market_data_stream": false}`; it takes effect
+  at the next start. `f14-paper` and `slow2x-etf-paper` share one Alpaca
+  login, which allows one such websocket. `f14-paper` never needs it (the lane
+  prices and sends its own orders), but without the field it connects first on
+  every restart and `slow2x-etf-paper` is refused.
 
 Never edit `research/forward-test-2026-11/`: a changed file fails the boot hash
 check, and the mirror stops trading.

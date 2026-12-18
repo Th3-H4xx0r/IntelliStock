@@ -278,6 +278,9 @@ class AlpacaAdapter(BrokerAdapter):
         self._last_heartbeat_utc: Optional[datetime] = None
         self._trade_updates_connected = False
         self._mark_stream = None
+        # Instances.<id>.market_data_stream = false clears this at live boot
+        # (disable_market_data_stream). True keeps today's behaviour.
+        self._market_data_stream_enabled = True
         self._order_event_sink = None
         self._order_event_account_id = ""
         self._order_event_executor: Optional[
@@ -3004,8 +3007,32 @@ class AlpacaAdapter(BrokerAdapter):
                     out[symbol] = (price, stamp.isoformat())
         return out
 
+    @property
+    def market_data_stream_enabled(self) -> bool:
+        return self._market_data_stream_enabled
+
+    def disable_market_data_stream(self) -> None:
+        """Keep this instance off the login's market-data websocket for good.
+
+        Alpaca allows ONE market-data websocket per login. f14-paper and
+        slow2x-etf-paper share a login, and after every restart f14-paper
+        connected first, so slow2x-etf-paper was refused with "connection
+        limit exceeded" until an operator handed the stream over (2026-12-18).
+        Live boot calls this when the instance's row sets
+        market_data_stream=false. Marks then come from REST only: broker
+        position marks on each refresh, and REST quotes for buy candidates
+        (broker._ensure_live_candidate_marks).
+        """
+        self._market_data_stream_enabled = False
+        mark_stream, self._mark_stream = self._mark_stream, None
+        if mark_stream is not None:
+            mark_stream.stop()
+
     def start_market_marks(self, symbols) -> dict:
         """Start the read-only quote/trade stream feeding typed marks."""
+
+        if not self._market_data_stream_enabled:
+            return {"subscribed": (), "overflow": ()}
 
         from alpaca_mark_stream import AlpacaMarkStream
 
