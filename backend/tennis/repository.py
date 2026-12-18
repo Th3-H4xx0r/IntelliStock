@@ -27,6 +27,8 @@ class Repository:
             new = {**doc, "history": []}
             self.s.insert("TennisFixtures", new, conflict="error")
             return new
+        if old.get("settled") and not doc.get("settled"):
+            doc = {**doc, "status": old["status"]}        # closed by the record or expired: a venue cannot reopen it
         was = {k: old.get(k) for k in TRACKED if k in doc and doc[k] != old.get(k)}
         new = {**old, **doc, "first_seen": old.get("first_seen"),
                "history": old.get("history", []) + ([{"at": now, "was": was}] if was else [])}

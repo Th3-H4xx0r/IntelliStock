@@ -44,21 +44,29 @@ def fixture_key(tour: str, a, b, anchor: int) -> str:
 
 
 # fixtures -------------------------------------------------------------------
-def _slot(base: str, listing, known, batch):
-    """The fixture this listing belongs to: an existing one, or the next free key."""
-    for n in range(1, 6):
-        key = base if n == 1 else f"{base}|{n}"
-        fixture = batch.get(key) or known.get(key)
-        if fixture is None:
-            return key
-        mine = fixture["listings"].get(listing.venue)
-        if mine:
-            if mine["event_key"] == listing.event_key:
+def _slot(tour: str, a, b, anchor: int, listing, known, batch, events):
+    """The fixture this listing belongs to: an existing one, or the next free key.
+
+    A venue's event stays with its fixture however far the start moves. Failing
+    that, a fixture of the same pair starting within SAME_MATCH is the same
+    match, in this week or the one either side (a start can cross a Monday).
+    """
+    mine = events.get((listing.venue, listing.event_key))
+    if mine is not None:
+        return mine["id"]
+    free = None
+    for week in (anchor, anchor - 7, anchor + 7):
+        base = fixture_key(tour, a, b, week)
+        for n in range(1, 6):
+            key = base if n == 1 else f"{base}|{n}"
+            fixture = batch.get(key) or known.get(key)
+            if fixture is None:
+                if week == anchor and free is None:
+                    free = key
+                break
+            if abs(_seconds(fixture["scheduled_start"], listing.start)) <= SAME_MATCH:
                 return key
-            continue                                  # that venue's other match of this pair
-        if abs(_seconds(fixture["scheduled_start"], listing.start)) <= SAME_MATCH:
-            return key
-    return None
+    return free
 
 
 def _who(directory, provider: str, tour: str, raw, today: int, approved):
@@ -71,10 +79,11 @@ def _who(directory, provider: str, tour: str, raw, today: int, approved):
     return found
 
 
-def merge(listings, directory, table, known, approved=None):
+def merge(listings, directory, table, known, approved=None, events=None):
     """(fixtures, quarantined). known maps fixture key -> stored fixture (.get is enough);
-    approved maps (provider, tour, folded name) -> player key."""
-    batch, quarantined = {}, []
+    approved maps (provider, tour, folded name) -> player key; events maps
+    (venue, event key) -> the stored fixture that listing already belongs to."""
+    batch, quarantined, events = {}, [], dict(events or {})
 
     def hold(listing, reason, raw, candidates=()):
         quarantined.append({
@@ -97,8 +106,7 @@ def merge(listings, directory, table, known, approved=None):
             continue
         players = sorted((r.player for r in found), key=lambda p: str(p.key))
         anchor = anchor_day(listing.start)
-        key = _slot(fixture_key(listing.tour, players[0].key, players[1].key, anchor),
-                    listing, known, batch)
+        key = _slot(listing.tour, players[0].key, players[1].key, anchor, listing, known, batch, events)
         if key is None:
             hold(listing, "too_many_meetings", " vs ".join(listing.names))
             continue
@@ -124,6 +132,7 @@ def merge(listings, directory, table, known, approved=None):
             "best_of": 5 if event and listing.tour == "atp" and event.level == "G"
             and event.tier == "main" else 3,
             "status": "closed" if state == "closed" else "open", "state": state, "listings": venues}
+        events[listing.venue, listing.event_key] = batch[key]
     return list(batch.values()), quarantined
 
 

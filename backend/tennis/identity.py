@@ -70,7 +70,7 @@ class Directory:
             if dated:
                 found = dated
         births = [p.dob_day for p in found if p.dob_day is not None]
-        if len(found) > 1 and (not births or max(births) - min(births) <= SAME_PERSON_DAYS):
+        if len(found) > 1 and len(births) == len(found) and max(births) - min(births) <= SAME_PERSON_DAYS:
             # The archive holds some players under two ids with one birth date:
             # one person, so take the record still being added to.
             found = [max(found, key=lambda p: p.last_day)]
