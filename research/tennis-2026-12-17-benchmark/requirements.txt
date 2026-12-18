@@ -1,0 +1,5 @@
+numpy==2.4.3
+pandas==3.0.3
+scikit-learn==1.9.1
+scipy==1.18.1
+requests==2.34.2

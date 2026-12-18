@@ -1,0 +1,89 @@
+{
+ "milestones": [
+  {
+   "details": {
+    "best_of": "5",
+    "competition_level": "atp_next_generation",
+    "first_competitor_id": "1eaced97-cf86-4f2d-81ec-c7e44fd45eb3",
+    "gender": "men",
+    "main_game_event_ticker": "KXATPMATCH-26DEC13LANBLA",
+    "round": "Final",
+    "second_competitor_id": "1a70aa62-dc09-4617-bc56-7eb1c81a2316",
+    "status": "closed",
+    "tour": "ATP",
+    "tournament_name": "ATP Next Gen ATP Finals",
+    "venue": {
+     "city": "Reggio di Calabria",
+     "name": "Centre Court"
+    }
+   },
+   "start_date": "2026-12-13T16:05:00Z",
+   "end_date": "2026-12-13T17:39:40Z",
+   "title": "Landaluce vs Blanch",
+   "type": "tennis_tournament_singles",
+   "related_event_tickers": [
+    "KXATPMATCH-26DEC13LANBLA",
+    "KXATPSETWINNER-26DEC13LANBLA-1",
+    "KXATPSETWINNER-26DEC13LANBLA-2"
+   ],
+   "id": "37fac061-8e6f-4573-bf38-16793cd5c5b0"
+  },
+  {
+   "details": {
+    "best_of": "5",
+    "competition_level": "atp_next_generation",
+    "first_competitor_id": "1c818786-15bf-4874-9898-135700581a35",
+    "gender": "men",
+    "main_game_event_ticker": "KXATPMATCH-26DEC12KUMBLA",
+    "round": "Semifinal",
+    "second_competitor_id": "1a70aa62-dc09-4617-bc56-7eb1c81a2316",
+    "status": "closed",
+    "tour": "ATP",
+    "tournament_name": "ATP Next Gen ATP Finals",
+    "venue": {
+     "city": "Reggio di Calabria",
+     "name": "Centre Court"
+    }
+   },
+   "start_date": "2026-12-12T19:55:00Z",
+   "end_date": "2026-12-12T21:55:01Z",
+   "title": "Kumstat vs Blanch",
+   "type": "tennis_tournament_singles",
+   "related_event_tickers": [
+    "KXATPMATCH-26DEC12KUMBLA",
+    "KXATPSETWINNER-26DEC12KUMBLA-1",
+    "KXATPSETWINNER-26DEC12KUMBLA-2"
+   ],
+   "id": "894d0344-7a02-4564-ae45-5be44a77efff"
+  },
+  {
+   "details": {
+    "best_of": "5",
+    "competition_level": "atp_next_generation",
+    "first_competitor_id": "1eaced97-cf86-4f2d-81ec-c7e44fd45eb3",
+    "gender": "men",
+    "main_game_event_ticker": "KXATPMATCH-26DEC12LANSAK",
+    "round": "Semifinal",
+    "second_competitor_id": "71bb07dc-1e38-4234-a594-6224d9b1a196",
+    "status": "closed",
+    "tour": "ATP",
+    "tournament_name": "ATP Next Gen ATP Finals",
+    "venue": {
+     "city": "Reggio di Calabria",
+     "name": "Centre Court"
+    }
+   },
+   "start_date": "2026-12-12T18:00:00Z",
+   "end_date": "2026-12-12T19:54:30Z",
+   "title": "Landaluce vs Sakamoto",
+   "type": "tennis_tournament_singles",
+   "related_event_tickers": [
+    "KXATPMATCH-26DEC12LANSAK",
+    "KXATPSETWINNER-26DEC12LANSAK-1",
+    "KXATPSETWINNER-26DEC12LANSAK-2"
+   ],
+   "id": "d30da755-b4d9-4406-aff4-9e9decec5f9d"
+  }
+ ],
+ "cursor": ""
+}

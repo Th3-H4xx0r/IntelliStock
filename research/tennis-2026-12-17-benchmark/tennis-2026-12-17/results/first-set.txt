@@ -1,0 +1,42 @@
+atp train 1365 test 698
+wta train 1223 test 708
+all n 1406 correct, accuracy, Brier, log loss
+leader_only 1100 0.7824 0.16943 0.52157
+score 1100 0.7824 0.16748 0.51610
+skill 1121 0.7973 0.14135 0.44027
+serve 1122 0.7980 0.14095 0.44053
+full 1126 0.8009 0.14063 0.44014
+atp n 698 correct, accuracy, Brier, log loss
+leader_only 522 0.7479 0.18868 0.56498
+score 522 0.7479 0.18513 0.55491
+skill 545 0.7808 0.14739 0.45328
+serve 546 0.7822 0.14697 0.45216
+full 551 0.7894 0.14631 0.45096
+wta n 708 correct, accuracy, Brier, log loss
+leader_only 578 0.8164 0.15045 0.47878
+score 578 0.8164 0.15007 0.47783
+skill 576 0.8136 0.13540 0.42745
+serve 576 0.8136 0.13502 0.42906
+full 575 0.8121 0.13503 0.42947
+2022 n 456 correct, accuracy, Brier, log loss
+leader_only 361 0.7917 0.16375 0.50819
+score 361 0.7917 0.16290 0.50562
+skill 370 0.8114 0.13364 0.42579
+serve 370 0.8114 0.13362 0.42745
+full 368 0.8070 0.13300 0.42618
+2023 n 476 correct, accuracy, Brier, log loss
+leader_only 372 0.7815 0.17073 0.52527
+score 372 0.7815 0.16906 0.52034
+skill 370 0.7773 0.14768 0.44949
+serve 372 0.7815 0.14634 0.44691
+full 375 0.7878 0.14672 0.44853
+2024 n 474 correct, accuracy, Brier, log loss
+leader_only 367 0.7743 0.17358 0.53074
+score 367 0.7743 0.17029 0.52193
+skill 381 0.8038 0.14242 0.44495
+serve 380 0.8017 0.14259 0.44669
+full 383 0.8080 0.14185 0.44513
+skill minus score Brier by year and event [-0.03638, -0.02262, -0.01866, -0.02416, -0.02834, -0.0274]
+serve minus skill Brier by year and event [-0.00048, 0.0004, 0.00035, -0.00308, -0.00021, 0.00057]
+full minus skill Brier by year and event [-0.00326, 0.00179, 0.00116, -0.00315, -0.00291, 0.00182]
+full minus leader_only Brier by year and event [-0.03738, -0.02458, -0.01766, -0.03053, -0.03593, -0.02745]

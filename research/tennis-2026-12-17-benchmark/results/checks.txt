@@ -1,0 +1,6 @@
+atp prefix identical 52196 result and stats reads checked 70775 68895
+atp 2025 outcome/finish flips and blank stats 14300 unchanged prediction rows 233847 including first 28 days 970 guarded reads 310201 299530 later changes detected
+atp timing, symmetry, label alignment and unique fixture checks passed
+wta prefix identical 67211 result and stats reads checked 117927 113959
+wta 2025 outcome/finish flips and blank stats 23094 unchanged prediction rows 354008 including first 28 days 985 guarded reads 621344 600227 later changes detected
+wta timing, symmetry, label alignment and unique fixture checks passed
