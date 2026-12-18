@@ -80,7 +80,8 @@ def main(argv=None) -> int:  # pragma: no cover - the long-running loop
         try:
             done = step(repo, store, instance_id, now)
             if any(done.values()):
-                log(f"{done['bets']} bet(s), {done['skips']} skip(s), {done['settled']} settled", "green")
+                fixed = f", {done['corrected']} re-settled on a corrected result" if done.get("corrected") else ""
+                log(f"{done['bets']} bet(s), {done['skips']} skip(s), {done['settled']} settled{fixed}", "green")
         except Exception as exc:                 # the loop outlives any one failure
             log(f"pass failed: {type(exc).__name__}: {str(exc)[:300]}", "red")
             try:

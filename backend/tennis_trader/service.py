@@ -10,9 +10,15 @@ book may have no one to trade with.
 
 It never talks to the real exchange: the client is built for the demo host or
 not at all.
+
+An order is marked "sending" before it goes out, so a crash mid-send is found on
+the next pass and looked up on the demo exchange by its client id. A settled bet
+is settled again when a venue's provisional result is corrected; the match
+record always wins over a venue.
 """
 from __future__ import annotations
 
+import time
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta
@@ -24,6 +30,10 @@ DEMO_HOST = "https://external-api.demo.kalshi.co"
 LOOK_AHEAD_HOURS = 8        # quotes are kept from seven hours before the start
 LOOK_BACK_HOURS = 24
 UNSENT = "unsent"            # booked here, not yet handed to the exchange (never an exchange status)
+SENDING = "sending"          # written just before the order goes out: a crash leaves it here
+LOOKUP_PAGES = 20            # pages of the account's orders searched for one lost order
+REVIEW_DAYS = 45             # a result can be corrected while the forecaster still grades it
+CORRECTIONS_KEPT = 10
 WAIT = {"no_quote", "stale_quote", "no_kalshi_market"}     # may still turn into a bet before the start
 FMT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -66,9 +76,50 @@ def _kalshi_quote(repo, fixture_key):
     return rows[-1] if rows else None
 
 
+SHARD_BUFFER_CENTS = 100     # moved with an order's cost, so rounding never leaves it a cent short
+SHARD_WAIT = 10              # seconds to wait for a transfer between shards to land
+
+
+def _shard_cents(client) -> dict:
+    parts = client._request("GET", "/portfolio/balance").get("balance_breakdown") or []
+    return {int(p["exchange_index"]): int(round(float(p["balance"]) * 100)) for p in parts}
+
+
+def _fund(client, trade: dict, sleep=time.sleep) -> None:
+    """Move an order's cost to the exchange shard its market trades on.
+
+    Kalshi splits an account's cash across exchange shards and does not fund an
+    API order from another shard, so an order on a market whose shard is empty
+    is refused however much the account holds. This moves cash only between the
+    shards of the one demo account the client is signed in to.
+    """
+    have = _shard_cents(client)
+    if not have:
+        return
+    shard = int((client._request("GET", f"/markets/{trade['ticker']}").get("market") or {}).get("exchange_index") or 0)
+    each = trade["order_limit_cents"] if trade["order_action"] == "buy" else 100 - trade["order_limit_cents"]
+    need = trade["contracts"] * each + int(trade.get("fee_cents") or 0) + SHARD_BUFFER_CENTS
+    short = need - have.get(shard, 0)
+    others = {k: v for k, v in have.items() if k != shard and v > 0}
+    if short <= 0 or not others:
+        return
+    source = max(others, key=others.get)
+    client._request("POST", "/portfolio/intra_exchange_instance_transfer", body={
+        "source": "event_contract", "destination": "event_contract", "amount": min(short, others[source]) * 100,
+        "source_exchange_shard": source, "destination_exchange_shard": shard})      # amount is in 1/100 cent
+    for _ in range(SHARD_WAIT):                               # the transfer lands asynchronously
+        if _shard_cents(client).get(shard, 0) >= min(need, have.get(shard, 0) + others[source]):
+            return
+        sleep(1)
+
+
 def _place(client, trade: dict) -> dict:
     if client is None:
         return {"status": "no_account"}
+    try:
+        _fund(client, trade)
+    except Exception:                                         # the order below reports what the exchange says
+        pass
     try:
         ref = client.submit_order(market_ticker=trade["ticker"], side="yes", action=trade["order_action"],
                                   contracts=trade["contracts"], limit_cents=trade["order_limit_cents"],
@@ -76,6 +127,42 @@ def _place(client, trade: dict) -> dict:
         return {"status": ref.status, "order_id": ref.broker_order_id}
     except Exception as exc:                                  # the paper bet stands either way
         return {"status": "rejected", "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+
+def _send(repo, client, trade: dict) -> dict:
+    """Send a bet's order, recording the intent first: a crash mid-send leaves "sending", never silence."""
+    if client is not None:
+        repo.update_trade(trade["id"], {"demo": {"status": SENDING, "client_order_id": order_id(trade["id"])}})
+    return repo.update_trade(trade["id"], {"demo": _place(client, trade)})
+
+
+def _find_order(client, trade: dict):
+    """The account's order with this bet's client id, or None when the exchange never got one.
+
+    Raises when the exchange cannot say, so an order is never sent twice on a guess.
+    """
+    cid, cursor = order_id(trade["id"]), None
+    for _ in range(LOOKUP_PAGES):
+        params = {"ticker": trade["ticker"], "limit": 200, **({"cursor": cursor} if cursor else {})}
+        reply = client._request("GET", "/portfolio/events/orders", params=params)
+        for order in reply.get("orders") or []:
+            if str(order.get("client_order_id") or "").lower() == cid:
+                return order
+        cursor = reply.get("cursor")
+        if not cursor:
+            return None
+    raise RuntimeError(f"no answer within {LOOKUP_PAGES} pages of orders")
+
+
+def _reconcile(client, trade: dict):
+    """What became of an order left "sending": adopted, or unsent if the exchange never got it. None while unknown."""
+    try:
+        found = _find_order(client, trade)
+    except Exception:                                         # ask again next cycle
+        return None
+    if found is None:
+        return {"status": UNSENT}
+    return {"status": found.get("status") or "resting", "order_id": found.get("order_id")}
 
 
 def _decide_new(repo, client, now: str, instance: dict, done: Counter) -> None:
@@ -106,7 +193,7 @@ def _decide_new(repo, client, now: str, instance: dict, done: Counter) -> None:
         if not repo.insert_trade(doc):                         # another trader got there first
             continue
         if decision["action"] == "buy":
-            repo.update_trade(trade_id, {"demo": _place(client, doc)})
+            _send(repo, client, doc)
             done["bets"] += 1
         else:
             done["skips"] += 1
@@ -129,32 +216,94 @@ def _close_demo(client, trade: dict, now: str):
     return {**demo, "filled": min(filled, trade["contracts"]), "closed": True}
 
 
+def _grade_for(repo, forecast_id):
+    """The grade a bet settles on: the latest from the match record, else the latest from a venue."""
+    grades = repo.grades(forecast_id)
+    final = [g for g in grades if g.get("final")]
+    return (final or grades or [None])[-1]
+
+
+def _verdict(grade):
+    """("settled", winner) or ("void", None) once a grade decides the bet; None while it does not."""
+    if not grade:
+        return None
+    if grade.get("graded"):
+        return "settled", "a" if grade["y"] == 1 else "b"
+    if grade.get("final") or grade.get("excluded") == "void":
+        return "void", None
+    return None
+
+
+def _settled_on(trade: dict):
+    """The verdict a closed bet was settled on."""
+    if trade["status"] != "settled":
+        return "void", None
+    return "settled", trade["side"] if trade.get("won") else ("b" if trade["side"] == "a" else "a")
+
+
+def _settlement(trade: dict, grade: dict, demo: dict, now: str) -> dict:
+    """The fields that settle a bet on a grade: won or lost, or void with the stake returned."""
+    status, winner = _verdict(grade)
+    patch = {"status": status, "pnl_cents": book.settle(trade, winner), "settled_at": now,
+             "grade_final": bool(grade.get("final")), "outcome_revision": grade.get("outcome_revision")}
+    if status == "settled":
+        patch["won"] = winner == trade["side"]
+    else:
+        patch["reason"] = grade.get("excluded")
+    if demo.get("filled"):
+        part = {**trade, "contracts": demo["filled"],
+                "fee_cents": fee_cents_for_order(trade["price_cents"], demo["filled"])}
+        patch["demo"] = {**demo, "pnl_cents": book.settle(part, winner)}
+    return patch
+
+
 def _settle_open(repo, client, now: str, instance: dict, done: Counter) -> None:
     for trade in repo.open_trades(instance["id"]):
         patch = {}
+        if (trade.get("demo") or {}).get("status") == SENDING and client is not None:   # a crash mid-send
+            found = _reconcile(client, trade)
+            if found is not None:
+                trade = repo.update_trade(trade["id"], {"demo": found})
         if (trade.get("demo") or {}).get("status") == UNSENT and client is not None \
                 and now < trade["scheduled_start"]:          # booked, but the order never went out
-            trade = repo.update_trade(trade["id"], {"demo": _place(client, trade)})
+            trade = _send(repo, client, trade)
         demo = _close_demo(client, trade, now)
         if demo is not None:
             patch["demo"] = demo
-        grade = repo.latest_grade(trade["forecast_id"])
-        if grade and grade.get("graded"):
-            winner = "a" if grade["y"] == 1 else "b"
-            patch.update(status="settled", won=winner == trade["side"], pnl_cents=book.settle(trade, winner),
-                         settled_at=now, grade_final=bool(grade.get("final")))
-            demo = dict(patch.get("demo") or trade.get("demo") or {})
-            if demo.get("filled"):
-                part = {**trade, "contracts": demo["filled"],
-                        "fee_cents": fee_cents_for_order(trade["price_cents"], demo["filled"])}
-                patch["demo"] = {**demo, "pnl_cents": book.settle(part, winner)}
-            done["settled"] += 1
-        elif grade and (grade.get("final") or grade.get("excluded") == "void"):
-            patch.update(status="void", pnl_cents=0, settled_at=now, reason=grade.get("excluded"))
+        grade = _grade_for(repo, trade["forecast_id"])
+        verdict = _verdict(grade)
+        if verdict is not None:
+            patch.update(_settlement(trade, grade, dict(patch.get("demo") or trade.get("demo") or {}), now))
+            if verdict[0] == "settled":
+                done["settled"] += 1
         elif (repo.fixture(trade["fixture_key"]) or {}).get("status") == "expired":
             patch.update(status="void", pnl_cents=0, settled_at=now, reason="expired")   # never resolved
         if patch:
             repo.update_trade(trade["id"], patch)
+
+
+def _correct_settled(repo, now: str, instance: dict, done: Counter) -> None:
+    """Settle a closed bet again when its result changes: a venue's provisional result can be overturned."""
+    since = _shift(now, -REVIEW_DAYS * 24)
+    for trade in repo.trades(instance["id"]):
+        if trade.get("action") != "buy" or trade.get("status") not in ("settled", "void") \
+                or trade.get("grade_final") or trade["scheduled_start"] < since:
+            continue                                          # the record's result is never overturned
+        grade = _grade_for(repo, trade["forecast_id"])
+        verdict = _verdict(grade)
+        if verdict is None:
+            continue
+        if verdict == _settled_on(trade):                     # the same result, perhaps now confirmed
+            seen = {"grade_final": bool(grade.get("final")), "outcome_revision": grade.get("outcome_revision")}
+            if any(trade.get(k) != v for k, v in seen.items()):
+                repo.update_trade(trade["id"], seen)
+            continue
+        was = {k: trade.get(k) for k in ("status", "won", "pnl_cents", "reason", "outcome_revision", "settled_at")}
+        history = ((trade.get("corrections") or []) + [{"at": now, "was": was}])[-CORRECTIONS_KEPT:]
+        repo.update_trade(trade["id"], {"won": None, "reason": None,
+                                        **_settlement(trade, grade, dict(trade.get("demo") or {}), now),
+                                        "corrections": history})
+        done["corrected"] += 1
 
 
 def cycle(repo, client, now: str, instance: dict) -> dict:
@@ -162,4 +311,5 @@ def cycle(repo, client, now: str, instance: dict) -> dict:
     done = Counter(bets=0, skips=0, settled=0)
     _decide_new(repo, client, now, instance, done)
     _settle_open(repo, client, now, instance, done)
+    _correct_settled(repo, now, instance, done)
     return dict(done)
