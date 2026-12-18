@@ -1,0 +1,14 @@
+poly 1510 train 959 test
+calibrated weights [0.9131512]
+combined weights [0.73476112 0.22776214]
+raw correct 660 Brier 0.2007
+calibrated correct 660 Brier 0.20107
+combined correct 656 Brier 0.20253
+full correct 624 Brier 0.21502
+kalshi 356 train 215 test
+calibrated weights [1.0228131]
+combined weights [0.75719009 0.34475174]
+raw correct 147 Brier 0.19859
+calibrated correct 147 Brier 0.19856
+combined correct 146 Brier 0.20279
+full correct 127 Brier 0.21962

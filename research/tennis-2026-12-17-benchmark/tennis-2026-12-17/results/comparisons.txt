@@ -1,0 +1,79 @@
+all ranking model only, other only 1239 995 diff 0.01538 -0.006095 95% intervals [[0.00909, 0.02165], [-0.00757, -0.00453]]
+all base model only, other only 626 537 diff 0.00561 -0.001338 95% intervals [[0.00166, 0.00956], [-0.00217, -0.00052]]
+             hit                 confidence
+            size   sum      mean       mean
+full                                       
+[0.5, 0.6)  5413  2948  0.544615   0.549007
+[0.6, 0.7)  4782  3028  0.633208   0.647545
+[0.7, 0.8)  3443  2537  0.736857   0.746292
+[0.8, 0.9)  1826  1541  0.843921   0.842363
+[0.9, 1.0)   399   383  0.959900   0.930241
+match joins 2557       poly  kalshi
+tour              
+atp   1257     280
+wta   1266     305
+poly poly model only, other only 146 196 diff -0.01983 0.009155 95% intervals [[-0.03239, -0.00612], [0.0053, 0.01285]]
+kalshi kalshi model only, other only 33 54 diff -0.03596 0.011062 95% intervals [[-0.06579, -0.00647], [0.00383, 0.01825]]
+    sample         rule     n  hits  accuracy   brier
+       all      ranking 15863 10193   0.64256 0.21838
+       all      overall 15863 10252   0.64628 0.21729
+       all    surface50 15863 10245   0.64584 0.21675
+       all         base 15863 10348   0.65234 0.21362
+       all serve_return 15863 10328   0.65107 0.21369
+       all         full 15863 10437   0.65795 0.21228
+       all    drop_rank 15863 10392   0.65511 0.21325
+       all     drop_elo 15863 10413   0.65643 0.21226
+       all drop_surface 15863 10378   0.65423 0.21320
+       all  drop_points 15863 10430   0.65750 0.21230
+       all  drop_detail 15863 10420   0.65687 0.21237
+       all  drop_recent 15863 10413   0.65643 0.21238
+       all   drop_other 15863 10365   0.65341 0.21366
+      2024      ranking  5564  3549   0.63785 0.22046
+      2024         base  5564  3595   0.64612 0.21384
+      2024         full  5564  3632   0.65277 0.21286
+      2025      ranking  5107  3264   0.63912 0.21977
+      2025         base  5107  3312   0.64852 0.21460
+      2025         full  5107  3358   0.65753 0.21238
+      2026      ranking  5192  3380   0.65100 0.21477
+      2026         base  5192  3441   0.66275 0.21242
+      2026         full  5192  3447   0.66391 0.21157
+       atp      ranking  8394  5413   0.64487 0.21865
+       atp         base  8394  5457   0.65011 0.21428
+       atp         full  8394  5484   0.65332 0.21281
+       wta      ranking  7469  4780   0.63998 0.21807
+       wta         base  7469  4891   0.65484 0.21288
+       wta         full  7469  4953   0.66314 0.21169
+      Clay      ranking  4350  2832   0.65103 0.21619
+      Clay         base  4350  2866   0.65885 0.21245
+      Clay         full  4350  2863   0.65816 0.21056
+     Grass      ranking  1759  1122   0.63786 0.22317
+     Grass         base  1759  1127   0.64070 0.21616
+     Grass         full  1759  1146   0.65151 0.21564
+      Hard      ranking  9754  6239   0.63964 0.21849
+      Hard         base  9754  6355   0.65153 0.21368
+      Hard         full  9754  6428   0.65901 0.21244
+      poly      ranking  2522  1640   0.65028 0.21853
+      poly         full  2522  1633   0.64750 0.21599
+      poly         poly  2522  1683   0.66733 0.20684
+  poly_atp         full  1257   800   0.63644 0.21972
+  poly_atp         poly  1257   821   0.65314 0.21560
+  poly_wta         full  1265   833   0.65850 0.21228
+  poly_wta         poly  1265   862   0.68142 0.19813
+    kalshi      ranking   584   390   0.66781 0.21436
+    kalshi         full   584   373   0.63870 0.21193
+    kalshi       kalshi   584   394   0.67466 0.20087
+kalshi_atp         full   280   170   0.60714 0.22151
+kalshi_atp       kalshi   280   181   0.64643 0.21128
+kalshi_wta         full   304   203   0.66776 0.20311
+kalshi_wta       kalshi   304   213   0.70066 0.19128
+      both         full   578   369   0.63841 0.21227
+      both         poly   578   388   0.67128 0.20142
+      both       kalshi   578   390   0.67474 0.20110
+TRCM training / test 1293 562
+underdog first 712 of 1293 purchased both 936
+underdog first 322 of 562 purchased both 279
+test first buys at or after start 523
+poly matched side 240 correct winner 371
+full matched side 240 correct winner 353
+imitate matched side 315 correct winner 210
+TRCM first buy won 285
