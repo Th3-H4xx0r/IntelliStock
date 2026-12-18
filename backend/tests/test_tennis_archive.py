@@ -77,3 +77,16 @@ def test_verify_detects_a_missing_file(raw, tmp_path):
     manifest.write_text("00  raw/absent.csv\n")
     with pytest.raises(ValueError, match="absent.csv"):
         archive.verify(raw, manifest)
+
+
+def test_replay_always_verifies_the_archive_against_the_packaged_manifest(raw, tmp_path):
+    from tennis import replay
+    with pytest.raises(ValueError, match="missing or changed"):
+        replay.main(["--raw", str(raw), "--out", str(tmp_path / "out")])
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_packaged_manifest_is_the_benchmarks():
+    from pathlib import Path
+    research = Path(__file__).resolve().parents[2] / "research" / "tennis-2026-12-17-benchmark" / "inputs.sha256"
+    assert archive.MANIFEST.read_text() == research.read_text()

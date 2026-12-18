@@ -17,6 +17,7 @@ from tennis.history import FIELDS, ORDER, ordinal, valid_result
 
 REVISION = "83733587353df8a41f2fd4f516147d5aa83f5a8d"
 MIRROR = "micahp/tennis-point-by-point-archive"
+MANIFEST = Path(__file__).with_name("archive_inputs.sha256")
 AUX = {"atp": "qual_chall_", "wta": "qual_itf_"}
 COLUMNS = [
     "tourney_date", "tourney_id", "winner_id", "loser_id", "round", "score",
@@ -89,7 +90,7 @@ def rankings(raw_dir, tour: str, until: int):
         yield int(day), dict(zip(rows.player.astype(int), rows["rank"].astype(int)))
 
 
-def verify(raw_dir, manifest_path) -> None:
+def verify(raw_dir, manifest_path=MANIFEST) -> None:
     """Raise ValueError naming the first file that is missing or differs from the manifest."""
     raw_dir = Path(raw_dir)
     for line in Path(manifest_path).read_text().splitlines():

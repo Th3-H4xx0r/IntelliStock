@@ -24,9 +24,11 @@ Evidence and the reference implementation: `research/tennis-2026-12-17-benchmark
 ```sh
 cd backend
 python -c "from tennis import archive; archive.download('/data/tennis/raw')"
-python -m tennis.replay --raw /data/tennis/raw --out /data/tennis/replay-1 \
-    --manifest ../research/tennis-2026-12-17-benchmark/inputs.sha256
+python -m tennis.replay --raw /data/tennis/raw --out /data/tennis/replay-1
 ```
+
+The replay refuses to run unless every archive file matches
+`archive_inputs.sha256`.
 
 Expected at the default 28-day delay: 617,636 forecasts, 593,718 graded,
 399,531 correct (67.29%). About 25 seconds.

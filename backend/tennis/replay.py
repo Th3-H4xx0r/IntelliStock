@@ -94,13 +94,11 @@ def main(argv=None) -> None:
     parser.add_argument("--out", required=True, help="new or empty directory for results")
     parser.add_argument("--lag", type=int, default=28)
     parser.add_argument("--tour", choices=("atp", "wta", "both"), default="both")
-    parser.add_argument("--manifest", help="inputs.sha256 to verify the archive against")
     args = parser.parse_args(argv)
     out = Path(args.out)
     if (out / "ledger.csv.gz").exists():
         raise SystemExit(f"{out} already holds a ledger; choose a clean directory")
-    if args.manifest:
-        archive.verify(args.raw, args.manifest)
+    archive.verify(args.raw)
     out.mkdir(parents=True, exist_ok=True)
     tours = ("atp", "wta") if args.tour == "both" else (args.tour,)
     frame = pd.concat([ledger(t, run_tour(args.raw, t, args.lag)) for t in tours], ignore_index=True)

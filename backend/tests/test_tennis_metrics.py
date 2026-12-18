@@ -30,6 +30,12 @@ def test_score_survives_a_certain_wrong_forecast():
     assert math.isfinite(s["log_loss"]) and s["log_loss"] > 20
 
 
+@pytest.mark.parametrize("fn", [score, bands, thresholds])
+def test_ungraded_rows_are_rejected_not_counted_as_correct(fn):
+    with pytest.raises(ValueError, match="0 or 1"):
+        fn(np.array([0.4, 0.7]), np.array([-1, 1]))
+
+
 def test_wilson_interval():
     lo, hi = wilson(4, 6)
     z, p, n = 1.96, 4 / 6, 6

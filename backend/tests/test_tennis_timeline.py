@@ -114,7 +114,7 @@ def test_results_and_statistics_are_never_read_before_release():
     for j, (day, a, b, s, best) in enumerate(meta.itertuples(index=False, name=None)):
         tl.advance(day)
         tl.push(day, a, b, s, j)
-        tl.row(day, a, b, s, best)
+        tl.row(a, b, s, best)
     assert gy.reads > gt.reads > 0
 
 
@@ -127,7 +127,7 @@ def test_a_ranking_must_be_10_to_35_days_old(age, made):
     release = date(1995, 3, 6).toordinal()
     tl = Timeline("atp", {}, LAG, _one_release(release), [], [])
     tl.advance(release + age)
-    assert (tl.row(release + age, 1, 2, "Hard", 3) is not None) is made
+    assert (tl.row(1, 2, "Hard", 3) is not None) is made
 
 
 def test_an_unranked_match_still_updates_state_after_its_lag():
@@ -135,12 +135,12 @@ def test_an_unranked_match_still_updates_state_after_its_lag():
     box = np.array([90, 60, 40, 30, 10, 5, 2, 3, 4, 70, 42, 25, 12, 3, 4, 5, 9], dtype=float)
     tl = Timeline("atp", {}, LAG, _one_release(day + 5), [1], [box])
     tl.advance(day)
-    assert tl.row(day, 1, 2, "Hard", 3) is None                 # no ranking yet
+    assert tl.row(1, 2, "Hard", 3) is None                      # no ranking yet
     tl.push(day, 1, 2, "Hard", 0)
     tl.advance(day + LAG - 1)
-    assert tl.row(day + LAG - 1, 1, 2, "Hard", 3)[15] == 0      # not released yet
+    assert tl.row(1, 2, "Hard", 3)[15] == 0                     # not released yet
     tl.advance(day + LAG)
-    row = tl.row(day + LAG, 1, 2, "Hard", 3)
+    row = tl.row(1, 2, "Hard", 3)
     assert row[16] == pytest.approx(1 / 4) and row[1] > 0
 
 
@@ -163,5 +163,46 @@ def test_swapping_the_players_negates_the_row():
         tl.push(day, a, b, s, j)
     day = int(meta.day.max()) + 7
     tl.advance(day)
-    ab, ba = tl.row(day, 3, 12, "Hard", 5), tl.row(day, 12, 3, "Hard", 5)
+    ab, ba = tl.row(3, 12, "Hard", 5), tl.row(12, 3, "Hard", 5)
     assert np.array(ab) == pytest.approx(-np.array(ba), abs=1e-12)
+
+
+def test_a_row_is_always_built_on_the_clocks_day_so_it_cannot_see_past_its_anchor():
+    # A forward forecast anchored on an earlier day must be built by a timeline
+    # advanced only that far. row() takes no day: there is nothing to get wrong.
+    import inspect
+    assert list(inspect.signature(Timeline.row).parameters) == ["self", "a", "b", "surface", "best_of"]
+
+
+def test_building_rows_does_not_depend_on_what_was_asked_before():
+    meta, y, t, rel = season(weeks=80)
+
+    def build():
+        tl = Timeline("atp", {}, LAG, iter(rel), y, t)
+        for j, (day, a, b, s, best) in enumerate(meta.itertuples(index=False, name=None)):
+            tl.advance(day)
+            tl.push(day, a, b, s, j)
+        tl.advance(int(meta.day.max()) + 14)
+        return tl
+
+    one, two = build(), build()
+    two.row(5, 9, "Clay", 3)
+    two.row(3, 12, "Grass", 5)
+    assert one.row(3, 12, "Hard", 5) == two.row(3, 12, "Hard", 5)
+
+
+def test_matches_must_be_pushed_in_date_order_even_after_the_queue_empties():
+    day = date(1995, 3, 6).toordinal()
+    box = np.zeros(17)
+    tl = Timeline("atp", {}, LAG, iter([]), [1, 1], [box, box])
+    tl.push(day, 1, 2, "Hard", 0)
+    tl.advance(day + LAG)                       # released: the queue is empty again
+    with pytest.raises(ValueError, match="date order"):
+        tl.push(day - 7, 1, 2, "Hard", 1)
+
+
+def test_the_clock_cannot_run_backwards():
+    tl = Timeline("atp", {}, LAG, iter([]), [], [])
+    tl.advance(100)
+    with pytest.raises(ValueError, match="backwards"):
+        tl.advance(99)

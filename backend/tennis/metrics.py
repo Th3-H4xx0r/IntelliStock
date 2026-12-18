@@ -15,15 +15,17 @@ _EPS = 1e-12
 
 
 def _hits(p: np.ndarray, y: np.ndarray) -> np.ndarray:
+    if not np.isin(y, (0, 1)).all():
+        raise ValueError("outcomes must be 0 or 1; drop ungraded rows before scoring")
     return (p > 0.5) == (y == 1)
 
 
 def score(p, y) -> dict:
     p, y = np.asarray(p, dtype=float), np.asarray(y)
     n = len(y)
+    hits = _hits(p, y)
     if n == 0:
         return {"n": 0, "correct": 0, "accuracy": None, "brier": None, "log_loss": None}
-    hits = _hits(p, y)
     clipped = np.clip(p, _EPS, 1 - _EPS)
     return {
         "n": n,

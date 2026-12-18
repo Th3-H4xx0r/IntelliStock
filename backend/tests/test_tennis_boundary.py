@@ -57,3 +57,20 @@ def test_no_tennis_module_can_reach_trading_code_or_write_over_http():
     assert files, "backend/tennis has no modules to check"
     bad = {str(f.relative_to(PACKAGE)): v for f in files if (v := violations(f.read_text()))}
     assert not bad, bad
+
+
+def test_importing_every_tennis_module_loads_no_trading_code():
+    """Catches indirect imports the source scan cannot see."""
+    import subprocess
+    import sys
+    modules = sorted(
+        "tennis." + ".".join(f.relative_to(PACKAGE).with_suffix("").parts)
+        for f in PACKAGE.rglob("*.py") if f.name != "__init__.py")
+    code = (
+        "import importlib, sys\n"
+        f"[importlib.import_module(m) for m in {modules!r}]\n"
+        f"bad = sorted(m for m in sys.modules for f in {FORBIDDEN!r} if m == f or m.startswith(f + '.'))\n"
+        "print(bad)\nsys.exit(1 if bad else 0)\n")
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=PACKAGE.parent, capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr

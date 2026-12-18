@@ -9,6 +9,12 @@ two cannot disagree about what was knowable. The rules are the benchmark's:
   outcome and statistics are not read until then;
 * a match is queued before its own row is built, but cannot be released on the
   day it is played, so same-day matches never inform each other.
+
+Forward use: build a fresh Timeline each cycle, push only results first seen at
+or before the issue time (the caller must enforce that), then take fixtures in
+anchor-day order, advance to each anchor and call row. A result is read once,
+at release; one whose outcome is still unknown then is skipped for good, which
+is why state is rebuilt rather than kept.
 """
 from __future__ import annotations
 
@@ -41,6 +47,7 @@ class Timeline:
         self.rank_day, self.ranks = 0, {}
         self.pending = deque()
         self.last_released = 0
+        self.last_pushed = 0
         self.today = 0
 
     def advance(self, day: int) -> None:
@@ -61,12 +68,19 @@ class Timeline:
 
     def push(self, day: int, a, b, surface: str, key) -> None:
         """Queue a match. Its result stays unread until day + lag."""
-        if self.pending and day < self.pending[-1][0]:
+        if day < self.last_pushed:
             raise ValueError("matches must be pushed in date order")
+        self.last_pushed = day
         self.pending.append((day, a, b, surface, key))
 
-    def row(self, day: int, a, b, surface: str, best_of: int):
-        """The 18 features for A against B on day, or None when not forecastable."""
+    def row(self, a, b, surface: str, best_of: int):
+        """The 18 features for A against B on the clock's day, or None when not forecastable.
+
+        There is no day argument on purpose: a forecast anchored on an earlier
+        day must come from a timeline advanced only that far, so it cannot see
+        results released after its anchor.
+        """
+        day = self.today
         if (
             day < FIRST_FORECAST_DAY
             or not RANK_MIN_AGE <= day - self.rank_day <= RANK_MAX_AGE
@@ -92,7 +106,7 @@ def replay(tour: str, meta, labels, totals, lag: int, releases, dob: dict):
     for j, (day, a, b, surface, best_of) in enumerate(rows):
         tl.advance(day)
         tl.push(day, a, b, surface, j)
-        row = tl.row(day, a, b, surface, best_of)
+        row = tl.row(a, b, surface, best_of)
         if row is None:
             continue
         x[j] = row
