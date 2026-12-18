@@ -10,7 +10,7 @@ import {
 
 const API_BASE = import.meta.env.DEV ? '/api' : (import.meta.env.VITE_API_URL || '/api')
 const REFRESH_MS = 60_000
-const TABS = [['upcoming', 'Upcoming'], ['results', 'Results'], ['trading', 'Paper trading'], ['quality', 'Model quality'], ['history', 'Historical replay']]
+const TABS = [['upcoming', 'Upcoming'], ['results', 'Results'], ['trading', 'Bets'], ['quality', 'Model quality'], ['history', 'Historical replay']]
 
 const tab = ref('upcoming')
 const filters = reactive({ tour: '', surface: '', tournament: '', minConfidence: '', cohort: 'h6', dateFrom: '', dateTo: '', finalOnly: false, offset: 0 })
@@ -109,7 +109,7 @@ onUnmounted(() => {
           <h1 class="ui-page-title">Tennis</h1>
           <p class="ui-page-sub max-w-3xl">
             Match-winner forecasts for ATP and WTA singles, issued before play and graded afterwards.
-            Instances under Paper trading bet on them with paper money; no real money is ever used
+            Instances bet on them with paper money; no real money is ever used
           </p>
           <p class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
             <span class="inline-flex items-center gap-1.5 text-slate-300"><span class="ui-dot" :class="state.dot"></span>{{ state.label }}</span>
@@ -138,7 +138,7 @@ onUnmounted(() => {
 
       <div v-if="loadError" class="mt-6 ui-error">{{ loadError }}</div>
 
-      <TennisInstances v-if="tab === 'trading'" />
+      <TennisInstances :show-book="tab === 'trading'" @open="tab !== 'trading' && setTab('trading')" />
 
       <section v-if="tab !== 'history' && tab !== 'trading'" class="mt-6 flex flex-wrap items-end gap-3" aria-label="Filters">
         <label class="block"><span class="ui-field-label">Tour</span>

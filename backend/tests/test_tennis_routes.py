@@ -149,3 +149,17 @@ def test_the_routes_module_cannot_write_or_trade():
     for banned in ("router.post", "router.put", "router.delete", "router.patch", "insert", "upsert",
                    "save_", "add_", "set_", "broker", "kalshi.client", "requests"):
         assert banned not in source, banned
+
+
+def test_a_match_with_no_forecast_shows_its_latest_reason_not_its_first(setup, store):
+    client, _state, _app = setup
+    repo = Repository(store)
+    base = {"fixture_key": "k9", "run_type": "forward", "status": "skipped", "tour": "atp", "tier": "main",
+            "surface": "Hard", "tournament": "Doha", "cohort": "h6", "scheduled_start": "2026-12-18T16:00:00Z",
+            "a_name": "A9", "b_name": "B9"}
+    repo.upsert_fixture({"id": "k9", "tour": "atp", "scheduled_start": "2026-12-18T16:00:00Z", "status": "open", "listings": {}}, NOW)
+    repo.insert_forecast({**base, "id": "forward:k9:skip:no_model", "reason": "no_model", "issued_at": "2026-12-16T09:00:00Z"})
+    repo.insert_forecast({**base, "id": "forward:k9:skip:ranking_stale", "reason": "ranking_stale", "issued_at": "2026-12-17T09:00:00Z"})
+    repo.insert_forecast({**base, "id": "forward:k9:skip:missing_rank", "reason": "missing_rank", "issued_at": "2026-12-16T12:00:00Z"})
+    rows = [r for r in client.get("/tennis/forecasts?when=upcoming").json()["rows"] if r["fixture_key"] == "k9"]
+    assert [r["reason"] for r in rows] == ["ranking_stale"]
