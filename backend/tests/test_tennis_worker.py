@@ -120,12 +120,100 @@ def test_resolution_grades_provisionally_then_the_record_confirms(world):
     grade = repo.latest_grade(f"forward:{KEY}:primary")
     assert summary["grades"] == 1 and grade["correct"] is True and grade["final"] is False
     assert run("2026-12-17T18:05:00Z")["grades"] == 0               # nothing new: no new revision
-    histories["atp"].results[frozenset((1, 2))] = [{"day": MON, "winner": 2, "score": "6-4 6-4", "best_of": 3}]
+    histories["atp"].results[frozenset((1, 2))] = [RECORD]
     assert run("2026-12-20T00:00:00Z")["grades"] == 1
     final = repo.latest_grade(f"forward:{KEY}:primary")
     assert final["final"] is True and final["correct"] is False and final["revision"] == 2
     assert [o["source"] for o in repo.outcomes(KEY)] == ["polymarket", "tml"]
     assert repo.fixture(KEY)["status"] == "closed"
+
+
+RECORD = {"day": MON, "winner": 2, "score": "6-4 6-4", "best_of": 3, "tournament": "Doha"}
+PRIMARY = f"forward:{KEY}:primary"
+
+
+def test_last_weeks_meeting_is_never_taken_as_this_matchs_result(world):
+    repo, feeds, run, histories = world
+    histories["atp"].results[frozenset((1, 2))] = [{**RECORD, "day": MON - 7, "tournament": "Dubai"}]
+    run(T_LISTED); run(T_DUE); run(T_AFTER)
+    assert repo.outcomes(KEY) == [] and repo.latest_grade(PRIMARY) is None
+    assert repo.fixture(KEY)["status"] == "open"
+
+
+def test_a_record_dated_on_the_match_day_is_found(world):
+    repo, feeds, run, histories = world
+    run(T_LISTED); run(T_DUE)
+    histories["atp"].results[frozenset((1, 2))] = [{**RECORD, "day": MON + 3}]       # Thursday, the day played
+    run("2026-12-20T00:00:00Z")
+    assert repo.latest_grade(PRIMARY)["final"] is True
+
+
+def test_no_record_decides_a_match_before_its_start(world):
+    repo, feeds, run, histories = world
+    histories["atp"].results[frozenset((1, 2))] = [RECORD]            # same event, earlier round-robin meeting
+    run(T_LISTED); run(T_DUE)
+    assert repo.forecast(PRIMARY) is not None and repo.outcomes(KEY) == []
+
+
+def test_two_records_in_one_tournament_leave_the_grade_provisional(world):
+    repo, feeds, run, histories = world
+    run(T_LISTED); run(T_DUE)
+    histories["atp"].results[frozenset((1, 2))] = [RECORD, {**RECORD, "day": MON + 3, "winner": 1}]
+    run("2026-12-20T00:00:00Z")
+    assert repo.outcomes(KEY) == []
+
+
+def test_a_fixture_closed_by_the_record_stays_closed(world):
+    repo, feeds, run, histories = world
+    run(T_LISTED); run(T_DUE)
+    histories["atp"].results[frozenset((1, 2))] = [RECORD]
+    for now in ("2026-12-20T00:00:00Z", "2026-12-20T00:05:00Z", "2026-12-20T00:10:00Z"):
+        feeds.pm[now] = [listing(now)]                               # the venue still shows it open
+        run(now)
+    fixture = repo.fixture(KEY)
+    assert fixture["status"] == "closed"
+    assert [h["was"].get("status") for h in fixture["history"] if "status" in h["was"]] == ["open"]
+
+
+def test_an_expired_fixture_stays_expired_however_long_a_venue_lists_it(world):
+    repo, feeds, run, histories = world
+    run(T_LISTED)
+    for now in ("2027-01-20T00:00:00Z", "2027-01-20T00:05:00Z", "2027-01-20T00:10:00Z"):
+        feeds.pm[now] = [listing(now)]
+        run(now)
+    fixture = repo.fixture(KEY)
+    assert fixture["status"] == "expired" and len(fixture["history"]) == 1
+
+
+def test_a_match_already_forecast_under_another_key_gets_no_second_forecast(world):
+    repo, feeds, run, histories = world
+    other = f"atp|1|2|{MON - 7}"
+    repo.insert_forecast({"id": f"forward:{other}:primary", "fixture_key": other, "tour": "atp", "status": "issued",
+                          "run_type": "forward", "scheduled_start": "2026-12-17T03:00:00Z", "p_a": 0.6})
+    run(T_LISTED)
+    assert run(T_DUE)["forecasts"] == 0 and repo.forecast(PRIMARY) is None
+
+
+def test_one_dead_key_does_not_lose_the_rest_of_a_venues_read():
+    class Venue:
+        def fetch(self, tour, now, *extra):
+            return [listing(now, event_key="new")]
+
+        def refresh(self, keys, tour, now, *extra):
+            if "dead" in keys:
+                raise ProviderError("404 for dead")
+            return [listing(now, event_key=k) for k in keys]
+
+        def milestones_since(self, since):
+            return []
+
+    feeds = object.__new__(worker.LiveFeeds)
+    feeds._pm = feeds._kalshi = Venue()
+    feeds._milestones, feeds.refresh_errors = (None, None), {}
+    for read in (feeds._polymarket, feeds._kalshi_read):
+        found = read("atp", T_LISTED, ["dead", "old"])
+        assert sorted(l.event_key for l in found) == ["new", "old"]
+    assert list(feeds.refresh_errors) == ["dead"]
 
 
 def test_resolved_fixtures_are_refetched_by_key_until_closed(world):
