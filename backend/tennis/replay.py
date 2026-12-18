@@ -94,6 +94,8 @@ def main(argv=None) -> None:
     parser.add_argument("--out", required=True, help="new or empty directory for results")
     parser.add_argument("--lag", type=int, default=28)
     parser.add_argument("--tour", choices=("atp", "wta", "both"), default="both")
+    parser.add_argument("--save", action="store_true",
+                        help="also store the summary so the dashboard can show it")
     args = parser.parse_args(argv)
     out = Path(args.out)
     if (out / "ledger.csv.gz").exists():
@@ -105,6 +107,14 @@ def main(argv=None) -> None:
     frame.to_csv(out / "ledger.csv.gz", index=False, float_format="%.12g")
     summary = summarise(frame)
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    if args.save:
+        from datetime import datetime, timezone
+
+        from tennis.repository import Repository
+        at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        Repository().save_run({"id": f"replay:{args.lag}:{at}", "kind": "replay", "lag": args.lag,
+                               "tours": list(tours), "created_at": at, "summary": summary,
+                               "archive_revision": archive.REVISION})
     top = summary["all"]["model"]
     print(f"graded {top['n']} correct {top['correct']} accuracy {top['accuracy']:.4f}")
 
