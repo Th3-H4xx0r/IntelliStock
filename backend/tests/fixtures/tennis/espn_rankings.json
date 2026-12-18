@@ -1,0 +1,58 @@
+{
+ "rankings": [
+  {
+   "type": "atp",
+   "update": "2026-12-10T08:00Z",
+   "ranks": [
+    {
+     "current": 1,
+     "points": 10350.0,
+     "athlete": {
+      "id": "2375",
+      "displayName": "Alexander Zverev"
+     }
+    },
+    {
+     "current": 2,
+     "points": 7950.0,
+     "athlete": {
+      "id": "3623",
+      "displayName": "Jannik Sinner"
+     }
+    },
+    {
+     "current": 3,
+     "points": 7600.0,
+     "athlete": {
+      "id": "3782",
+      "displayName": "Carlos Alcaraz"
+     }
+    },
+    {
+     "current": 4,
+     "points": 5570.0,
+     "athlete": {
+      "id": "9250",
+      "displayName": "Ben Shelton"
+     }
+    },
+    {
+     "current": 5,
+     "points": 4220.0,
+     "athlete": {
+      "id": "2383",
+      "displayName": "Daniil Medvedev"
+     }
+    },
+    {
+     "current": 6,
+     "points": 3825.0,
+     "athlete": {
+      "id": "10052",
+      "displayName": "Arthur Fils"
+     }
+    }
+   ]
+  }
+ ]
+}

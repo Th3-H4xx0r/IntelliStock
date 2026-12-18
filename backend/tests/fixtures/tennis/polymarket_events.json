@@ -1,0 +1,313 @@
+{
+ "atp_closed": [
+  {
+   "id": "1574027",
+   "slug": "atp-ribero-ribeiro-2026-12-17",
+   "title": "Blumenau: Franco Ribero vs Eduardo Ribeiro",
+   "startTime": "2026-12-17T17:20:00Z",
+   "eventDate": "2026-12-17",
+   "live": false,
+   "ended": true,
+   "closed": true,
+   "score": "5-7, 3-6",
+   "period": "FT",
+   "closedTime": "2026-12-17T19:30:23.280347Z",
+   "finishedTimestamp": "2026-12-17T18:54:26.730509Z",
+   "eventMetadata": {
+    "league": "Blumenau"
+   },
+   "markets": [
+    {
+     "id": "7872135",
+     "question": "Blumenau: Franco Ribero vs Eduardo Ribeiro",
+     "outcomes": "[\"Franco Ribero\", \"Eduardo Ribeiro\"]",
+     "outcomePrices": "[\"0\", \"1\"]",
+     "clobTokenIds": "[\"758060041359317933320418672169785310519232100303067085836067504884535001088\", \"758060041359317933320418672169785310519232100303067085836067504884535001089\"]",
+     "gameStartTime": "2026-12-17 17:20:00+00",
+     "bestAsk": 0.001,
+     "lastTradePrice": 0.009,
+     "closed": true,
+     "closedTime": "2026-12-17 19:29:44.066895+00",
+     "sportsMarketType": "moneyline",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    },
+    {
+     "id": "7873037",
+     "question": "Set 1 Winner: Franco Ribero vs Eduardo Ribeiro",
+     "outcomes": "[\"Franco Ribero\", \"Eduardo Ribeiro\"]",
+     "outcomePrices": "[\"0\", \"1\"]",
+     "clobTokenIds": "[\"750841056263020815933736776042186766703606417343523898064950457150918885376\", \"750841056263020815933736776042186766703606417343523898064950457150918885377\"]",
+     "gameStartTime": "2026-12-17 17:20:00+00",
+     "bestAsk": 0.001,
+     "lastTradePrice": 0.528,
+     "closed": true,
+     "closedTime": "2026-12-17 18:43:47.056459+00",
+     "sportsMarketType": "tennis_first_set_winner",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    }
+   ]
+  },
+  {
+   "id": "1573107",
+   "slug": "atp-batalla-chabalg-2026-12-17",
+   "title": "Blumenau: Oriol Roca Batalla vs Pedro Henrique Chabalgoity",
+   "startTime": "2026-12-17T16:35:00Z",
+   "eventDate": "2026-12-17",
+   "live": false,
+   "ended": true,
+   "closed": true,
+   "score": "7-6(9-7), 6-0",
+   "period": "FT",
+   "closedTime": "2026-12-17T18:58:15.633665Z",
+   "finishedTimestamp": "2026-12-17T18:22:06.264701Z",
+   "eventMetadata": {
+    "league": "Blumenau"
+   },
+   "markets": [
+    {
+     "id": "7869244",
+     "question": "Blumenau: Oriol Roca Batalla vs Pedro Henrique Chabalgoity",
+     "outcomes": "[\"Oriol Roca Batalla\", \"Pedro Henrique Chabalgoity\"]",
+     "outcomePrices": "[\"1\", \"0\"]",
+     "clobTokenIds": "[\"709767479663683262006579680835323154415478531898968847759381326033378607104\", \"709767479663683262006579680835323154415478531898968847759381326033378607105\"]",
+     "gameStartTime": "2026-12-17 16:35:00+00",
+     "bestAsk": 1,
+     "bestBid": 0.999,
+     "lastTradePrice": 0.999,
+     "closed": true,
+     "closedTime": "2026-12-17 18:57:38.277842+00",
+     "sportsMarketType": "moneyline",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    },
+    {
+     "id": "7870257",
+     "question": "Set 1 Winner: Oriol Roca Batalla vs Pedro Henrique Chabalgoity",
+     "outcomes": "[\"Oriol Roca Batalla\", \"Pedro Henrique Chabalgoity\"]",
+     "outcomePrices": "[\"1\", \"0\"]",
+     "clobTokenIds": "[\"887367080834077585125468402496671496821288665040652423468137399184605052928\", \"887367080834077585125468402496671496821288665040652423468137399184605052929\"]",
+     "gameStartTime": "2026-12-17 16:35:00+00",
+     "bestAsk": 1,
+     "bestBid": 0.999,
+     "lastTradePrice": 0.54,
+     "closed": true,
+     "closedTime": "2026-12-17 18:25:47.164234+00",
+     "sportsMarketType": "tennis_first_set_winner",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    }
+   ]
+  }
+ ],
+ "atp_open": [
+  {
+   "id": "1545626",
+   "slug": "atp-villanu-gomez-2026-12-12",
+   "title": "Rio de Janeiro: Gonzalo Villanueva vs Federico Agustin Gomez",
+   "startTime": "2026-12-12T14:10:00Z",
+   "eventDate": "2026-12-12",
+   "live": false,
+   "ended": true,
+   "closed": false,
+   "score": "6-3, 2-0",
+   "period": "FT",
+   "finishedTimestamp": "2026-12-12T15:07:46.016966Z",
+   "eventMetadata": {
+    "league": "Rio de Janeiro"
+   },
+   "markets": [
+    {
+     "id": "7748171",
+     "question": "Rio de Janeiro: Gonzalo Villanueva vs Federico Agustin Gomez",
+     "outcomes": "[\"Gonzalo Villanueva\", \"Federico Agustin Gomez\"]",
+     "outcomePrices": "[\"1\", \"0\"]",
+     "clobTokenIds": "[\"520604255828533520956177144294023868594999594285328752756407229714968608768\", \"520604255828533520956177144294023868594999594285328752756407229714968608769\"]",
+     "gameStartTime": "2026-12-12 14:10:00+00",
+     "bestAsk": 1,
+     "bestBid": 0.999,
+     "lastTradePrice": 0.999,
+     "closed": true,
+     "closedTime": "2026-12-12 15:42:45.518222+00",
+     "sportsMarketType": "moneyline",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    },
+    {
+     "id": "7748976",
+     "question": "Set 1 Winner: Gonzalo Villanueva vs Federico Agustin Gomez",
+     "outcomes": "[\"Gonzalo Villanueva\", \"Federico Agustin Gomez\"]",
+     "outcomePrices": "[\"1\", \"0\"]",
+     "clobTokenIds": "[\"893110753689209044168003063581653663080146374489312284677462862520110809088\", \"893110753689209044168003063581653663080146374489312284677462862520110809089\"]",
+     "gameStartTime": "2026-12-12 14:10:00+00",
+     "bestAsk": 1,
+     "bestBid": 0.999,
+     "lastTradePrice": 0.94,
+     "closed": true,
+     "closedTime": "2026-12-12 15:38:01.27482+00",
+     "sportsMarketType": "tennis_first_set_winner",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    }
+   ]
+  },
+  {
+   "id": "1549410",
+   "slug": "atp-cui-samrej-2026-12-13",
+   "title": "Nonthaburi 4: Jie Cui vs Kasidit Samrej",
+   "startTime": "2026-12-15T11:45:00Z",
+   "eventDate": "2026-12-15",
+   "live": false,
+   "ended": true,
+   "closed": false,
+   "score": "6-4, 2-6, 5-3",
+   "period": "FT",
+   "finishedTimestamp": "2026-12-15T14:12:04.558146Z",
+   "eventMetadata": {
+    "league": "Nonthaburi 4"
+   },
+   "markets": [
+    {
+     "id": "7766484",
+     "question": "Nonthaburi 4: Jie Cui vs Kasidit Samrej",
+     "outcomes": "[\"Jie Cui\", \"Kasidit Samrej\"]",
+     "outcomePrices": "[\"1\", \"0\"]",
+     "clobTokenIds": "[\"669087788381053709759586266762960715127462525446364012901833749286700974080\", \"669087788381053709759586266762960715127462525446364012901833749286700974081\"]",
+     "gameStartTime": "2026-12-15 11:45:00+00",
+     "bestAsk": 1,
+     "bestBid": 0.999,
+     "lastTradePrice": 0.999,
+     "closed": true,
+     "closedTime": "2026-12-15 14:47:53.767857+00",
+     "sportsMarketType": "moneyline",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    },
+    {
+     "id": "7768643",
+     "question": "Set 1 Winner: Jie Cui vs Kasidit Samrej",
+     "outcomes": "[\"Jie Cui\", \"Kasidit Samrej\"]",
+     "outcomePrices": "[\"1\", \"0\"]",
+     "clobTokenIds": "[\"694630596830085792058128545991199011502783450568931164645149086126845198336\", \"694630596830085792058128545991199011502783450568931164645149086126845198337\"]",
+     "gameStartTime": "2026-12-15 11:45:00+00",
+     "bestAsk": 1,
+     "bestBid": 0.999,
+     "lastTradePrice": 0.999,
+     "closed": true,
+     "closedTime": "2026-12-15 13:03:41.705675+00",
+     "sportsMarketType": "tennis_first_set_winner",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    }
+   ]
+  },
+  {
+   "id": "1570162",
+   "slug": "atp-stromba-trotter-2026-12-17",
+   "title": "Nonthaburi 4: Robert Strombachs vs James Kent Trotter",
+   "startTime": "2026-12-18T04:00:00Z",
+   "eventDate": "2026-12-17",
+   "closed": false,
+   "eventMetadata": {
+    "league": "Nonthaburi 4"
+   },
+   "markets": [
+    {
+     "id": "7857095",
+     "question": "Nonthaburi 4: Robert Strombachs vs James Kent Trotter",
+     "outcomes": "[\"Robert Strombachs\", \"James Kent Trotter\"]",
+     "outcomePrices": "[\"0.435\", \"0.565\"]",
+     "clobTokenIds": "[\"575042042280055958024348438524972683142817329081834534931791055897157959680\", \"575042042280055958024348438524972683142817329081834534931791055897157959681\"]",
+     "gameStartTime": "2026-12-18 04:00:00+00",
+     "bestAsk": 0.44,
+     "bestBid": 0.43,
+     "lastTradePrice": 0.44,
+     "closed": false,
+     "sportsMarketType": "moneyline",
+     "resolutionStatus": "active",
+     "acceptingOrders": true,
+     "spread": 0.01
+    },
+    {
+     "id": "7857194",
+     "question": "Set 1 Winner: Robert Strombachs vs James Kent Trotter",
+     "outcomes": "[\"Robert Strombachs\", \"James Kent Trotter\"]",
+     "outcomePrices": "[\"0.44\", \"0.56\"]",
+     "clobTokenIds": "[\"484394534940143433702058449048986576565401323989279744485949262012528721920\", \"484394534940143433702058449048986576565401323989279744485949262012528721921\"]",
+     "gameStartTime": "2026-12-18 04:00:00+00",
+     "bestAsk": 0.45,
+     "bestBid": 0.43,
+     "closed": false,
+     "sportsMarketType": "tennis_first_set_winner",
+     "resolutionStatus": "active",
+     "acceptingOrders": true,
+     "spread": 0.02
+    }
+   ]
+  }
+ ],
+ "wta_closed": [
+  {
+   "id": "1572435",
+   "slug": "wta-ponchet-friedsa-2026-12-17",
+   "title": "Limoges: Jessika Ponchet vs Anna-Lena Friedsam",
+   "startTime": "2026-12-17T13:55:00Z",
+   "eventDate": "2026-12-17",
+   "live": false,
+   "ended": true,
+   "closed": true,
+   "score": "6-3, 6-4",
+   "period": "FT",
+   "closedTime": "2026-12-17T16:03:02.840012Z",
+   "finishedTimestamp": "2026-12-17T15:16:38.165563Z",
+   "eventMetadata": {
+    "league": "Limoges"
+   },
+   "markets": [
+    {
+     "id": "7866623",
+     "question": "Limoges: Jessika Ponchet vs Anna-Lena Friedsam",
+     "outcomes": "[\"Jessika Ponchet\", \"Anna-Lena Friedsam\"]",
+     "outcomePrices": "[\"1\", \"0\"]",
+     "clobTokenIds": "[\"459285822660028828786933236440974141494083892960068406290753384626654281728\", \"459285822660028828786933236440974141494083892960068406290753384626654281729\"]",
+     "gameStartTime": "2026-12-17 13:55:00+00",
+     "bestAsk": 1,
+     "bestBid": 0.999,
+     "lastTradePrice": 0.999,
+     "closed": true,
+     "closedTime": "2026-12-17 16:02:38.021432+00",
+     "sportsMarketType": "moneyline",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    },
+    {
+     "id": "7867249",
+     "question": "Set 1 Winner: Jessika Ponchet vs Anna-Lena Friedsam",
+     "outcomes": "[\"Jessika Ponchet\", \"Anna-Lena Friedsam\"]",
+     "outcomePrices": "[\"1\", \"0\"]",
+     "clobTokenIds": "[\"903509996629150688264554756152196470433384312177640373855474482086764609536\", \"903509996629150688264554756152196470433384312177640373855474482086764609537\"]",
+     "gameStartTime": "2026-12-17 13:55:00+00",
+     "bestAsk": 1,
+     "bestBid": 0.999,
+     "lastTradePrice": 0.999,
+     "closed": true,
+     "closedTime": "2026-12-17 15:10:40.219638+00",
+     "sportsMarketType": "tennis_first_set_winner",
+     "resolutionStatus": "resolved",
+     "acceptingOrders": false,
+     "spread": 0.001
+    }
+   ]
+  }
+ ]
+}
