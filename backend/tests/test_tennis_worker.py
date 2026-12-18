@@ -284,3 +284,21 @@ def test_compose_service_is_off_by_default_and_has_no_trading_reach():
     assert service["command"] == ["python", "-m", "tennis.worker"]
     assert not any("docker.sock" in str(v) for v in service.get("volumes", []))
     assert "ports" not in service and "env_file" not in service       # no broker or venue credentials
+
+
+def test_a_stopped_worker_gives_up_its_lease_so_the_next_one_starts_at_once(store):
+    import signal
+
+    repo = Repository(store)
+    assert repo.acquire_lease("old", 1000.0, 900) is True
+    before = signal.getsignal(signal.SIGTERM)
+
+    def loop():                                   # docker stop sends SIGTERM mid-loop
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    try:
+        with pytest.raises(SystemExit):
+            worker.until_stopped(repo, "old", loop)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert repo.acquire_lease("new", 1001.0, 900) is True
