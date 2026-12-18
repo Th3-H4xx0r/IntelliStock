@@ -19,7 +19,6 @@ struct MoreTabView: View {
         ("smart_toy", "Agent runs", .agentRuns, Symbol.named("smart_toy")),
         ("hub", "Nexus graph", .nexus, Symbol.named("hub")),
         ("lightbulb", "Learning", .learning, Symbol.named("lightbulb")),
-        ("sports_tennis", "Tennis", .tennis, "tennisball"),
         ("insights", "AI analysis", .analysis(nil), "text.magnifyingglass"),
         ("psychology", "Models", .models, Symbol.named("psychology")),
         ("payments", "Token usage", .tokenUsage, Symbol.named("payments")),

@@ -10,6 +10,7 @@ tables. It holds no broker or venue credentials and cannot place an order.
 from __future__ import annotations
 
 import os
+import signal
 import socket
 import time
 from collections import Counter
@@ -268,6 +269,23 @@ def load_histories(raw_dir, tml_dir) -> dict:
     return {tour: data.load(raw_dir, tml_dir, tour) for tour in TOURS}
 
 
+def _stop(signum, frame) -> None:
+    raise SystemExit(0)
+
+
+def until_stopped(repo, owner: str, loop) -> None:
+    """Run loop until the process is told to stop, then give up the lease.
+
+    A redeploy stops this container and starts another under a new name; without
+    the release the new worker idles until the old lease runs out.
+    """
+    signal.signal(signal.SIGTERM, _stop)
+    try:
+        loop()
+    finally:
+        repo.release_lease(owner)
+
+
 def main() -> None:
     if not enabled("TENNIS_WORKER_ENABLED"):
         print("tennis-worker: disabled (TENNIS_WORKER_ENABLED); idling", flush=True)
@@ -282,29 +300,31 @@ def main() -> None:
     tml_dir = os.environ.get("TENNIS_TML_DIR", "/data/tennis/tml")
     pause = max(60, int(os.environ.get("TENNIS_CYCLE_SECONDS", "300")))
     owner = f"{socket.gethostname()}:{os.getpid()}"
-    histories, loaded_on = {}, None
-    while True:
-        started = time.time()
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        try:
-            if repo.acquire_lease(owner, started, 3 * pause):
-                if loaded_on != now[:10]:
-                    try:
-                        histories, loaded_on = load_histories(raw_dir, tml_dir), now[:10]
-                    except Exception as exc:              # keep capturing health; retry next cycle
-                        histories = histories or {}
-                        repo.set_health({"data_error": f"{type(exc).__name__}: {str(exc)[:300]}",
-                                         "data_error_at": now})
-                summary = cycle(repo, feeds, histories, now, enabled("TENNIS_FORECASTS_ENABLED"))
-                print(f"tennis-worker: {now} {dict(summary)}", flush=True)
-        except Exception as exc:                          # the loop must outlive any one failure
-            print(f"tennis-worker: cycle failed: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
-            try:
-                repo.set_health({"error": f"{type(exc).__name__}: {str(exc)[:300]}", "error_at": now})
-            except Exception:
-                pass
-        time.sleep(max(5.0, pause - (time.time() - started)))
+    state = {"histories": {}, "loaded_on": None}
 
+    def loop() -> None:
+        while True:
+            started = time.time()
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            try:
+                if repo.acquire_lease(owner, started, 3 * pause):
+                    if state["loaded_on"] != now[:10]:
+                        try:
+                            state["histories"], state["loaded_on"] = load_histories(raw_dir, tml_dir), now[:10]
+                        except Exception as exc:          # keep capturing health; retry next cycle
+                            repo.set_health({"data_error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                                             "data_error_at": now})
+                    summary = cycle(repo, feeds, state["histories"], now, enabled("TENNIS_FORECASTS_ENABLED"))
+                    print(f"tennis-worker: {now} {dict(summary)}", flush=True)
+            except Exception as exc:                      # the loop must outlive any one failure
+                print(f"tennis-worker: cycle failed: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
+                try:
+                    repo.set_health({"error": f"{type(exc).__name__}: {str(exc)[:300]}", "error_at": now})
+                except Exception:
+                    pass
+            time.sleep(max(5.0, pause - (time.time() - started)))
+
+    until_stopped(repo, owner, loop)
 
 if __name__ == "__main__":
     main()

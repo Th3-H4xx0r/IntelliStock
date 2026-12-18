@@ -21,8 +21,10 @@ struct MainTabView: View {
             Tab("Dashboard", systemImage: Symbol.named("dashboard"), value: AppTab.dashboard) {
                 TabStack(tab: .dashboard) { DashboardView() }
             }
-            Tab("Kalshi", systemImage: Symbol.named("sports_soccer"), value: AppTab.kalshi) {
-                TabStack(tab: .kalshi) { KalshiView() }
+            // Sports: Kalshi and Tennis behind one segmented control. The tab
+            // keeps the `.kalshi` value so `/kalshi` links still land here.
+            Tab("Sports", systemImage: Symbol.named("sports_soccer"), value: AppTab.kalshi) {
+                TabStack(tab: .kalshi) { SportsView() }
             }
             Tab("Instances", systemImage: Symbol.named("memory"), value: AppTab.instances) {
                 TabStack(tab: .instances) { InstancesView() }

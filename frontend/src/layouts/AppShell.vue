@@ -7,6 +7,7 @@ import ChatbotDock from '../components/ChatbotDock.vue'
 import SymbolSearch from '../components/SymbolSearch.vue'
 import { openSymbolSearch, symbolSearchShortcut } from '../composables/useSymbolSearch.js'
 import { probeTennis, tennisOn } from '../composables/useTennisSwitch.js'
+import { navGroupsFor } from '../utils/nav.js'
 // new-logo.png lives in /public/ — served at the root URL without a
 // content hash. If the bytes change and you hit cache issues, bust
 // it with a query string at the call site rather than at the import.
@@ -60,38 +61,8 @@ function logout() {
   router.push('/login')
 }
 
-// Grouped in the original order: trading desk, research tools, settings.
-const baseNavGroups = [
-  { label: 'Trading', items: [
-    { label: 'Dashboard',  icon: 'dashboard',       to: '/dashboard'   },
-    { label: 'AI Analysis', icon: 'insights',       to: '/analysis'    },
-    { label: 'Kalshi',    icon: 'sports_soccer',    to: '/kalshi'      },
-    { label: 'Crypto',     icon: 'currency_bitcoin', to: '/crypto'      },
-    { label: 'Brokerages', icon: 'account_balance',  to: '/brokerages'  },
-    { label: 'Instances',  icon: 'memory',           to: '/instances'   },
-  ] },
-  { label: 'Research', items: [
-    { label: 'Backtests',   icon: 'analytics',       to: '/backtests'   },
-    { label: 'Agent runs',  icon: 'smart_toy',       to: '/agent-runs'  },
-    { label: 'Nexus graph', icon: 'hub',             to: '/nexus'       },
-    { label: 'Learning',    icon: 'lightbulb',       to: '/learning'    },
-    { label: 'Strategies',  icon: 'schema',          to: '/strategies'  },
-  ] },
-  { label: 'Settings', items: [
-    { label: 'Models',        icon: 'psychology',    to: '/models'      },
-    { label: 'Token usage',   icon: 'payments',      to: '/token-usage' },
-    { label: 'Notifications', icon: 'notifications', to: '/notification-settings' },
-    { label: 'Users',         icon: 'group',         to: '/users'       },
-    { label: 'MCP server',    icon: 'cable',         to: '/mcp'         },
-  ] },
-]
-
-// Tennis forecasts appear only while the API serves them (TENNIS_ENABLED=1).
-const navGroups = computed(() => baseNavGroups.map((group) => (
-  group.label === 'Research' && tennisOn.value
-    ? { ...group, items: [...group.items, { label: 'Tennis', icon: 'sports_tennis', to: '/tennis' }] }
-    : group
-)))
+// Trading desk, sports, research tools, settings (utils/nav.js).
+const navGroups = computed(() => navGroupsFor(tennisOn.value))
 
 watch(
   () => route.fullPath,
