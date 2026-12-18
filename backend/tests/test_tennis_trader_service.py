@@ -21,6 +21,7 @@ T_BET, T_LATER, T_AFTER = "2026-12-20T04:10:00Z", "2026-12-20T04:11:00Z", "2026-
 class Demo:
     def __init__(self, fail=False):
         self.orders, self.cancelled, self.fail, self.filled = [], [], fail, {}
+        self.shard, self.shards, self.transfers = 0, {}, []
         self.lookups, self.down, self.page = [], False, None
 
     def submit_order(self, **kw):
@@ -37,6 +38,17 @@ class Demo:
         return True
 
     def _request(self, method, path, params=None, body=None):
+        if path.startswith("/markets/"):                              # which exchange shard a market trades on
+            return {"market": {"ticker": path.split("/")[-1], "exchange_index": self.shard}}
+        if (method, path) == ("GET", "/portfolio/balance"):
+            return {"balance_breakdown": [{"balance": f"{cents / 100:.4f}", "exchange_index": i}
+                                          for i, cents in sorted(self.shards.items())]} if self.shards else {}
+        if (method, path) == ("POST", "/portfolio/intra_exchange_instance_transfer"):
+            self.transfers.append(body)
+            cents = body["amount"] // 100
+            self.shards[body["source_exchange_shard"]] -= cents
+            self.shards[body["destination_exchange_shard"]] = self.shards.get(body["destination_exchange_shard"], 0) + cents
+            return {"transfer_id": "t1"}
         if (method, path) == ("GET", "/portfolio/events/orders"):     # the account's orders, any state, any market
             self.lookups.append(dict(params or {}))
             if self.down:
@@ -405,3 +417,40 @@ def test_after_the_start_an_adopted_order_is_cancelled_and_a_missing_one_is_not_
     empty = Demo()                                                    # an exchange that never got it
     service.cycle(repo, empty, "2026-12-20T10:06:00Z", inst())
     assert empty.orders == [] and repo.trade(TID)["demo"] == {"status": "unsent"}
+
+
+# Kalshi's exchange shards -------------------------------------------------------------------------
+def test_an_order_is_funded_on_the_shard_its_market_trades_on(repo):
+    demo = Demo()
+    demo.shard, demo.shards = 3, {0: 100_000, 1: 0, 3: 1_000}         # $1,000 on shard 0, $10 on the market's
+    service.cycle(repo, demo, T_BET, inst())
+    need = 83 * 60 + repo.trade(TID)["fee_cents"] + service.SHARD_BUFFER_CENTS
+    assert demo.transfers == [{"source": "event_contract", "destination": "event_contract",
+                               "amount": (need - 1_000) * 100, "source_exchange_shard": 0,
+                               "destination_exchange_shard": 3}]
+    assert repo.trade(TID)["demo"]["status"] == "resting" and len(demo.orders) == 1
+
+
+def test_no_transfer_when_the_shard_already_holds_the_cost_or_the_exchange_reports_no_shards(repo):
+    demo = Demo()
+    demo.shard, demo.shards = 3, {0: 100_000, 3: 50_000}
+    service.cycle(repo, demo, T_BET, inst())
+    assert demo.transfers == [] and len(demo.orders) == 1
+    plain = Demo()                                                    # an exchange with no breakdown at all
+    assert service._fund(plain, repo.trade(TID)) is None and plain.transfers == []
+
+
+def test_a_no_bet_is_funded_at_the_price_of_the_other_side(repo):
+    demo = Demo()
+    demo.shard, demo.shards = 2, {0: 100_000}
+    trade = {"ticker": "E1-ABL", "contracts": 10, "order_action": "sell", "order_limit_cents": 30, "fee_cents": 20}
+    service._fund(demo, trade)
+    assert demo.transfers[0]["amount"] == (10 * 70 + 20 + service.SHARD_BUFFER_CENTS) * 100
+
+
+def test_a_funding_failure_still_lets_the_order_be_tried(repo):
+    demo = Demo()
+    demo.shard, demo.shards = 3, {0: 100_000}
+    demo._request = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("503"))
+    service.cycle(repo, demo, T_BET, inst())
+    assert len(demo.orders) == 1

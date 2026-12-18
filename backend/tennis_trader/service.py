@@ -18,6 +18,7 @@ record always wins over a venue.
 """
 from __future__ import annotations
 
+import time
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta
@@ -75,9 +76,50 @@ def _kalshi_quote(repo, fixture_key):
     return rows[-1] if rows else None
 
 
+SHARD_BUFFER_CENTS = 100     # moved with an order's cost, so rounding never leaves it a cent short
+SHARD_WAIT = 10              # seconds to wait for a transfer between shards to land
+
+
+def _shard_cents(client) -> dict:
+    parts = client._request("GET", "/portfolio/balance").get("balance_breakdown") or []
+    return {int(p["exchange_index"]): int(round(float(p["balance"]) * 100)) for p in parts}
+
+
+def _fund(client, trade: dict, sleep=time.sleep) -> None:
+    """Move an order's cost to the exchange shard its market trades on.
+
+    Kalshi splits an account's cash across exchange shards and does not fund an
+    API order from another shard, so an order on a market whose shard is empty
+    is refused however much the account holds. This moves cash only between the
+    shards of the one demo account the client is signed in to.
+    """
+    have = _shard_cents(client)
+    if not have:
+        return
+    shard = int((client._request("GET", f"/markets/{trade['ticker']}").get("market") or {}).get("exchange_index") or 0)
+    each = trade["order_limit_cents"] if trade["order_action"] == "buy" else 100 - trade["order_limit_cents"]
+    need = trade["contracts"] * each + int(trade.get("fee_cents") or 0) + SHARD_BUFFER_CENTS
+    short = need - have.get(shard, 0)
+    others = {k: v for k, v in have.items() if k != shard and v > 0}
+    if short <= 0 or not others:
+        return
+    source = max(others, key=others.get)
+    client._request("POST", "/portfolio/intra_exchange_instance_transfer", body={
+        "source": "event_contract", "destination": "event_contract", "amount": min(short, others[source]) * 100,
+        "source_exchange_shard": source, "destination_exchange_shard": shard})      # amount is in 1/100 cent
+    for _ in range(SHARD_WAIT):                               # the transfer lands asynchronously
+        if _shard_cents(client).get(shard, 0) >= min(need, have.get(shard, 0) + others[source]):
+            return
+        sleep(1)
+
+
 def _place(client, trade: dict) -> dict:
     if client is None:
         return {"status": "no_account"}
+    try:
+        _fund(client, trade)
+    except Exception:                                         # the order below reports what the exchange says
+        pass
     try:
         ref = client.submit_order(market_ticker=trade["ticker"], side="yes", action=trade["order_action"],
                                   contracts=trade["contracts"], limit_cents=trade["order_limit_cents"],
