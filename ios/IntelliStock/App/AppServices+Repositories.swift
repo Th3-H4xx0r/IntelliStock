@@ -29,5 +29,6 @@ extension AppServices {
     var strategyRepository: StrategyRepository { StrategyRepository(client: apiClient) }
     var swingRepository: SwingRepository { SwingRepository(client: apiClient) }
     var symbolSearchRepository: SymbolSearchRepository { SymbolSearchRepository(client: apiClient) }
+    var tennisRepository: TennisRepository { TennisRepository(client: apiClient) }
     var tokenUsageRepository: TokenUsageRepository { TokenUsageRepository(client: apiClient) }
 }
