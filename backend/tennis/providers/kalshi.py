@@ -10,7 +10,8 @@ from tennis.providers import Listing, iso, price
 from tennis.providers.http import get_json
 
 BASE = "https://api.elections.kalshi.com/trade-api/v2"
-SERIES = {"atp": "KXATPMATCH", "wta": "KXWTAMATCH"}
+SERIES = {"atp": ("KXATPMATCH", "KXATPCHALLENGERMATCH"), "wta": ("KXWTAMATCH", "KXWTACHALLENGERMATCH")}
+_GENERIC = {"atp challenger", "wta challenger"}        # a series label, not a tournament
 MAX_PAGES = 20
 _DONE = {"finalized", "settled", "determined", "closed"}
 _LIVE = {"live", "inprogress", "in_progress", "ip", "started"}
@@ -29,6 +30,16 @@ def _whole(value):
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _competition(event, details):
+    """The tournament: Challenger events are labelled by series, so theirs comes from the milestone."""
+    product = (event.get("product_metadata") or {}).get("competition")
+    name = details.get("tournament_name")
+    if product and name and str(product).lower() in _GENERIC:
+        text = str(name)
+        return text[len(product):].strip() if text.lower().startswith(str(product).lower()) else text
+    return product or name
 
 
 def parse_events(payload, milestones, tour: str, observed_at: str) -> list:
@@ -59,8 +70,7 @@ def parse_events(payload, milestones, tour: str, observed_at: str) -> list:
         first = markets[0]
         out.append(Listing(
             venue="kalshi", event_key=str(event.get("event_ticker")), tour=tour, names=names,
-            competition=(event.get("product_metadata") or {}).get("competition")
-            or details.get("tournament_name"),
+            competition=_competition(event, details),
             start=iso(milestone.get("start_date")), state=state,
             best_of=_whole(details.get("best_of")), round=details.get("round"),
             contracts=tuple(str(m.get("ticker")) for m in markets),
@@ -89,9 +99,11 @@ def milestones_since(since: str) -> dict:
 
 def fetch(tour: str, now: str, milestones) -> list:
     """Every open singles match listing for the tour."""
-    events = _pages("events", {
-        "series_ticker": SERIES[tour], "status": "open",
-        "with_nested_markets": "true", "limit": 200}, "events")
+    events = []
+    for series in SERIES[tour]:
+        events += _pages("events", {
+            "series_ticker": series, "status": "open",
+            "with_nested_markets": "true", "limit": 200}, "events")
     return parse_events({"events": events}, milestones, tour, now)
 
 

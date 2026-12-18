@@ -243,3 +243,22 @@ def test_this_weeks_tournaments_give_a_new_event_its_surface(tmp_path):
     listing = {"files": [{"name": "ongoing_tourneys.csv", "url": "https://stats.tennismylife.org/data/ongoing_tourneys.csv"},
                          {"name": "2026.csv", "url": "https://stats.tennismylife.org/data/2026.csv"}]}
     assert [f.name for f in tml.ongoing(listing)] == ["ongoing_tourneys.csv"]
+
+
+def test_kalshi_reads_the_challenger_series_and_names_their_tournament(monkeypatch):
+    asked = []
+    monkeypatch.setattr(kalshi, "_pages", lambda path, params, key: asked.append(params["series_ticker"]) or [])
+    kalshi.fetch("atp", "2026-12-18T06:00:00Z", {})
+    kalshi.fetch("wta", "2026-12-18T06:00:00Z", {})
+    assert asked == ["KXATPMATCH", "KXATPCHALLENGERMATCH", "KXWTAMATCH", "KXWTACHALLENGERMATCH"]
+    ticker = "KXATPCHALLENGERMATCH-26DEC18DEBDEC"
+    event = {"event_ticker": ticker, "product_metadata": {"competition": "ATP Challenger"}, "markets": [
+        {"ticker": ticker + "-DEB", "yes_sub_title": "Gabriel Debru", "status": "active",
+         "yes_bid_dollars": "0.5600", "yes_ask_dollars": "0.5700"},
+        {"ticker": ticker + "-DEC", "yes_sub_title": "Alec Deckers", "status": "active"}]}
+    milestones = {"milestones": [{"related_event_tickers": [ticker], "start_date": "2026-12-18T09:00:00Z",
+                                  "details": {"best_of": "3", "tournament_name": "ATP Challenger Guanzate"}}]}
+    got = kalshi.parse_events({"events": [event]}, milestones, "atp", "2026-12-18T06:00:00Z")[0]
+    assert (got.competition, got.start, got.ask) == ("Guanzate", "2026-12-18T09:00:00Z", 0.57)
+    event["product_metadata"] = {"competition": "Qatar Open"}
+    assert kalshi.parse_events({"events": [event]}, milestones, "atp", "x")[0].competition == "Qatar Open"
