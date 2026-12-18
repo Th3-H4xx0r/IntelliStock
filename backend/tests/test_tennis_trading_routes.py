@@ -81,3 +81,14 @@ def test_trades_returns_the_book_newest_first(api):
     assert [t["id"] for t in body["trades"]] == ["trade:t1:f2", "trade:t1:f1"]
     assert body["summary"]["skipped"] == 2 and body["instance"]["name"] == "A"
     assert client.get("/tennis/instances/eq/trades").status_code == 404
+
+
+def test_the_book_table_is_made_before_it_is_read(store):
+    made = []
+    app = FastAPI()
+    app.include_router(routes.build_router(lambda: {"username": "u"}, db=store, repo=Repository(store),
+                                           ensure=lambda: made.append("TennisTrades")))
+    client = TestClient(app)
+    client.get("/tennis/instances")
+    client.get("/tennis/instances")
+    assert made == ["TennisTrades"]

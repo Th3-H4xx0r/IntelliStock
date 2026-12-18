@@ -31,10 +31,17 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _ensure_table() -> None:
+    from db import schema
+    schema.ensure_table("TennisTrades")
+
+
 def build_router(current_user_dependency: Callable, db=None, repo=None, clock: Callable = _utc_now,
-                 new_id: Callable = lambda: str(uuid.uuid4())) -> APIRouter:
+                 new_id: Callable = lambda: str(uuid.uuid4()), ensure: Callable | None = None) -> APIRouter:
     router = APIRouter()
     authed = Depends(current_user_dependency)
+    ensure = ensure or (_ensure_table if repo is None else (lambda: None))
+    ready = []
 
     def store():
         if db is not None:
@@ -43,6 +50,9 @@ def build_router(current_user_dependency: Callable, db=None, repo=None, clock: C
         return real
 
     def books():
+        if not ready:                    # the table is new: make it before the first read, once
+            ensure()
+            ready.append(True)
         if repo is not None:
             return repo
         from tennis.repository import Repository
@@ -84,6 +94,7 @@ def build_router(current_user_dependency: Callable, db=None, repo=None, clock: C
     @router.get("/tennis/instances", operation_id="tennis_instances", openapi_extra=READ)
     def tennis_instances(current_user: dict = authed):
         """Return every tennis instance with its strategy, run state and paper results."""
+        books()
         rows = store().run(store().filter("Instances", {"kind": runner.KIND}))
         return {"instances": [view(r)[0] for r in sorted(rows, key=lambda r: str(r.get("name") or ""))]}
 

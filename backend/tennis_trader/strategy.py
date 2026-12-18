@@ -52,7 +52,9 @@ def _number(raw, key, lo, hi):
 def normalize(raw) -> dict:
     raw = raw if isinstance(raw, dict) else {}
     bankroll = _number(raw, "bankroll_dollars", -1e12, 1e7)
-    tours = [t for t in TOURS if t in (raw.get("tours") or TOURS)]
+    wanted = raw.get("tours")
+    wanted = [wanted] if isinstance(wanted, str) else wanted if isinstance(wanted, (list, tuple)) else TOURS
+    tours = [t for t in TOURS if t in wanted]
     low = int(_number(raw, "min_price_cents", 1, 99))
     return {
         "bankroll_dollars": bankroll if bankroll > 0 else DEFAULTS["bankroll_dollars"],

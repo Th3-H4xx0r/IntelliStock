@@ -121,7 +121,7 @@ How a bet is made: once per forecast per instance, when the worker has captured 
 What "paper" means here:
 
 - **The paper result** uses the real Kalshi ask at decision time and Kalshi's fee. It assumes the whole stake fills at that ask. This is the number the screens show.
-- **The demo order** is the same bet sent as a limit order to Kalshi's demo exchange (play money) when the instance is linked to a Kalshi demo account. The demo book may have no one to trade with, so the order can rest unfilled; it is cancelled at the scheduled start and what filled is recorded beside the paper result.
+- **The demo order** is the same bet sent as a limit order to Kalshi's demo exchange (play money) when the instance is linked to a Kalshi demo account. Only the first market of a match has its price captured, so both players are bought on that market: its own player with Yes, the other with No (sent as a sale of Yes at 100 minus the price). The demo book may have no one to trade with, so the order can rest unfilled; it is cancelled at the scheduled start and what filled on that order is recorded beside the paper result.
 - No instance can reach the real exchange: the client is built for the demo host only, a live account is refused at create, at edit and again at run time (`tests/test_tennis_trader_boundary.py`).
 
 Linking a demo account (the one manual step):
@@ -130,4 +130,4 @@ Linking a demo account (the one manual step):
 2. In the web app: **Brokerages › Add › Kalshi**, environment **Demo**, paste the key id and private key.
 3. Edit the tennis instance and choose that account. It applies on the instance's next pass (one minute).
 
-Limits: two instances on one demo account that bet the same market share its fill count. A settled bet follows the forecast's grade, so a provisional venue result can settle a bet before the match record confirms it. Deleting an instance leaves its rows in `TennisTrades`.
+Limits: a bet settles on the forecast's first grade, so a provisional venue result settles it and a later correction does not reopen it. A voided or never-resolved match returns the stake. If the process dies after the demo exchange accepted an order but before that was recorded, the retry is refused as a duplicate and the first order rests on the demo exchange until the market closes (play money only). Deleting an instance leaves its rows in `TennisTrades`.

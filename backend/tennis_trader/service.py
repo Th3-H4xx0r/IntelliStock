@@ -23,6 +23,7 @@ from tennis_trader import book
 DEMO_HOST = "https://external-api.demo.kalshi.co"
 LOOK_AHEAD_HOURS = 8        # quotes are kept from seven hours before the start
 LOOK_BACK_HOURS = 24
+UNSENT = "unsent"            # booked here, not yet handed to the exchange (never an exchange status)
 WAIT = {"no_quote", "stale_quote", "no_kalshi_market"}     # may still turn into a bet before the start
 FMT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -69,8 +70,8 @@ def _place(client, trade: dict) -> dict:
     if client is None:
         return {"status": "no_account"}
     try:
-        ref = client.submit_order(market_ticker=trade["ticker"], side="yes", action="buy",
-                                  contracts=trade["contracts"], limit_cents=trade["price_cents"],
+        ref = client.submit_order(market_ticker=trade["ticker"], side="yes", action=trade["order_action"],
+                                  contracts=trade["contracts"], limit_cents=trade["order_limit_cents"],
                                   client_order_id=order_id(trade["id"]))
         return {"status": ref.status, "order_id": ref.broker_order_id}
     except Exception as exc:                                  # the paper bet stands either way
@@ -101,7 +102,7 @@ def _decide_new(repo, client, now: str, instance: dict, done: Counter) -> None:
                "decided_at": now, "p_a": forecast["p_a"], **decision,
                "status": "open" if decision["action"] == "buy" else "skipped"}
         if decision["action"] == "buy":
-            doc["demo"] = {"status": "pending"}
+            doc["demo"] = {"status": UNSENT}
         if not repo.insert_trade(doc):                         # another trader got there first
             continue
         if decision["action"] == "buy":
@@ -120,9 +121,9 @@ def _close_demo(client, trade: dict, now: str):
         client.cancel_order(demo["order_id"])
     except Exception:                                         # already filled or gone
         pass
-    try:
-        filled = sum(f.contracts for f in client.get_fills(limit=200)
-                     if f.market_ticker == trade["ticker"] and f.action == "buy")
+    try:                                                      # this order's fills only: instances can share an account
+        reply = client._request("GET", "/portfolio/fills", params={"order_id": demo["order_id"], "limit": 200})
+        filled = int(round(sum(float(f.get("count_fp", f.get("count", 0)) or 0) for f in reply.get("fills") or [])))
     except Exception:
         return None                                           # try again next cycle
     return {**demo, "filled": min(filled, trade["contracts"]), "closed": True}
@@ -131,7 +132,7 @@ def _close_demo(client, trade: dict, now: str):
 def _settle_open(repo, client, now: str, instance: dict, done: Counter) -> None:
     for trade in repo.open_trades(instance["id"]):
         patch = {}
-        if (trade.get("demo") or {}).get("status") == "pending" and client is not None \
+        if (trade.get("demo") or {}).get("status") == UNSENT and client is not None \
                 and now < trade["scheduled_start"]:          # booked, but the order never went out
             trade = repo.update_trade(trade["id"], {"demo": _place(client, trade)})
         demo = _close_demo(client, trade, now)
@@ -148,8 +149,10 @@ def _settle_open(repo, client, now: str, instance: dict, done: Counter) -> None:
                         "fee_cents": fee_cents_for_order(trade["price_cents"], demo["filled"])}
                 patch["demo"] = {**demo, "pnl_cents": book.settle(part, winner)}
             done["settled"] += 1
-        elif grade and grade.get("final"):
+        elif grade and (grade.get("final") or grade.get("excluded") == "void"):
             patch.update(status="void", pnl_cents=0, settled_at=now, reason=grade.get("excluded"))
+        elif (repo.fixture(trade["fixture_key"]) or {}).get("status") == "expired":
+            patch.update(status="void", pnl_cents=0, settled_at=now, reason="expired")   # never resolved
         if patch:
             repo.update_trade(trade["id"], patch)
 

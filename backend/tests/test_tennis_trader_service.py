@@ -35,11 +35,9 @@ class Demo:
         self.cancelled.append(order_id)
         return True
 
-    def get_fills(self, limit=100):
-        class Fill:
-            def __init__(self, ticker, n):
-                self.market_ticker, self.contracts, self.action = ticker, n, "buy"
-        return [Fill(t, n) for t, n in self.filled.items()]
+    def _request(self, method, path, params=None, body=None):
+        assert (method, path) == ("GET", "/portfolio/fills")
+        return {"fills": [{"count_fp": f"{n}.00"} for n in [self.filled.get(params["order_id"])] if n]}
 
 
 @pytest.fixture
@@ -100,7 +98,7 @@ def test_it_waits_for_a_price_then_records_that_none_came(repo, store):
 def test_at_the_start_the_resting_order_is_cancelled_and_fills_are_counted(repo):
     demo = Demo()
     service.cycle(repo, demo, T_BET, inst())
-    demo.filled = {"E1-ABL": 30}
+    demo.filled = {"o1": 30, "someone-elses-order": 50}
     service.cycle(repo, demo, T_AFTER, inst())
     trade = repo.trade(TID)
     assert demo.cancelled == ["o1"]
@@ -112,7 +110,7 @@ def test_at_the_start_the_resting_order_is_cancelled_and_fills_are_counted(repo)
 def test_a_graded_match_settles_the_bet(repo):
     demo = Demo()
     service.cycle(repo, demo, T_BET, inst())
-    demo.filled = {"E1-ABL": 30}
+    demo.filled = {"o1": 30, "someone-elses-order": 50}
     service.cycle(repo, demo, T_AFTER, inst())
     repo.add_grade(FID, {"graded": True, "y": 1, "correct": True, "final": True, "outcome_revision": 1})
     assert service.cycle(repo, demo, "2026-12-20T13:00:00Z", inst())["settled"] == 1
@@ -175,9 +173,44 @@ def test_open_bets_tie_up_money_until_they_settle(repo, store):
 
 def test_an_order_that_was_never_sent_is_sent_on_the_next_pass(repo):
     service.cycle(repo, None, T_BET, inst())
-    repo.update_trade(TID, {"demo": {"status": "pending"}})  # the process died between booking and sending
+    repo.update_trade(TID, {"demo": {"status": "unsent"}})   # the process died between booking and sending
     demo = Demo()
     service.cycle(repo, demo, T_LATER, inst())
     assert len(demo.orders) == 1 and repo.trade(TID)["demo"]["status"] == "resting"
     service.cycle(repo, demo, "2026-12-20T04:12:00Z", inst())
     assert len(demo.orders) == 1
+
+
+def test_an_order_the_exchange_calls_pending_is_not_sent_again(repo):
+    class Slow(Demo):
+        def submit_order(self, **kw):
+            ref = super().submit_order(**kw)
+            ref.status = "pending"
+            return ref
+    demo = Slow()
+    service.cycle(repo, demo, T_BET, inst())
+    service.cycle(repo, demo, T_LATER, inst())
+    assert len(demo.orders) == 1 and repo.trade(TID)["demo"]["order_id"] == "o1"
+
+
+def test_a_no_bet_is_sent_as_a_sale_of_yes_at_the_complement(repo, store):
+    store.replace("TennisForecasts", FID, {**repo.forecast(FID), "p_a": 0.30})   # the edge is on Baker at 42c
+    demo = Demo()
+    service.cycle(repo, demo, T_BET, inst())
+    assert [(o["market_ticker"], o["action"], o["limit_cents"]) for o in demo.orders] == [("E1-ABL", "sell", 58)]
+    assert repo.trade(TID)["price_cents"] == 42
+
+
+def test_a_match_that_is_voided_or_never_resolved_returns_the_stake(repo, store):
+    service.cycle(repo, None, T_BET, inst())
+    repo.add_grade(FID, {"graded": False, "excluded": "void", "final": False, "outcome_revision": 1})
+    service.cycle(repo, None, "2026-12-20T13:00:00Z", inst())
+    assert repo.trade(TID)["status"] == "void"
+
+
+def test_an_expired_match_returns_the_stake(repo, store):
+    service.cycle(repo, None, T_BET, inst())
+    store.replace("TennisFixtures", KEY, {**repo.fixture(KEY), "status": "expired", "settled": True})
+    service.cycle(repo, None, "2026-12-27T13:00:00Z", inst())
+    trade = repo.trade(TID)
+    assert (trade["status"], trade["pnl_cents"], trade["reason"]) == ("void", 0, "expired")

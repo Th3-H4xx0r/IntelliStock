@@ -27,7 +27,8 @@ def decide(*, forecast: dict, fixture: dict, quote, bankroll_cents: int, now: st
     """What to do about one forecast under one strategy: a buy, or a skip with its reason."""
     if forecast.get("status") != "issued" or forecast.get("p_a") is None:
         return _skip("no_forecast")
-    if _seconds(fixture["scheduled_start"], now) <= 0:
+    if _seconds(fixture["scheduled_start"], now) <= 0 or fixture.get("state", "open") != "open" \
+            or fixture.get("status", "open") != "open":      # matches often go on court before their listed time
         return _skip("started")
     if forecast.get("tour") and forecast["tour"] not in rules["tours"]:
         return _skip("outside_strategy", why="tour")
@@ -41,19 +42,21 @@ def decide(*, forecast: dict, fixture: dict, quote, bankroll_cents: int, now: st
     if _seconds(now, quote["observed_at"]) > QUOTE_MAX_AGE:
         return _skip("stale_quote")
 
-    a_index = listing["a_index"]
-    sides = {
-        "a": (forecast["p_a"], quote["ask_a"], listing["contracts"][a_index]),
-        "b": (1.0 - forecast["p_a"], 1.0 - quote["bid_a"], listing["contracts"][1 - a_index]),
-    }
+    # Only the first market's book is captured, so both players are bought on it: its own player with
+    # Yes, the other with No. Kalshi keeps one Yes book, where No at c cents is selling Yes at 100 - c.
+    seen = listing["contracts"][0]
+    sides = {"a": (forecast["p_a"], quote["ask_a"], listing["a_index"] == 0),
+             "b": (1.0 - forecast["p_a"], 1.0 - quote["bid_a"], listing["a_index"] == 1)}
     best = None
-    for side, (p, price, ticker) in sides.items():
+    for side, (p, price, yes) in sides.items():
         cents = int(round(price * 100))
         if not 1 <= cents <= 99:
             continue
         edge = p - cents / 100.0 - fee_as_prob(cents, fee_rate)
         if best is None or edge > best["edge"]:
-            best = {"side": side, "p": p, "price_cents": cents, "ticker": ticker, "edge": edge}
+            best = {"side": side, "p": p, "price_cents": cents, "ticker": seen, "edge": edge,
+                    "order_action": "buy" if yes else "sell",
+                    "order_limit_cents": cents if yes else 100 - cents}
     if best is None:
         return _skip("no_quote")
     shown = {k: best[k] for k in ("edge", "side", "price_cents")}
