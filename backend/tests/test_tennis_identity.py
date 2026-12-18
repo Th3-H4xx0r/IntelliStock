@@ -12,7 +12,8 @@ DAY = 739000          # an arbitrary "today"
     ("Félix Auger-Aliassime", "felix auger aliassime"),
     ("  McCartney   KESSLER ", "mccartney kessler"),
     ("Jan-Lennard Struff", "jan lennard struff"),
-    ("O'Connell, Christopher", "o connell christopher"),
+    ("O'Connell, Christopher", "oconnell christopher"),
+    ("Christopher O’Connell", "christopher oconnell"),
 ])
 def test_person_names_fold(raw, key):
     assert names.person(raw) == key
@@ -107,6 +108,28 @@ def test_a_birth_date_can_settle_an_ambiguity_or_reject_a_match():
     assert d.resolve("atp", "Alex Smith", DAY, dob_day=726010).player.key == "atp:5"
     assert d.resolve("atp", "Carlos Alcaraz", DAY, dob_day=731000 + 41).status == "unknown"
     assert d.resolve("atp", "Carlos Alcaraz", DAY, dob_day=731000 + 40).status == "resolved"
+
+
+def test_family_name_first_and_split_given_names_still_resolve():
+    d = Directory([Player("a", "atp", "Yibing Wu", 730000, DAY - 5),
+                   Player("b", "atp", "Soon Woo Kwon", 729000, DAY - 5),
+                   Player("c", "atp", "Christopher Oconnell", 728000, DAY - 5)])
+    assert d.resolve("atp", "Wu Yibing", DAY).player.key == "a"
+    assert d.resolve("atp", "Soonwoo Kwon", DAY).player.key == "b"
+    assert d.resolve("atp", "Christopher O'Connell", DAY).player.key == "c"
+
+
+def test_an_exact_name_wins_over_a_reordered_one():
+    d = Directory([Player("a", "atp", "Wang Xin", 730000, DAY - 5), Player("b", "atp", "Xin Wang", 720000, DAY - 5)])
+    assert d.resolve("atp", "Xin Wang", DAY).player.key == "b"
+
+
+def test_duplicate_records_of_one_person_resolve_to_the_most_recent():
+    d = Directory([Player(210084, "atp", "Jakub Mensik", 732000, DAY - 900),
+                   Player(210150, "atp", "Jakub Mensik", 732000, DAY - 20),
+                   Player(1, "wta", "Ann Dup", 733000, DAY - 300), Player(2, "wta", "Ann Dup", None, DAY - 30)])
+    assert d.resolve("atp", "Jakub Mensik", DAY).player.key == 210150
+    assert d.resolve("wta", "Ann Dup", DAY).player.key == 2
 
 
 @pytest.mark.parametrize("raw", ["Alcaraz", "C. Alcaraz", "Nobody Here", "Never Played", ""])

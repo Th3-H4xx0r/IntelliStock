@@ -10,8 +10,15 @@ _EXCLUDED = ("junior", "doubles", "boys", "girls", "wheelchair", "legends", "mix
 
 def person(raw) -> str:
     """Lowercase ASCII with punctuation as spaces. Never reorders or abbreviates."""
-    text = unicodedata.normalize("NFKD", str(raw or "")).encode("ascii", "ignore").decode()
+    text = str(raw or "").replace("'", "").replace("\u2019", "")
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", text.lower())).strip()
+
+
+def loose(raw) -> str:
+    """The folded name with its words sorted and joined: survives family-name-first
+    order and a given name written as one word or two."""
+    return "".join(sorted(person(raw).split()))
 
 
 def competition(raw) -> tuple[str, str]:
