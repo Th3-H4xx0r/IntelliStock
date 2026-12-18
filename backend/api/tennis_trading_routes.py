@@ -8,6 +8,7 @@ book. It can be linked to a Kalshi DEMO account and to nothing else.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta
 from typing import Callable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,6 +18,7 @@ from mcp_policy import mcp_policy
 from tennis_trader import book, runner, strategy
 
 READ, WRITE = mcp_policy("read"), mcp_policy("write")
+CURVE_DETAIL_DAYS = 14     # the value chart follows the price of bets this recent; older ones show only their result
 
 
 class TennisInstanceBody(BaseModel):
@@ -75,10 +77,19 @@ def build_router(current_user_dependency: Callable, db=None, repo=None, clock: C
             raise HTTPException(status_code=404, detail="no such tennis instance")
         return row
 
+    def live(trade):
+        """An open bet with its live price and the state of its match; any other row as it is."""
+        if trade.get("action") != "buy" or trade.get("status") != "open":
+            return trade
+        seen = [q for q in books().quotes(trade.get("fixture_key"))
+                if q.get("venue") == "kalshi" and q.get("valid") and q.get("mid_a") is not None]
+        fixture = books().fixture(trade.get("fixture_key")) or {}
+        return {**trade, **book.mark(trade, seen[-1] if seen else None), "state": fixture.get("state")}
+
     def view(row):
         rules = strategy.normalize(row.get("tennis_config"))
         account = store().get("BrokerageAccounts", row["brokerage_id"]) if row.get("brokerage_id") else None
-        trades = books().trades(row["id"])
+        trades = [live(t) for t in books().trades(row["id"])]
         return {"id": row["id"], "name": row.get("name"), "running": bool(row.get("runCommand")),
                 "crashed": bool(row.get("crashed")), "preset": (row.get("tennis_config") or {}).get("preset"),
                 "config": rules,
@@ -142,5 +153,17 @@ def build_router(current_user_dependency: Callable, db=None, repo=None, clock: C
             raise HTTPException(status_code=400, detail="limit is 1 to 1000")
         instance, trades = view(tennis_row(instance_id))
         return {"instance": instance, "summary": instance["summary"], "trades": trades[::-1][:limit]}
+
+    @router.get("/tennis/instances/{instance_id}/equity", operation_id="tennis_instance_equity", openapi_extra=READ)
+    def tennis_instance_equity(instance_id: str, current_user: dict = authed):
+        """Return one tennis instance's paper account value over time, open bets valued at the Kalshi price."""
+        row = tennis_row(instance_id)
+        now = clock()
+        start = int(round(strategy.normalize(row.get("tennis_config"))["bankroll_dollars"] * 100))
+        trades = books().trades(row["id"])
+        recent = (datetime.strptime(now, "%Y-%m-%dT%H:%M:%SZ") - timedelta(days=CURVE_DETAIL_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        quotes = {t["fixture_key"]: books().quotes(t["fixture_key"]) for t in trades      # older bets keep only their result
+                  if t.get("action") == "buy" and t.get("fixture_key") and t.get("decided_at", "") >= recent}
+        return {"start_cents": start, "points": book.curve(trades, quotes, start, now)}
 
     return router

@@ -92,13 +92,81 @@ def settle(trade: dict, winner) -> int:
     return -cost - trade["fee_cents"]
 
 
+def _side_cents(trade: dict, mid_a: float) -> float:
+    """What one contract of the backed side is worth at the market's mid price, in cents."""
+    return round((mid_a if trade["side"] == "a" else 1.0 - mid_a) * 100, 1)
+
+
+def mark(trade: dict, quote) -> dict:
+    """A bet's live figures: the backed side's price now, what the bet is worth, and what it can win."""
+    cost = trade["stake_cents"] + trade["fee_cents"]
+    out = {"mark_cents": None, "mark_at": None, "value_cents": None, "unrealized_cents": None,
+           "to_win_cents": trade["contracts"] * 100 - cost}
+    if quote and quote.get("mid_a") is not None:
+        cents = _side_cents(trade, quote["mid_a"])
+        value = int(round(trade["contracts"] * cents))
+        out.update(mark_cents=cents, mark_at=quote["observed_at"], value_cents=value, unrealized_cents=value - cost)
+    return out
+
+
+def curve(trades: list, quotes: dict, start_cents: int, now: str, limit: int = 400) -> list:
+    """The book's value over time: [{"t", "equity_cents"}], oldest first, ending at now.
+
+    An open bet is worth its contracts at the Kalshi mid price of the time (its
+    entry price until a price is seen); a settled bet is worth its result.
+    quotes maps a fixture key to that fixture's stored quotes.
+    """
+    events = []                                           # (time, order, bet index, kind, value)
+    bets = [t for t in trades if t.get("action") == "buy"]
+    for n, t in enumerate(bets):
+        end = t.get("settled_at") if t.get("status") == "settled" else None
+        events.append((t["decided_at"], 0, n, "open", None))
+        for q in quotes.get(t.get("fixture_key")) or ():
+            if q.get("venue") == "kalshi" and q.get("valid") and q.get("mid_a") is not None \
+                    and t["decided_at"] < q["observed_at"] < (end or now):
+                events.append((q["observed_at"], 1, n, "price", _side_cents(t, q["mid_a"])))
+        if t.get("status") == "settled":
+            events.append((end or t["decided_at"], 2, n, "settle", t.get("pnl_cents") or 0))
+    settled, open_value, points = 0, {}, []
+    for at, _, n, kind, value in sorted(events, key=lambda e: e[:3]):
+        t = bets[n]
+        if kind == "settle":
+            open_value.pop(n, None)
+            settled += value
+        elif kind == "open" or n in open_value:
+            price = t["price_cents"] if kind == "open" else value
+            open_value[n] = int(round(t["contracts"] * price)) - t["stake_cents"] - t["fee_cents"]
+        point = {"t": at, "equity_cents": start_cents + settled + sum(open_value.values())}
+        if points and points[-1]["t"] == at:
+            points[-1] = point
+        else:
+            points.append(point)
+    last = points[-1]["equity_cents"] if points else start_cents
+    if not points or points[-1]["t"] < now:
+        points.append({"t": now, "equity_cents": last})
+    if len(points) > limit:                               # thin the middle, keep both ends
+        step = -(-(len(points) - 2) // (limit - 2))
+        points = [points[0]] + points[1:-1][::step] + [points[-1]]
+    return points
+
+
 def summary(trades: list, start_cents: int) -> dict:
+    """The book's totals. A bet that carries unrealized_cents (see mark) counts towards the marked value."""
     bets = [t for t in trades if t.get("action") == "buy"]
     settled = [t for t in bets if t.get("status") == "settled"]
+    live = [t for t in bets if t.get("status") == "open"]
     pnl = sum(t.get("pnl_cents") or 0 for t in settled)
     staked = sum(t["stake_cents"] for t in settled)
-    at_risk = sum(t["stake_cents"] + t["fee_cents"] for t in bets if t.get("status") == "open")
+    at_risk = sum(t["stake_cents"] + t["fee_cents"] for t in live)
+    unrealized = sum(t.get("unrealized_cents") or 0 for t in live)
+    edges = [t["edge"] for t in bets if t.get("edge") is not None]
+    hoped = [round(t["p"] * t["contracts"] * 100 - t["stake_cents"] - t["fee_cents"])
+             for t in live if t.get("p") is not None and t.get("contracts")]
     return {"start_cents": start_cents, "equity_cents": start_cents + pnl, "pnl_cents": pnl,
+            "unrealized_cents": unrealized, "marked_equity_cents": start_cents + pnl + unrealized,
+            "win_rate": sum(1 for t in settled if t.get("won")) / len(settled) if settled else None,
+            "avg_edge": sum(edges) / len(edges) if edges else None,
+            "expected_cents": sum(hoped) if hoped else None,
             "at_risk_cents": at_risk, "cash_cents": start_cents + pnl - at_risk,
             "bets": len(bets), "settled": len(settled), "won": sum(1 for t in settled if t.get("won")),
             "open": sum(1 for t in bets if t.get("status") == "open"),
