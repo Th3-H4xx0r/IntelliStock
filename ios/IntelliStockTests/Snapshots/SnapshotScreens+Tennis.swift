@@ -3,9 +3,10 @@ import Testing
 import UIKit
 @testable import IntelliStock
 
-/// The Tennis screen's Paper trading for the snapshot harness (see
+/// The Tennis screen's instances for the snapshot harness (see
 /// SnapshotHarness.swift for how to run it): the forecast view with its four
-/// view segments, the instance list, one instance and the create sheet.
+/// view segments and the instances above it, the instance list, Bets, one
+/// instance and the create sheet.
 /// Every name starts `tennis-`, so `IS_SNAPSHOT_ONLY=tennis-` renders just
 /// these.
 @Suite(.serialized, .enabled(if: SnapshotConfig.isEnabled))
@@ -41,7 +42,7 @@ struct SnapshotScreensTennis {
         try await Snapshot.capture("tennis-instances", environment: env) { services in
             NavigationStack {
                 List {
-                    TennisTradingSections(list: list, busy: false, onNew: {}, onStartStop: { _ in }, onDelete: { _ in })
+                    TennisTradingSections(list: list, busy: false, onOpen: { _ in }, onNew: {}, onStartStop: { _ in }, onDelete: { _ in })
                 }
                 .dsList()
                 .navigationTitle("Tennis")
@@ -58,8 +59,26 @@ struct SnapshotScreensTennis {
                 List {
                     TennisTradingSections(
                         list: TennisTradingList(instances: [], strategies: strategies),
-                        busy: false, onNew: {}, onStartStop: { _ in }, onDelete: { _ in }
+                        busy: false, onOpen: { _ in }, onNew: {}, onStartStop: { _ in }, onDelete: { _ in }
                     )
+                }
+                .dsList()
+                .navigationTitle("Tennis")
+            }
+            .environment(services)
+        }
+    }
+
+    /// Bets: the list with the shown instance checked, then its bets and skips.
+    @Test func bets() async throws {
+        let env = Self.tennisServices()
+        let list = try await env.services.tennisRepository.trading.list()
+        let book = try await env.services.tennisRepository.trading.book("t1")
+        try await Snapshot.capture("tennis-bets", environment: env, pages: 2) { services in
+            NavigationStack {
+                List {
+                    TennisTradingSections(list: list, busy: false, selected: "t1", onOpen: { _ in }, onNew: {}, onStartStop: { _ in }, onDelete: { _ in })
+                    TennisBetsSection(book: book, onDetails: {})
                 }
                 .dsList()
                 .navigationTitle("Tennis")

@@ -1,12 +1,13 @@
 import SwiftUI
 
 /// Tennis forecasts (More › Tennis) — the web's Tennis page on a phone: the
-/// worker's heartbeat and the promoted model, then Upcoming, Results, Paper
-/// trading or Model quality, the forecast views for both tours or one,
-/// refreshed every 60 s. The forecast views only read; Paper trading lists
-/// the tennis instances that bet on them with paper money, and creates,
-/// starts, stops and deletes them. A server with its tennis switch off
-/// shows a calm empty state, not an error.
+/// worker's heartbeat and the promoted model, the view picker (Upcoming,
+/// Results, Bets or Model quality), then on every view the tennis instances
+/// that bet on the forecasts with paper money, then the view itself: the
+/// forecasts for both tours or one, or Bets for the instance tapped in the
+/// list. Refreshed every 60 s. The forecast views only read; the instances
+/// can be created, started, stopped and deleted. A server with its tennis
+/// switch off shows a calm empty state, not an error.
 struct TennisView: View {
     @Environment(AppServices.self) private var services
     @State private var model: TennisModel?
@@ -47,6 +48,7 @@ struct TennisView: View {
     private func actions(_ model: TennisModel) -> TennisTradingActions {
         TennisTradingActions(
             onNew: { strategies in sheet = TennisInstanceSheetRequest(strategies: strategies) },
+            onDetails: { id in services.router.push(.tennisInstance(id)) },
             onStartStop: { instance in
                 Task {
                     if let message = await model.startStop(instance) {
@@ -100,17 +102,19 @@ struct TennisView: View {
     }
 }
 
-/// What Paper trading's rows ask the screen to do.
+/// What the instances' rows and Bets ask the screen to do.
 struct TennisTradingActions {
     let onNew: (TennisStrategies) -> Void
+    /// Open an instance's own screen.
+    let onDetails: (String) -> Void
     let onStartStop: (TennisTradingInstance) -> Void
     let onDelete: (TennisTradingInstance) -> Void
 }
 
-/// The header (purpose, heartbeat, model, the view and tour controls), the
-/// selected view, and the prediction-only line under the forecast views.
-/// `snapshot` is nil after a failed refresh: the controls stay so another
-/// view can still be picked.
+/// The header (purpose, heartbeat, model, the view picker), the instances,
+/// the tour control, the selected view, and the prediction-only line under
+/// the forecast views — the web page's order. `snapshot` is nil after a
+/// failed refresh: the controls stay so another view can still be picked.
 private struct TennisSections: View {
     let model: TennisModel
     let snapshot: TennisSnapshot?
@@ -120,6 +124,19 @@ private struct TennisSections: View {
         Section {
             header
                 .dsClearRow(top: 0)
+        }
+
+        // On every view, as on the web page.
+        if let snapshot {
+            instances(snapshot)
+        }
+
+        // Instances bet by their own settings: the tour filter is for forecasts.
+        if model.tab != .trading {
+            Section {
+                tourControl
+                    .dsClearRow(top: 0)
+            }
         }
 
         if let message = model.state.errorMessage {
@@ -134,14 +151,8 @@ private struct TennisSections: View {
                     TennisMatchList(page: page, tab: snapshot.tab)
                 }
             case .trading:
-                if let trading = snapshot.trading {
-                    TennisTradingSections(
-                        list: trading,
-                        busy: model.busy,
-                        onNew: { actions.onNew(trading.strategies) },
-                        onStartStop: actions.onStartStop,
-                        onDelete: actions.onDelete
-                    )
+                if let book = snapshot.book {
+                    TennisBetsSection(book: book, onDetails: { actions.onDetails(book.instance.id) })
                 }
             case .quality:
                 if let metrics = snapshot.metrics {
@@ -180,20 +191,41 @@ private struct TennisSections: View {
                 options: TennisTab.allCases,
                 fullWidth: true
             ) { $0.label }
-            // Instances bet by their own settings: the tour filter is for forecasts.
-            if model.tab != .trading {
-                HStack(spacing: 12) {
-                    Text("Tour")
-                        .font(DS.Font.caption)
-                        .foregroundStyle(DS.Text.muted)
-                    Spacer(minLength: 8)
-                    DSSegmentedControl(
-                        "Tour",
-                        selection: Binding(get: { model.tour }, set: { tour in Task { await model.setTour(tour) } }),
-                        options: TennisTour.allCases
-                    ) { $0.label }
-                }
+        }
+    }
+
+    /// The instances, or why they did not load.
+    @ViewBuilder
+    private func instances(_ snapshot: TennisSnapshot) -> some View {
+        if let trading = snapshot.trading {
+            TennisTradingSections(
+                list: trading,
+                busy: model.busy,
+                selected: model.tab == .trading ? model.selectedInstance : nil,
+                onOpen: { instance in Task { await model.showBets(instance.id) } },
+                onNew: { actions.onNew(trading.strategies) },
+                onStartStop: actions.onStartStop,
+                onDelete: actions.onDelete
+            )
+        } else if let message = snapshot.tradingError {
+            DSSection("Instances", style: .plain) {
+                ErrorRow(message: message) { Task { await model.refreshNow() } }
+                    .dsClearRow()
             }
+        }
+    }
+
+    private var tourControl: some View {
+        HStack(spacing: 12) {
+            Text("Tour")
+                .font(DS.Font.caption)
+                .foregroundStyle(DS.Text.muted)
+            Spacer(minLength: 8)
+            DSSegmentedControl(
+                "Tour",
+                selection: Binding(get: { model.tour }, set: { tour in Task { await model.setTour(tour) } }),
+                options: TennisTour.allCases
+            ) { $0.label }
         }
     }
 }

@@ -1,12 +1,16 @@
 import SwiftUI
 
-/// Paper trading on the Tennis screen: every tennis instance with its run
-/// state, account, value, profit and record. Tap one for its bets and skips;
-/// swipe for Start / Stop and Delete; the header's New instance opens the
-/// form. Mirrors the web page's `TennisInstances.vue`.
+/// The instances at the top of the Tennis screen, on every view: each tennis
+/// instance with its run state, strategy, account, value, profit and record.
+/// Tap one for its bets and skips (Bets); swipe for Start / Stop and Delete;
+/// the header's New instance opens the form. Mirrors the web page's
+/// `TennisInstances.vue`.
 struct TennisTradingSections: View {
     let list: TennisTradingList
     let busy: Bool
+    /// The instance Bets shows, checked in the list; nil off Bets.
+    var selected: String?
+    let onOpen: (TennisTradingInstance) -> Void
     let onNew: () -> Void
     let onStartStop: (TennisTradingInstance) -> Void
     let onDelete: (TennisTradingInstance) -> Void
@@ -21,9 +25,16 @@ struct TennisTradingSections: View {
                 EmptyState(title: TennisTradingFormat.emptyList, actionLabel: "New instance", onAction: onNew)
             } else {
                 ForEach(list.instances) { instance in
-                    NavigationLink(value: Route.tennisInstance(instance.id)) {
-                        TennisInstanceRowView(row: TennisInstanceRow(instance, strategies: list.strategies))
+                    Button {
+                        onOpen(instance)
+                    } label: {
+                        TennisInstanceRowView(
+                            row: TennisInstanceRow(instance, strategies: list.strategies),
+                            selected: selected.map { $0 == instance.id }
+                        )
                     }
+                    .accessibilityAddTraits(instance.id == selected ? .isSelected : [])
+                    .accessibilityHint("Shows its bets")
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button {
                             onDelete(instance)
@@ -62,12 +73,56 @@ struct TennisTradingSections: View {
     }
 }
 
-/// One instance: name and strategy · account on the left, value and signed
-/// profit on the right, then the run state and the record.
-private struct TennisInstanceRowView: View {
-    let row: TennisInstanceRow
+/// Bets on the Tennis screen: the picked instance's bets and skips, newest
+/// first, as the web page shows them under its list. Details opens the
+/// instance's own screen: its money, Start / Stop, Edit settings and Delete.
+struct TennisBetsSection: View {
+    let book: TennisInstanceBook
+    let onDetails: () -> Void
 
     var body: some View {
+        DSSection(
+            TennisTradingFormat.betsTitle(book.instance.name),
+            subtitle: TennisTradingFormat.betsNote(book.instance),
+            action: DSSectionAction("Details", action: onDetails)
+        ) {
+            if book.trades.isEmpty {
+                EmptyState(title: TennisTradingFormat.emptyBook)
+            } else {
+                ForEach(book.trades) { trade in
+                    TennisTradeRowView(row: TennisTradeRow(trade))
+                }
+            }
+        }
+    }
+}
+
+/// One instance: name and strategy · account on the left, value and signed
+/// profit on the right, then the run state and the record. On Bets a check
+/// marks the instance whose bets are shown.
+private struct TennisInstanceRowView: View {
+    let row: TennisInstanceRow
+    /// Whether this is the instance Bets shows; nil leaves the check out.
+    var selected: Bool?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            details
+            if let selected {
+                Image(systemName: Symbol.named("check"))
+                    .font(.system(size: 14))
+                    .foregroundStyle(DS.Text.secondary)
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+        }
+        // A list button tints its label; the row reads as text.
+        .foregroundStyle(DS.Text.primary)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private var details: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -94,7 +149,6 @@ private struct TennisInstanceRowView: View {
             .font(DS.Font.caption)
         }
         .padding(.vertical, 8)
-        .accessibilityElement(children: .combine)
     }
 }
 

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// One tennis instance (Tennis › Paper trading › an instance): its run state,
+/// One tennis instance (Tennis › Bets › Details): its run state,
 /// strategy and account, the money, and every decision newest first, each
 /// bet with its stake, the demo exchange's answer and the result, each skip
 /// with why. Start / Stop sits in the toolbar; Edit settings and Delete in
@@ -164,8 +164,9 @@ struct TennisInstanceView: View {
 }
 
 /// One decision: the match, where and when; the decision; edge, stake and
-/// what the demo exchange did; the result on the right.
-private struct TennisTradeRowView: View {
+/// what the demo exchange did; the result on the right. Also Bets' rows on
+/// the Tennis screen.
+struct TennisTradeRowView: View {
     let row: TennisTradeRow
 
     var body: some View {

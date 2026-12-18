@@ -34,20 +34,27 @@ nonisolated enum TennisTradingFixtures {
      "health": {"last_cycle": "2026-12-20T04:10:00Z", "error": "demo login failed"}}
     """#
 
+    /// A new paper-only instance on a custom strategy: stopped, no bets.
+    static let fresh = #"""
+    {"id": "t2", "name": "New", "running": false, "crashed": false, "preset": null,
+     "config": {"bankroll_dollars": 500.0, "min_edge": 0.04, "kelly_fraction": 0.25, "max_stake_frac": 0.05,
+                "min_price_cents": 1, "max_price_cents": 99, "side": "any", "min_confidence": 0.5, "tours": ["atp"]},
+     "account": null,
+     "summary": {"start_cents": 50000, "equity_cents": 50000, "pnl_cents": 0, "bets": 0, "settled": 0, "won": 0,
+                 "open": 0, "skipped": 0, "staked_cents": 0, "roi": null},
+     "health": {}}
+    """#
+
     /// A running instance on a demo account with three bets, then a new
     /// paper-only one on a custom strategy.
     static let instances = """
     {"instances": [
       \(underdogs),
-      {"id": "t2", "name": "New", "running": false, "crashed": false, "preset": null,
-       "config": {"bankroll_dollars": 500.0, "min_edge": 0.04, "kelly_fraction": 0.25, "max_stake_frac": 0.05,
-                  "min_price_cents": 1, "max_price_cents": 99, "side": "any", "min_confidence": 0.5, "tours": ["atp"]},
-       "account": null,
-       "summary": {"start_cents": 50000, "equity_cents": 50000, "pnl_cents": 0, "bets": 0, "settled": 0, "won": 0,
-                   "open": 0, "skipped": 0, "staked_cents": 0, "roi": null},
-       "health": {}}
+      \(fresh)
     ]}
     """
+
+    static let noInstances = #"{"instances": []}"#
 
     /// Newest first: an open bet, a settled win and a skip.
     static let book = """
@@ -67,6 +74,14 @@ nonisolated enum TennisTradingFixtures {
         "decided_at": "2026-12-19T20:00:00Z", "action": "skip", "status": "skipped", "reason": "no_edge",
         "edge": 0.0332}
      ]}
+    """
+
+    /// The new instance's book: nothing decided yet.
+    static let freshBook = """
+    {"instance": \(fresh),
+     "summary": {"start_cents": 50000, "equity_cents": 50000, "pnl_cents": 0, "bets": 0, "settled": 0, "won": 0,
+                 "open": 0, "skipped": 0, "staked_cents": 0, "roi": null},
+     "trades": []}
     """
 
     static let created = #"{"ok": true, "id": "t9", "name": "Wide net", "running": false}"#

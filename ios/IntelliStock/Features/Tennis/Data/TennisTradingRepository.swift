@@ -274,8 +274,8 @@ nonisolated struct TennisInstanceBook: Hashable, Sendable {
     }
 }
 
-/// The Paper trading view's data: the instances and the strategies that
-/// name their presets and fill the form.
+/// The instance list's data, above every view of the Tennis screen: the
+/// instances and the strategies that name their presets and fill the form.
 nonisolated struct TennisTradingList: Hashable, Sendable {
     let instances: [TennisTradingInstance]
     let strategies: TennisStrategies

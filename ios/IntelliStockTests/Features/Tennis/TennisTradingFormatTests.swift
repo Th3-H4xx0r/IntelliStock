@@ -78,6 +78,21 @@ struct TennisTradingFormatTests {
         #expect(!row.running)
     }
 
+    // MARK: Bets
+
+    @Test func betsAreHeadedWithTheInstancesName() {
+        #expect(TennisTradingFormat.betsTitle("Underdogs") == "Underdogs: bets and skips")
+    }
+
+    /// The note under Bets' heading, and the demo account's problem when it has one.
+    @Test func theBetsNoteSaysWhenTheDemoAccountHasAProblem() {
+        #expect(TennisTradingFormat.betsNote(instance([:])) == TennisTradingFormat.bookNote)
+        #expect(
+            TennisTradingFormat.betsNote(instance(["health": ["error": "demo login failed"]]))
+                == "Newest first. Profit counts the paper bet at the real Kalshi price, less Kalshi's fee · Demo account problem: demo login failed"
+        )
+    }
+
     @Test func aPresetTheServerNoLongerListsReadsAsCustom() throws {
         let row = TennisInstanceRow(instance(["preset": "retired"]), strategies: try TennisTradingFixtures.strategiesValue())
         #expect(row.strategy == "Custom")
