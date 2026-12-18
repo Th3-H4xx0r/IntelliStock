@@ -35,8 +35,9 @@ EXPECTED_DIRECT_TOOLS = frozenset({
 
 def _api_routes() -> list[APIRoute]:
     from api import main
+    from api.mcp_gate import flat_routes
 
-    return [r for r in main.app.routes if isinstance(r, APIRoute)]
+    return [r for r in flat_routes(main.app.routes) if isinstance(r, APIRoute)]
 
 
 def _policy(route) -> dict | None:

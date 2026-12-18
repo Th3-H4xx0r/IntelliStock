@@ -399,7 +399,25 @@ def test_eb_rest_outage_preserve_path_is_byte_identical():
     assert _state(adapter, adapter.refresh_positions()) == EB_LEGACY_REST_FAILURE
 
 
-def test_eb_lifecycle_fills_are_byte_identical():
+class _PinnedClock(datetime):
+    """The adapter's wall clock on the day the pins above were printed."""
+
+    @classmethod
+    def now(cls, tz=None):
+        pinned = cls(2026, 9, 24, 13, 31, 5, tzinfo=timezone.utc)
+        return pinned if tz is not None else pinned.replace(tzinfo=None)
+
+
+def test_eb_lifecycle_fills_are_byte_identical(monkeypatch):
+    # The fills land at T0 (2026-10-05). refresh_positions stamps the boot's
+    # broker marks with datetime.now(), and the mark book keeps the newest, so
+    # a fill moves _last_prices only while T0 is later than the boot. It was
+    # on 2026-09-24, when these pins were printed; past T0 the wall clock made
+    # the boot marks newer and the pin failed on the calendar alone. Boot the
+    # adapter on the pins' own day.
+    import broker_adapters.alpaca as alpaca_module
+
+    monkeypatch.setattr(alpaca_module, "datetime", _PinnedClock)
     client = FakeTradingClient(positions=_equity_book())
     adapter = make_adapter(client, instance_id="alpaca-main")
     buy = BrokerOrderEvent(

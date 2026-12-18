@@ -1031,12 +1031,15 @@ class PortfolioEmulator:
         if now is None:
             return 0.0
         previous = self._dividend_accrual_clock
+        if previous is not None and now <= previous:
+            # Monotonic, like the settlement clock: an out-of-order timestamp
+            # must not rewind it, or the next snapshot credits the same
+            # calendar period a second time.
+            return 0.0
         self._dividend_accrual_clock = now
         if previous is None:
             return 0.0
         elapsed_days = (now - previous).total_seconds() / 86_400.0
-        if elapsed_days <= 0:
-            return 0.0
         last = getattr(self, "_last_prices", None) or {}
         total = 0.0
         for ticker, shares in self._positions.items():

@@ -18,7 +18,11 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 
-_NOW = datetime(2026, 5, 28, 14, 0, tzinfo=timezone.utc)
+# The wall clock, not a fixed date: the adapter ages WAL rows out against
+# datetime.now() (180-day retention), so a row stamped relative to a fixed day
+# in May 2026 fell out of the window by November and every scenario that
+# depends on WAL provenance failed on the calendar alone.
+_NOW = datetime.now(timezone.utc)
 
 
 def _alpaca_stub(positions, cash=10000.0, equity=10000.0):
