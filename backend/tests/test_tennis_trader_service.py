@@ -2,7 +2,7 @@
 import pytest
 
 from tennis.repository import Repository
-from tennis_trader import service, strategy
+from tennis_trader import book, service, strategy
 
 IID = "inst-1"
 KEY = "atp|1|2|739000"
@@ -21,6 +21,7 @@ T_BET, T_LATER, T_AFTER = "2026-12-20T04:10:00Z", "2026-12-20T04:11:00Z", "2026-
 class Demo:
     def __init__(self, fail=False):
         self.orders, self.cancelled, self.fail, self.filled = [], [], fail, {}
+        self.lookups, self.down, self.page = [], False, None
 
     def submit_order(self, **kw):
         if self.fail:
@@ -36,6 +37,16 @@ class Demo:
         return True
 
     def _request(self, method, path, params=None, body=None):
+        if (method, path) == ("GET", "/portfolio/events/orders"):     # the account's orders, any state, any market
+            self.lookups.append(dict(params or {}))
+            if self.down:
+                raise RuntimeError("503 unavailable")
+            rows = [{"order_id": f"o{n}", "client_order_id": o["client_order_id"], "ticker": o["market_ticker"],
+                     "status": "resting"} for n, o in enumerate(self.orders, 1)]
+            first = int((params or {}).get("cursor") or 0)
+            size = self.page or len(rows) or 1
+            more = first + size < len(rows)
+            return {"orders": rows[first:first + size], "cursor": str(first + size) if more else ""}
         assert (method, path) == ("GET", "/portfolio/fills")
         return {"fills": [{"count_fp": f"{n}.00"} for n in [self.filled.get(params["order_id"])] if n]}
 
@@ -214,3 +225,183 @@ def test_an_expired_match_returns_the_stake(repo, store):
     service.cycle(repo, None, "2026-12-27T13:00:00Z", inst())
     trade = repo.trade(TID)
     assert (trade["status"], trade["pnl_cents"], trade["reason"]) == ("void", 0, "expired")
+
+
+# A corrected result -------------------------------------------------------------------------------
+T_GRADED, T_RECORD = "2026-12-20T13:00:00Z", "2026-12-21T09:00:00Z"
+
+
+def grade(y=None, final=False, revision=1, excluded=None):
+    if excluded:
+        return {"graded": False, "excluded": excluded, "final": final, "outcome_revision": revision}
+    return {"graded": True, "y": y, "correct": y == 1, "final": final, "outcome_revision": revision}
+
+
+def test_a_corrected_result_re_settles_the_bet_and_the_book_follows(repo):
+    demo = Demo()
+    service.cycle(repo, demo, T_BET, inst())
+    demo.filled = {"o1": 30}
+    service.cycle(repo, demo, T_AFTER, inst())
+    repo.add_grade(FID, grade(y=1))                                   # a venue says Able won
+    service.cycle(repo, demo, T_GRADED, inst())
+    assert repo.trade(TID)["pnl_cents"] == 83 * 40 - 140 and repo.trade(TID)["demo"]["pnl_cents"] == 30 * 40 - 51
+    repo.add_grade(FID, grade(y=0, final=True, revision=2))           # the match record says Baker did
+    done = service.cycle(repo, demo, T_RECORD, inst())
+    trade = repo.trade(TID)
+    assert (trade["status"], trade["won"], trade["pnl_cents"]) == ("settled", False, -(83 * 60) - 140)
+    assert (trade["outcome_revision"], trade["grade_final"], trade["settled_at"]) == (2, True, T_RECORD)
+    assert trade["demo"]["pnl_cents"] == -(30 * 60) - 51
+    assert trade["corrections"] == [{"at": T_RECORD, "was": {
+        "status": "settled", "won": True, "pnl_cents": 83 * 40 - 140, "reason": None,
+        "outcome_revision": 1, "settled_at": T_GRADED}}]
+    assert done["corrected"] == 1
+    summary = book.summary(repo.trades(IID), service.start_cents(inst()))
+    assert (summary["settled"], summary["won"], summary["pnl_cents"]) == (1, 0, -(83 * 60) - 140)
+    assert service.equity(repo, inst()) == 100_000 - 83 * 60 - 140
+    assert "corrected" not in service.cycle(repo, demo, "2026-12-21T09:01:00Z", inst())   # once
+
+
+def test_a_venue_void_that_the_record_decides_is_settled(repo):
+    service.cycle(repo, None, T_BET, inst())
+    repo.add_grade(FID, grade(excluded="void"))
+    service.cycle(repo, None, T_GRADED, inst())
+    assert repo.trade(TID)["status"] == "void"
+    repo.add_grade(FID, grade(y=1, final=True, revision=2))
+    service.cycle(repo, None, T_RECORD, inst())
+    trade = repo.trade(TID)
+    assert (trade["status"], trade["won"], trade["pnl_cents"]) == ("settled", True, 83 * 40 - 140)
+    assert [(c["was"]["status"], c["was"]["reason"]) for c in trade["corrections"]] == [("void", "void")]
+
+
+def test_a_venue_result_the_record_finds_incomplete_is_void(repo):
+    service.cycle(repo, None, T_BET, inst())
+    repo.add_grade(FID, grade(y=1))
+    service.cycle(repo, None, T_GRADED, inst())
+    repo.add_grade(FID, grade(excluded="incomplete", final=True, revision=2))     # a retirement: no result
+    service.cycle(repo, None, T_RECORD, inst())
+    trade = repo.trade(TID)
+    assert (trade["status"], trade["pnl_cents"], trade["reason"], trade["won"]) == ("void", 0, "incomplete", None)
+    assert service.equity(repo, inst()) == 100_000
+
+
+def test_the_record_wins_over_a_provisional_reading_that_comes_after_it(repo):
+    service.cycle(repo, None, T_BET, inst())
+    repo.add_grade(FID, grade(y=1, final=True))
+    repo.add_grade(FID, grade(y=0, revision=2))                       # a stray venue reading after the record
+    service.cycle(repo, None, T_GRADED, inst())
+    service.cycle(repo, None, T_RECORD, inst())
+    trade = repo.trade(TID)
+    assert (trade["won"], trade["outcome_revision"], trade["grade_final"]) == (True, 1, True)
+    assert "corrections" not in trade
+
+
+def test_a_result_the_record_confirms_is_not_a_correction(repo):
+    service.cycle(repo, None, T_BET, inst())
+    repo.add_grade(FID, grade(y=1))
+    service.cycle(repo, None, T_GRADED, inst())
+    repo.add_grade(FID, grade(y=1, final=True, revision=2))
+    done = service.cycle(repo, None, T_RECORD, inst())
+    trade = repo.trade(TID)
+    assert (trade["won"], trade["pnl_cents"], trade["settled_at"]) == (True, 83 * 40 - 140, T_GRADED)
+    assert (trade["grade_final"], trade["outcome_revision"]) == (True, 2)
+    assert "corrections" not in trade and "corrected" not in done
+
+
+def test_a_result_is_not_reopened_after_the_forecaster_stops_grading_it(repo):
+    service.cycle(repo, None, T_BET, inst())
+    repo.add_grade(FID, grade(y=1))
+    service.cycle(repo, None, T_GRADED, inst())
+    repo.add_grade(FID, grade(y=0, final=True, revision=2))
+    service.cycle(repo, None, "2027-02-10T09:00:00Z", inst())       # 52 days on
+    assert repo.trade(TID)["won"] is True
+
+
+# An order the process died while sending ----------------------------------------------------------
+class Died(BaseException):
+    """The process stops here: nothing after this line runs."""
+
+
+class DiesWhileSending(Demo):
+    def __init__(self, taken):
+        super().__init__()
+        self.taken, self.dying = taken, True
+
+    def submit_order(self, **kw):
+        if not self.dying:
+            return super().submit_order(**kw)
+        if self.taken:                                                # the exchange has it, the book never hears
+            super().submit_order(**kw)
+        raise Died()
+
+
+def test_the_intent_is_recorded_before_the_order_goes_out(repo):
+    seen = []
+
+    class Watched(Demo):
+        def submit_order(self, **kw):
+            seen.append(repo.trade(TID)["demo"])
+            return super().submit_order(**kw)
+    service.cycle(repo, Watched(), T_BET, inst())
+    assert seen == [{"status": "sending", "client_order_id": service.order_id(TID)}]
+    assert repo.trade(TID)["demo"] == {"status": "resting", "order_id": "o1"}
+
+
+def test_an_order_the_exchange_took_before_the_process_died_is_adopted_not_sent_again(repo):
+    demo = DiesWhileSending(taken=True)
+    with pytest.raises(Died):
+        service.cycle(repo, demo, T_BET, inst())
+    assert repo.trade(TID)["demo"] == {"status": "sending", "client_order_id": service.order_id(TID)}
+    demo.dying = False
+    service.cycle(repo, demo, T_LATER, inst())
+    assert len(demo.orders) == 1 and repo.trade(TID)["demo"] == {"status": "resting", "order_id": "o1"}
+    service.cycle(repo, demo, "2026-12-20T04:12:00Z", inst())
+    assert len(demo.orders) == 1 and len(demo.lookups) == 1               # looked up once, then known
+
+
+def test_an_order_the_exchange_never_got_is_sent_on_the_next_pass(repo):
+    demo = DiesWhileSending(taken=False)
+    with pytest.raises(Died):
+        service.cycle(repo, demo, T_BET, inst())
+    demo.dying = False
+    service.cycle(repo, demo, T_LATER, inst())
+    assert len(demo.orders) == 1 and repo.trade(TID)["demo"] == {"status": "resting", "order_id": "o1"}
+    assert demo.orders[0]["client_order_id"] == service.order_id(TID)
+
+
+def test_while_the_exchange_cannot_say_nothing_is_sent_again(repo):
+    demo = DiesWhileSending(taken=True)
+    with pytest.raises(Died):
+        service.cycle(repo, demo, T_BET, inst())
+    demo.dying, demo.down = False, True
+    service.cycle(repo, demo, T_LATER, inst())
+    assert len(demo.orders) == 1 and repo.trade(TID)["demo"]["status"] == "sending"
+    service.cycle(repo, None, "2026-12-20T04:12:00Z", inst())             # no account this pass: still unknown
+    assert repo.trade(TID)["demo"]["status"] == "sending"
+    demo.down = False
+    service.cycle(repo, demo, "2026-12-20T04:13:00Z", inst())
+    assert len(demo.orders) == 1 and repo.trade(TID)["demo"] == {"status": "resting", "order_id": "o1"}
+
+
+def test_an_order_found_on_a_later_page_is_still_adopted(repo):
+    demo = DiesWhileSending(taken=True)
+    demo.orders = [{"market_ticker": "E9-ELSE", "client_order_id": f"someone-else-{n}"} for n in range(5)]
+    with pytest.raises(Died):
+        service.cycle(repo, demo, T_BET, inst())
+    demo.dying, demo.page = False, 2
+    service.cycle(repo, demo, T_LATER, inst())
+    assert len(demo.orders) == 6 and repo.trade(TID)["demo"] == {"status": "resting", "order_id": "o6"}
+
+
+def test_after_the_start_an_adopted_order_is_cancelled_and_a_missing_one_is_not_sent(repo):
+    demo = DiesWhileSending(taken=True)
+    with pytest.raises(Died):
+        service.cycle(repo, demo, T_BET, inst())
+    demo.dying, demo.filled = False, {"o1": 12}
+    service.cycle(repo, demo, T_AFTER, inst())
+    trade = repo.trade(TID)
+    assert demo.cancelled == ["o1"] and (trade["demo"]["filled"], trade["demo"]["closed"]) == (12, True)
+
+    repo.update_trade(TID, {"demo": {"status": "sending", "client_order_id": service.order_id(TID)}})
+    empty = Demo()                                                    # an exchange that never got it
+    service.cycle(repo, empty, "2026-12-20T10:06:00Z", inst())
+    assert empty.orders == [] and repo.trade(TID)["demo"] == {"status": "unsent"}
