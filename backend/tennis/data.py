@@ -74,10 +74,12 @@ def merge_season(tour: str, directory: Directory, frame) -> Season:
         if raw_id in known:
             return known[raw_id]
         born = int(round(day - float(age) * 365.25)) if pd.notna(age) else None
-        if tour == "wta":
+        mine = directory.get(tour, int(raw_id)) if tour == "wta" else None
+        if tour == "wta" and mine is None:
             key = int(raw_id)
-            if directory.get(tour, key) is None:
-                fresh[key] = Player(key, tour, str(name), born, None)
+            fresh[key] = Player(key, tour, str(name), born, None)
+        elif mine is not None and names.loose(mine.name) == names.loose(name):
+            key = mine.key                             # the season id is the archive id, and names the same person
         else:
             found = directory.resolve(tour, name, day, dob_day=born)
             if found.status == "resolved":
@@ -114,7 +116,8 @@ def merge_season(tour: str, directory: Directory, frame) -> Season:
         out.surface.append(row.surface); out.labels.append(1 if done else -1)
         out.totals.append([float(getattr(row, c)) for c in box])
         out.results.setdefault(frozenset((w, l)), []).append(
-            {"day": int(row.day), "winner": w, "score": str(row.score), "best_of": int(row.best_of)})
+            {"day": int(row.day), "winner": w, "score": str(row.score), "best_of": int(row.best_of),
+             "tournament": str(getattr(row, "tourney_name", "") or "")})
     out.new_players = list(fresh.values())
     return out
 

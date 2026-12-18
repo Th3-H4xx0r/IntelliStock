@@ -30,7 +30,9 @@ def listing(**over):
 
 
 def merged(listings, existing=None):
-    return forward.merge(listings, DIRECTORY, TABLE, existing or {})
+    existing = existing or {}
+    events = {(v, e["event_key"]): f for f in existing.values() for v, e in f["listings"].items()}
+    return forward.merge(listings, DIRECTORY, TABLE, existing, events=events)
 
 
 def artifact():
@@ -110,6 +112,33 @@ def test_a_reschedule_by_the_same_venue_keeps_the_fixture():
     (old,), _ = merged([listing()])
     (new,), _ = merged([listing(start="2026-12-18T09:00:00Z")], {old["id"]: old})
     assert new["id"] == old["id"] and new["scheduled_start"] == "2026-12-18T09:00:00Z"
+
+
+def test_a_start_moved_across_monday_keeps_the_fixture():
+    (old,), _ = merged([listing(start="2026-12-20T23:00:00Z")])                      # Sunday night
+    (new,), _ = merged([listing(start="2026-12-21T01:30:00Z")], {old["id"]: old})    # now Monday
+    assert new["id"] == old["id"] and new["anchor_day"] == MON + 7
+
+
+def test_a_start_moved_by_days_keeps_the_fixture_by_its_event():
+    (old,), _ = merged([listing()])
+    (new,), _ = merged([listing(start="2026-12-23T15:00:00Z")], {old["id"]: old})
+    assert new["id"] == old["id"]
+
+
+def test_two_venues_either_side_of_monday_are_one_fixture():
+    fixtures, _ = merged([listing(start="2026-12-20T23:30:00Z"),
+                          listing(venue="kalshi", event_key="K1", start="2026-12-21T01:00:00Z")])
+    assert len(fixtures) == 1 and set(fixtures[0]["listings"]) == {"polymarket", "kalshi"}
+    fixtures, _ = merged([listing(venue="kalshi", event_key="K1", start="2026-12-21T01:00:00Z"),
+                          listing(start="2026-12-20T23:30:00Z")])
+    assert len(fixtures) == 1
+
+
+def test_a_match_relisted_under_a_new_event_is_the_same_fixture():
+    (old,), _ = merged([listing()])
+    (new,), _ = merged([listing(event_key="e2", start="2026-12-17T16:00:00Z")], {old["id"]: old})
+    assert new["id"] == old["id"] and new["listings"]["polymarket"]["event_key"] == "e2"
 
 
 def test_a_venue_missing_from_one_cycle_keeps_its_listing():
@@ -351,6 +380,17 @@ def test_wta_season_ids_are_the_archive_numbers():
                      "Ann One", "Bea Two", 26.01, 19.0]])
     out = data.merge_season("wta", Directory(base), frame)
     assert (out.a, out.b) == ([201], [999]) and [p.key for p in out.new_players] == [999]
+
+
+def test_a_wta_season_id_that_names_someone_else_is_not_trusted():
+    base = [Player(201, "wta", "Ann One", date(2000, 1, 1).toordinal(), MON - 400),
+            Player(202, "wta", "Val Other", date(1999, 1, 1).toordinal(), MON - 400)]
+    frame = season([[20260105, "t1", "201", "202", "R32", "6-4 6-4", "Hard", 3, 90, "Doha", "250",
+                     "One Ann", "Mary Stone", 26.01, 21.0]])
+    out = data.merge_season("wta", Directory(base), frame)
+    assert (out.a, out.b) == ([201], ["tml:202"])                  # word order is fine; a different name is not
+    assert [p.name for p in out.new_players] == ["Mary Stone"]
+    assert out.results[frozenset((201, "tml:202"))][0]["tournament"] == "Doha"
 
 
 def test_a_probable_name_variant_of_an_archive_player_is_flagged_not_trusted():

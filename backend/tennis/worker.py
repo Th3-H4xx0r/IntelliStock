@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from tennis import forward
+from tennis import forward, names
 from tennis.providers import ProviderError
 
 TOURS = ("atp", "wta")
@@ -74,6 +74,7 @@ def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool) -> Counter:
 
     approved = {(a["provider"], a["tour"], a["key"]): a.get("player") for a in repo.aliases("approved")}
     known, data_state = _Known(repo), {}
+    events = {(venue, entry["event_key"]): f for f in tracked for venue, entry in f.get("listings", {}).items()}
     for tour in TOURS:
         history = histories.get(tour)
         data_state[tour] = "missing" if history is None else history.fingerprint
@@ -84,7 +85,8 @@ def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool) -> Counter:
             listings += attempt(f"{venue}:{tour}", lambda: read(tour, now, keys)) or []
         if history is None:
             continue
-        fixtures, held = forward.merge(listings, history.directory, history.table, known, approved)
+        fixtures, held = forward.merge(listings, history.directory, history.table, known, approved,
+                                       {k: f for k, f in events.items() if f["tour"] == tour})
         for item in held:
             if repo.alias(item["provider"], item["tour"], item["key"]) is None:
                 repo.save_alias(item)
@@ -114,9 +116,10 @@ def cycle(repo, feeds, histories, now: str, forecasts_enabled: bool) -> Counter:
 
     for fixture in repo.open_fixtures():
         if fixture["scheduled_start"] < _shift(now, days=-EXPIRE_DAYS):
-            repo.upsert_fixture({**fixture, "status": "expired"}, now)
+            repo.upsert_fixture({**fixture, "status": "expired", "settled": True}, now)
     repo.set_health({"last_cycle": now, "forecasts_enabled": bool(forecasts_enabled),
-                     "providers": providers, "data": data_state, "summary": dict(done)})
+                     "providers": providers, "data": data_state, "summary": dict(done),
+                     "refresh_errors": sorted(getattr(feeds, "refresh_errors", {}))})
     return done
 
 
@@ -134,9 +137,45 @@ def _forecast(repo, history, tour, approved, now, done) -> None:
         repo.observations("espn"), history.directory, tour, approved)
     clock, model = forward.Clock(history), repo.champion()
     for fixture, cohort in sorted(due, key=lambda d: d[0]["anchor_day"]):
+        if _already_forecast(repo, fixture):
+            continue
         doc = forward.forecast(fixture, cohort, clock, history, model, now)
         if repo.insert_forecast(doc):
             done["forecasts" if doc["status"] == "issued" else "skips"] += 1
+
+
+def _pair(fixture_key: str) -> list:
+    return fixture_key.split("|")[1:3]
+
+
+def _already_forecast(repo, fixture) -> bool:
+    """True when this pair already has a forecast for a start within SAME_MATCH under another key."""
+    start, hours = fixture["scheduled_start"], forward.SAME_MATCH / 3600
+    near = repo.forecasts_between(_shift(start, hours=-hours), _shift(start, hours=hours))
+    return any(d.get("status") == "issued" and d.get("tour") == fixture["tour"]
+               and d["fixture_key"] != fixture["id"] and _pair(d["fixture_key"]) == _pair(fixture["id"])
+               for d in near)
+
+
+def _record_for(history, fixture, now):
+    """The one match record that is this fixture's result, or None.
+
+    Only after the scheduled start, only from the same tournament, and only when
+    it is the single such record dated from two weeks before the scheduled day
+    (a record may carry its tournament's first Monday) to three days after.
+    """
+    if now <= fixture["scheduled_start"]:
+        return None
+    day = forward._t(fixture["scheduled_start"]).date().toordinal()
+
+    def event(raw):
+        found = history.table.resolve(fixture["tour"], raw)
+        return found.name if found else names.competition(raw)[0]
+
+    mine = event(fixture.get("tournament"))
+    records = [r for r in history.results.get(frozenset((fixture["a"], fixture["b"])), ())
+               if day - 14 <= r["day"] <= day + 3 and r.get("tournament") and event(r["tournament"]) == mine]
+    return records[0] if len(records) == 1 else None
 
 
 def _grade(repo, history, tour, now, done) -> None:
@@ -148,12 +187,10 @@ def _grade(repo, history, tour, now, done) -> None:
         outcome = repo.latest_outcome(key)
         if not (outcome and outcome.get("final")):
             fixture = repo.fixture(key)
-            anchor = fixture["anchor_day"]
-            records = [r for r in history.results.get(frozenset((fixture["a"], fixture["b"])), ())
-                       if anchor - 14 <= r["day"] <= anchor]
-            if len(records) == 1:                 # two meetings in the window cannot be told apart
-                repo.add_outcome(key, {**forward.outcome_from_record(records[0], fixture), "at": now})
-                repo.upsert_fixture({**fixture, "status": "closed"}, now)
+            record = _record_for(history, fixture, now) if fixture else None
+            if record is not None:
+                repo.add_outcome(key, {**forward.outcome_from_record(record, fixture), "at": now})
+                repo.upsert_fixture({**fixture, "status": "closed", "settled": True}, now)
                 outcome = repo.latest_outcome(key)
         latest = repo.latest_grade(doc["id"])
         if outcome and (latest is None or latest.get("outcome_revision") != outcome["revision"]):
@@ -175,17 +212,34 @@ class LiveFeeds:
     def __init__(self):
         from tennis.providers import espn, kalshi, polymarket
         self._espn, self._kalshi, self._pm = espn, kalshi, polymarket
-        self._milestones = (None, None)
+        self._milestones, self.refresh_errors = (None, None), {}
         self.venues = {"polymarket": self._polymarket, "kalshi": self._kalshi_read}
 
     def rankings(self, tour):
+        if tour == TOURS[0]:
+            self.refresh_errors = {}                     # first read of a cycle
         return self._espn.fetch(tour)
+
+    def _each(self, refresh, keys) -> list:
+        """Refresh tracked keys; one dead key costs only itself, and is reported in health."""
+        if not keys:
+            return []
+        try:
+            return refresh(keys)
+        except ProviderError:
+            found = []
+            for key in keys:
+                try:
+                    found += refresh([key])
+                except ProviderError as exc:
+                    self.refresh_errors[key] = str(exc)[:200]
+            return found
 
     def _polymarket(self, tour, now, tracked):
         found = self._pm.fetch(tour, now)
         have = {l.event_key for l in found}
         missing = [k for k in tracked if k not in have]
-        return found + (self._pm.refresh(missing, tour, now) if missing else [])
+        return found + self._each(lambda keys: self._pm.refresh(keys, tour, now), missing)
 
     def _kalshi_read(self, tour, now, tracked):
         if self._milestones[0] != now:
@@ -194,7 +248,7 @@ class LiveFeeds:
         found = self._kalshi.fetch(tour, now, milestones)
         have = {l.event_key for l in found}
         missing = [k for k in tracked if k not in have]
-        return found + (self._kalshi.refresh(missing, tour, now, milestones) if missing else [])
+        return found + self._each(lambda keys: self._kalshi.refresh(keys, tour, now, milestones), missing)
 
 
 def load_histories(raw_dir, tml_dir) -> dict:
