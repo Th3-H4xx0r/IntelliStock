@@ -90,3 +90,35 @@ def test_the_packaged_manifest_is_the_benchmarks():
     from pathlib import Path
     research = Path(__file__).resolve().parents[2] / "research" / "tennis-2026-12-17-benchmark" / "inputs.sha256"
     assert archive.MANIFEST.read_text() == research.read_text()
+
+
+def test_download_fetches_every_file_the_manifest_checks(tmp_path, monkeypatch):
+    # verify() reads the manifest, so download() must fetch exactly those files
+    import requests
+
+    wanted = sorted(line.split()[1].split("/")[-1]
+                    for line in archive.MANIFEST.read_text().splitlines() if line.strip())
+    body = b"x"
+    blob = hashlib.sha1(b"blob 1\0" + body).hexdigest()
+
+    class Reply:
+        content = body
+
+        def __init__(self, payload=None):
+            self.payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.payload
+
+    def get(url, timeout):
+        if "git/trees" in url:
+            tree = [{"path": f"{n[:3]}/{n}", "sha": blob} for n in wanted]
+            return Reply({"sha": archive.REVISION, "truncated": False, "tree": tree})
+        return Reply()
+
+    monkeypatch.setattr(requests, "get", get)
+    archive.download(tmp_path)
+    assert sorted(f.name for f in tmp_path.iterdir()) == wanted
