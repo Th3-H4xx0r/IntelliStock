@@ -140,13 +140,13 @@ class Repository:
         pointer = self.s.get("TennisRuns", CHAMPION_ID)
         return self.model(pointer["model_id"]) if pointer else None
 
-    def set_champion(self, model_id: str, now: str) -> None:
+    def set_champion(self, model_id: str, now: str, note: str | None = None) -> None:
         if self.model(model_id) is None:
             raise ValueError(f"no such model: {model_id}")
         old = self.s.get("TennisRuns", CHAMPION_ID) or {}
         past = old.get("history", []) + ([{"model_id": old["model_id"], "until": now}] if old else [])
         self.s.insert("TennisRuns", {"id": CHAMPION_ID, "model_id": model_id, "since": now,
-                                     "history": past}, conflict="replace")
+                                     "note": note, "history": past}, conflict="replace")
 
     # worker lease and health --------------------------------------------------
     def acquire_lease(self, owner: str, now: float, ttl: float) -> bool:
