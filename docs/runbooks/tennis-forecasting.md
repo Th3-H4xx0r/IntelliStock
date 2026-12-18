@@ -69,5 +69,13 @@ of the pull request plus `docker compose rm -sf tennis-worker`.
   failing provider is reported in health and the others carry on.
 - Kalshi data is stored for the account holder's own research, per their
   developer agreement; do not republish it.
-- Two meetings of one pair in the same fortnight cannot be told apart in the
-  match record, so such forecasts keep their provisional (venue) grade.
+- A match record confirms a grade only after the scheduled start, only from the
+  same tournament, and only when it is the single such record dated from 14
+  days before the scheduled day to 3 days after. Two meetings in one
+  tournament (round robin then final) keep their provisional (venue) grade.
+- A fixture closed by the record, or expired, is never reopened by a venue.
+- A name shared by two archive records resolves only when both carry the same
+  birth date; otherwise it is quarantined for an alias.
+- A WTA season-file id is trusted only when the archive's name for it matches.
+- A tracked market that can no longer be read is listed under
+  `refresh_errors` in health; the rest of that venue's read is kept.
