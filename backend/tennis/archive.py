@@ -115,11 +115,12 @@ def download(raw_dir) -> None:
     if tree["sha"] != REVISION or tree["truncated"]:
         raise ValueError("unexpected archive tree")
     blobs = {f["path"]: f["sha"] for f in tree["tree"]}
+    # The manifest is what verify() checks, so fetch exactly its files.
     names = []
-    for tour, aux in AUX.items():
-        names += [f"{tour}/{tour}_rankings_{d}.csv" for d in ("90s", "00s", "10s", "20s")]
-        names += [f"{tour}/{tour}_players.csv"]
-        names += [f"{tour}/{tour}_matches_{tag}{y}.csv" for y in range(1991, 2026) for tag in ("", aux)]
+    for line in MANIFEST.read_text().splitlines():
+        if line.strip():
+            name = Path(line.split()[1]).name
+            names.append(f"{name.split('_')[0]}/{name}")
     for name in names:
         file = raw_dir / Path(name).name
         for attempt in range(5):
