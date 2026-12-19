@@ -126,3 +126,32 @@ def test_the_book_table_is_made_before_it_is_read(store):
     client.get("/tennis/instances")
     client.get("/tennis/instances")
     assert made == ["TennisTrades"]
+
+
+def test_the_news_settings_round_trip_on_create_and_edit(api):
+    client, store = api
+    made = client.post("/tennis/instances", json={"name": "News", "preset": "news-check",
+                                                  "config": {"news_model": "Haiku 4.5 Low", "news_max_shift": 0.05}})
+    assert made.status_code == 200
+    config = store.get("Instances", "t1")["tennis_config"]
+    assert (config["news_mode"], config["news_model"], config["news_max_shift"]) == ("adjust", "Haiku 4.5 Low", 0.05)
+    assert client.patch("/tennis/instances/t1", json={"config": {"news_model": "openai/gpt-5.4-nano"}}).status_code == 200
+    shown = client.get("/tennis/instances").json()["instances"][0]["config"]
+    assert (shown["news_mode"], shown["news_model"], shown["news_max_shift"]) == ("adjust", "openai/gpt-5.4-nano", 0.05)
+    client.patch("/tennis/instances/t1", json={"config": {"news_mode": "off"}})
+    assert store.get("Instances", "t1")["tennis_config"]["news_mode"] == "off"
+    defaults = client.get("/tennis/strategies").json()["defaults"]
+    assert (defaults["news_mode"], defaults["news_model"], defaults["news_max_shift"]) == ("off", "", 0.08)
+
+
+def test_trades_carry_what_the_news_check_read(api):
+    client, store = api
+    client.post("/tennis/instances", json={"name": "A", "preset": "news-check"})
+    news = {"assessment": {"a": {"concern": "major", "kind": "injury", "evidence": "Able withdraws"},
+                           "b": {"concern": "none", "kind": "", "evidence": ""},
+                           "summary": "Able withdrew last week.", "model": "openai/gpt-5.4-nano"},
+            "shift": -0.08, "headlines": {"a": [{"title": "Able withdraws", "source": "X", "published": "2026-12-19"}],
+                                          "b": []}}
+    store.insert("TennisTrades", {"id": "trade:t1:f1", "instance_id": "t1", "action": "skip", "status": "skipped",
+                                  "reason": "no_edge", "decided_at": NOW, "news": news})
+    assert client.get("/tennis/instances/t1/trades").json()["trades"][0]["news"] == news

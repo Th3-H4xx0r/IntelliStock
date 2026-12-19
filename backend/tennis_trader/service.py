@@ -11,6 +11,11 @@ book may have no one to trade with.
 It never talks to the real exchange: the client is built for the demo host or
 not at all.
 
+With news_mode "adjust", a decision that is a bet or a near miss ("no_edge") is
+made again after an LLM reads both players' recent headlines (news.py); what it
+read and how far it moved the model is kept on the row under "news". A news or
+LLM failure is recorded there and the decision stands as if there were no check.
+
 An order is marked "sending" before it goes out, so a crash mid-send is found on
 the next pass and looked up on the demo exchange by its client id. A settled bet
 is settled again when a venue's provisional result is corrected; the match
@@ -18,6 +23,7 @@ record always wins over a venue.
 """
 from __future__ import annotations
 
+import functools
 import time
 import uuid
 from collections import Counter
@@ -25,6 +31,7 @@ from datetime import datetime, timedelta
 
 from kalshi.fees import fee_cents_for_order
 from tennis_trader import book
+from tennis_trader import news as news_check
 
 DEMO_HOST = "https://external-api.demo.kalshi.co"
 LOOK_AHEAD_HOURS = 8        # quotes are kept from seven hours before the start
@@ -35,6 +42,7 @@ LOOKUP_PAGES = 20            # pages of the account's orders searched for one lo
 REVIEW_DAYS = 45             # a result can be corrected while the forecaster still grades it
 CORRECTIONS_KEPT = 10
 WAIT = {"no_quote", "stale_quote", "no_kalshi_market"}     # may still turn into a bet before the start
+HEADLINES_KEPT = 3           # per player, on the row
 FMT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -165,7 +173,29 @@ def _reconcile(client, trade: dict):
     return {"status": found.get("status") or "resting", "order_id": found.get("order_id")}
 
 
-def _decide_new(repo, client, now: str, instance: dict, done: Counter) -> None:
+def _news_for(forecast: dict, config: dict, fetch, ask) -> dict:
+    """What the news says about one match, for its row: the reading, the shift and a few headlines. Never raises."""
+    try:
+        found = {side: fetch(name) if name else [] for side, name in
+                 (("a", forecast.get("a_name")), ("b", forecast.get("b_name")))}
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    try:
+        reading = news_check.assess(forecast.get("a_name") or "", forecast.get("b_name") or "", found["a"], found["b"],
+                                    model=config.get("news_model", ""), ask=ask)
+        out = {"assessment": reading, "shift": news_check.shift(reading, config.get("news_max_shift", 0.0)),
+               "headlines": {side: [{k: h.get(k) for k in ("title", "source", "published")}
+                                    for h in found[side][:HEADLINES_KEPT] if isinstance(h, dict)] for side in found}}
+    except Exception as exc:                                  # assess never raises; this is belt and braces
+        return {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    if reading.get("error"):
+        out["error"] = reading["error"]
+    return out
+
+
+def _decide_new(repo, client, now: str, instance: dict, done: Counter, fetch=None, ask=None) -> None:
+    fetch = fetch or news_check.fetch
+    ask = ask or functools.partial(news_check.llm, instance_id=instance["id"])
     for forecast in repo.forecasts_between(_shift(now, -LOOK_BACK_HOURS), _shift(now, LOOK_AHEAD_HOURS)):
         if forecast.get("run_type") != "forward" or forecast.get("status") != "issued":
             continue
@@ -176,11 +206,20 @@ def _decide_new(repo, client, now: str, instance: dict, done: Counter) -> None:
         if fixture is None:
             continue
         money = book.summary(repo.trades(instance["id"]), start_cents(instance))
-        decision = book.decide(forecast=forecast, fixture=fixture, quote=_kalshi_quote(repo, fixture["id"]),
-                               bankroll_cents=money["equity_cents"], cash_cents=money["cash_cents"],
-                               now=now, rules=instance["config"])
+        quote = _kalshi_quote(repo, fixture["id"])
+
+        def decide(news_shift=0.0):
+            return book.decide(forecast=forecast, fixture=fixture, quote=quote, bankroll_cents=money["equity_cents"],
+                               cash_cents=money["cash_cents"], now=now, rules=instance["config"], news_shift=news_shift)
+
+        decision, news = decide(), None
         if decision["action"] == "skip" and decision["reason"] in WAIT:
             continue
+        if instance["config"].get("news_mode") == "adjust" and \
+                (decision["action"] == "buy" or decision["reason"] == "no_edge"):
+            news = _news_for(forecast, instance["config"], fetch, ask)       # once: the row below is never decided again
+            if news.get("shift"):
+                decision = decide(news["shift"])
         if decision["action"] == "skip" and decision["reason"] == "started":
             decision = {"action": "skip", "reason": "no_price"}       # it started with no usable Kalshi price
         doc = {"id": trade_id, "instance_id": instance["id"], "forecast_id": forecast["id"], "fixture_key": fixture["id"],
@@ -188,6 +227,8 @@ def _decide_new(repo, client, now: str, instance: dict, done: Counter) -> None:
                "tournament": fixture.get("tournament"), "scheduled_start": fixture["scheduled_start"],
                "decided_at": now, "p_a": forecast["p_a"], **decision,
                "status": "open" if decision["action"] == "buy" else "skipped"}
+        if news is not None:
+            doc["news"] = news
         if decision["action"] == "buy":
             doc["demo"] = {"status": UNSENT}
         if not repo.insert_trade(doc):                         # another trader got there first
@@ -306,10 +347,13 @@ def _correct_settled(repo, now: str, instance: dict, done: Counter) -> None:
         done["corrected"] += 1
 
 
-def cycle(repo, client, now: str, instance: dict) -> dict:
-    """One pass for one instance: {"id": ..., "config": a normalized strategy}."""
+def cycle(repo, client, now: str, instance: dict, *, fetch=None, ask=None) -> dict:
+    """One pass for one instance: {"id": ..., "config": a normalized strategy}.
+
+    fetch and ask stand in for news.fetch and the LLM (news.llm), for tests.
+    """
     done = Counter(bets=0, skips=0, settled=0)
-    _decide_new(repo, client, now, instance, done)
+    _decide_new(repo, client, now, instance, done, fetch, ask)
     _settle_open(repo, client, now, instance, done)
     _correct_settled(repo, now, instance, done)
     return dict(done)

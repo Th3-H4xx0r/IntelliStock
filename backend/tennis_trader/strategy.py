@@ -7,6 +7,7 @@ from __future__ import annotations
 
 TOURS = ("atp", "wta")
 SIDES = ("any", "favorite", "underdog")
+NEWS_MODES = ("off", "adjust")
 
 DEFAULTS = {
     "bankroll_dollars": 1000.0,   # paper money the instance starts with
@@ -19,6 +20,9 @@ DEFAULTS = {
     "min_confidence": 0.5,        # how sure the model must be of its pick
     "market_weight": 0.0,         # share of the market's own price mixed into the model before the edge
     "max_edge": 1.0,              # stand aside when the model alone is further than this from the price
+    "news_mode": "off",           # "adjust": an LLM reads both players' recent news and moves the model's probability
+    "news_model": "",             # a saved model (Settings > Models) by name, id or model id; blank: the server's default
+    "news_max_shift": 0.08,       # the most the news can move the model's probability
     "tours": ["atp", "wta"],
 }
 
@@ -44,6 +48,9 @@ PRESETS = [
     {"id": "market-blend-edge-cap", "name": "Half market, with edge cap",
      "about": "Both cautions together: average with Kalshi's price, and skip gaps over 15 points.",
      "config": {"market_weight": 0.5, "max_edge": 0.15}},
+    {"id": "news-check", "name": "News check",
+     "about": "The default, plus a news check: an LLM reads each player's headlines from the last week and lowers the chances of a player who is injured, ill or worn out.",
+     "config": {"news_mode": "adjust"}},
     {"id": "half-kelly", "name": "Aggressive, half Kelly",
      "about": "The same 4-point bar with twice the stake: half Kelly, 10% at most.",
      "config": {"kelly_fraction": 0.5, "max_stake_frac": 0.10}},
@@ -78,5 +85,8 @@ def normalize(raw) -> dict:
         "min_confidence": _number(raw, "min_confidence", 0.5, 1.0),
         "market_weight": _number(raw, "market_weight", 0.0, 0.9),
         "max_edge": _number(raw, "max_edge", 0.01, 1.0),
+        "news_mode": raw.get("news_mode") if raw.get("news_mode") in NEWS_MODES else "off",
+        "news_model": raw["news_model"].strip()[:200] if isinstance(raw.get("news_model"), str) else "",
+        "news_max_shift": _number(raw, "news_max_shift", 0.0, 0.2),
         "tours": tours or list(TOURS),
     }

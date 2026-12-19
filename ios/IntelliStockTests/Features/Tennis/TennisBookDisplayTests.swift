@@ -335,6 +335,29 @@ struct TennisBookDisplayTests {
         #expect(all.map(\.tone) == [.gain, .loss, .flat])
     }
 
+    @Test func theNewsCheckReadsAsOneLine() {
+        let news: JSON = [
+            "assessment": [
+                "a": ["concern": "major", "kind": "injury", "evidence": "Able retires hurt"],
+                "b": ["concern": "none", "kind": "", "evidence": ""],
+                "summary": "Able retired hurt last week.", "model": "openai/gpt-5.4-nano",
+            ],
+            "shift": -0.08, "headlines": ["a": [], "b": []],
+        ]
+        // Backing Baker (side b): a move of -8 points for Able is +8 for Baker.
+        #expect(TennisBetDisplay(trade(["news": news])).news == "News: Able retired hurt last week. Model moved +8 pts for Bob Baker")
+        #expect(TennisBetDisplay(trade(["news": news, "side": "a"])).news
+            == "News: Able retired hurt last week. Model moved \(minus)8 pts for Alan Able")
+        #expect(TennisBetDisplay(trade([:])).news == nil)
+        let failed = trade(["action": "skip", "status": "skipped", "reason": "no_edge",
+                            "news": ["error": "RuntimeError: 401 unauthorized"]])
+        #expect(TennisSkipDisplay(failed).news == "News check failed: RuntimeError: 401 unauthorized")
+        let quiet = trade(["action": "skip", "status": "skipped", "news": ["assessment": ["summary": ""], "shift": 0]])
+        #expect(TennisSkipDisplay(quiet).news == nil)
+        #expect(TennisSkipDisplay(trade(["action": "skip", "news": ["assessment": ["summary": "Nothing new."], "shift": 0]])).news
+            == "News: Nothing new.")
+    }
+
     @Test func aSkipInPlainWords() throws {
         let skip = TennisSkipDisplay(try TennisTradingFixtures.skipValue())
         #expect(skip == TennisSkipDisplay(

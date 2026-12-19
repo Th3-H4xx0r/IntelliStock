@@ -65,6 +65,7 @@ const groups = computed(() => [
                 <dd class="mt-0.5 text-slate-200">{{ b.stake }} <span class="text-xs text-slate-500">+ {{ b.fee }} fee</span></dd></div>
               <div><dt class="text-xs text-slate-500">To win</dt><dd class="mt-0.5 text-slate-200">{{ b.toWin }}</dd></div>
             </dl>
+            <p v-if="b.news" class="mt-3 text-xs text-slate-400">{{ b.news }}</p>
           </li>
         </ul>
       </div>
@@ -83,6 +84,7 @@ const groups = computed(() => [
               <span class="min-w-0">
                 <span class="block text-sm text-slate-300 truncate">{{ p.title }}</span>
                 <span class="block text-xs text-slate-500 mt-0.5 truncate">{{ p.reason }}</span>
+                <span v-if="p.news" class="block text-xs text-slate-500 mt-0.5 truncate" :title="p.news">{{ p.news }}</span>
               </span>
               <span class="hidden md:block min-w-0 text-xs text-slate-500 tabular-nums">
                 <span class="block truncate">{{ p.where }}</span><span class="block mt-0.5">{{ p.start }}</span>

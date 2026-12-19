@@ -4,6 +4,7 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1] / "tennis_trader"
 ALLOWED_TRADING = {"kalshi.client", "kalshi.fees"}
+NEWS_FEED = {"news.py": {"requests"}}      # the news check's one HTTP client, pinned to Google News below
 FORBIDDEN = ("kalshi", "broker", "broker_adapters", "broker_session", "live_orders", "live_pending_orders",
              "instance", "server", "priceBroker", "simulated_execution", "portfolio_emulator", "requests", "httpx")
 
@@ -21,11 +22,23 @@ def imports(source: str) -> set:
 def test_the_trader_imports_only_the_kalshi_client_and_fee_table():
     bad = {}
     for path in sorted(PACKAGE.rglob("*.py")):
-        hits = sorted(name for name in imports(path.read_text()) if name not in ALLOWED_TRADING
+        allowed = ALLOWED_TRADING | NEWS_FEED.get(path.name, set())
+        hits = sorted(name for name in imports(path.read_text()) if name not in allowed
                       and any(name == f or name.startswith(f + ".") for f in FORBIDDEN))
         if hits:
             bad[path.name] = hits
     assert not bad, bad
+
+
+def test_the_news_check_reads_google_news_and_nothing_else():
+    import pytest
+    from tennis_trader import news
+    assert news.SEARCH.startswith("https://news.google.com/rss/search?")
+    assert news.search_url("Alan Able").startswith(news.SEARCH)
+    for url in ("https://api.elections.kalshi.com/trade-api/v2/portfolio/orders", "https://news.google.com.evil.example/rss",
+                "http://news.google.com/rss/search?q=x"):
+        with pytest.raises(ValueError):
+            news.http_get(url)                       # refused before any request is made
 
 
 def test_every_client_is_built_for_the_demo_exchange():

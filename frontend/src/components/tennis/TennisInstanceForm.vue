@@ -73,6 +73,14 @@ function submit() {
             <span class="text-slate-500">to</span>
             <input v-model="form.rules.maxPrice" type="number" min="1" max="99" class="ui-input" aria-label="Highest price">
           </div></div>
+        <label class="block"><span class="ui-field-label">News check</span>
+          <select v-model="form.rules.newsMode" class="ui-input">
+            <option value="off">Off</option><option value="adjust">Adjust for news</option>
+          </select>
+          <span class="ui-help block">An LLM reads each player's headlines from the last week before a bet</span></label>
+        <label class="block"><span class="ui-field-label">News model</span>
+          <input v-model="form.rules.newsModel" class="ui-input" placeholder="openai/gpt-5.4-nano" spellcheck="false" autocomplete="off">
+          <span class="ui-help block">A saved model's name, id or model id. Blank uses the server default</span></label>
         <div class="flex items-center gap-5 text-sm text-slate-300 sm:col-span-2">
           <label class="inline-flex items-center gap-2"><input v-model="form.rules.atp" type="checkbox"> ATP</label>
           <label class="inline-flex items-center gap-2"><input v-model="form.rules.wta" type="checkbox"> WTA</label>

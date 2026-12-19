@@ -94,6 +94,21 @@ const other = (t) => (t.side === 'b' ? t.a_name : t.b_name) || 'Player'
 const whereOf = (t) => [(t.tour || '').toUpperCase(), t.tournament].filter(Boolean).join(' · ')
 const capital = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s)
 
+/**
+ * The news check's one line for a bet or a pass: what it read and how far it moved the model for the
+ * player backed, or why it failed. Empty when there was no check or nothing to say.
+ */
+export function newsLine(trade) {
+  const news = trade?.news
+  if (!news) return ''
+  const summary = String(news.assessment?.summary || '').trim()
+  if (!summary) return news.error ? `News check failed: ${news.error}` : ''
+  const shift = num(news.shift) || 0
+  if (!shift) return `News: ${summary}`
+  const points = Math.round((trade.side === 'b' ? -shift : shift) * 1000) / 10
+  return `News: ${summary} Model moved ${points > 0 ? '+' : '−'}${Math.abs(points)} pts for ${backed(trade)}`
+}
+
 /** One bet, as its card shows it: the price paid and now, model against market, edge and P/L. */
 export function betView(trade, now = new Date().toISOString(), timeZone) {
   const contracts = num(trade.contracts) || 0
@@ -136,6 +151,7 @@ export function betView(trade, now = new Date().toISOString(), timeZone) {
     outcome,
     demo: trade.demo ? { label: demoLabel(trade), tone: 'neutral' } : null,
     demoError: trade.demo?.error || '',
+    news: newsLine(trade),
     open: !settled && !voided,
     startAt: trade.scheduled_start || '',
     settledAt: trade.settled_at || trade.decided_at || '',
@@ -156,6 +172,7 @@ export function passView(trade, timeZone) {
     backing: price == null ? backed(trade) : `${backed(trade)} at ${cents(price)}`,
     edge: edgeChip(trade.edge),
     edgeTone: EDGE_TONES[edgeChip(trade.edge).tone],
+    news: newsLine(trade),
   }
 }
 
@@ -254,6 +271,7 @@ export function configToForm(c) {
     maxStake: round(c.max_stake_frac * 100, 2), minPrice: c.min_price_cents, maxPrice: c.max_price_cents,
     side: c.side, minConfidence: round(c.min_confidence * 100, 2),
     atp: c.tours.includes('atp'), wta: c.tours.includes('wta'),
+    newsMode: c.news_mode === 'adjust' ? 'adjust' : 'off', newsModel: c.news_model || '',
   }
 }
 
@@ -264,6 +282,7 @@ export function formToConfig(f) {
     min_price_cents: Number(f.minPrice), max_price_cents: Number(f.maxPrice), side: f.side,
     min_confidence: round(Number(f.minConfidence) / 100, 6),
     tours: [f.atp && 'atp', f.wta && 'wta'].filter(Boolean),
+    news_mode: f.newsMode === 'adjust' ? 'adjust' : 'off', news_model: String(f.newsModel || '').trim(),
   }
 }
 

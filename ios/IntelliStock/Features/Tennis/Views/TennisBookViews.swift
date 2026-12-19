@@ -302,6 +302,12 @@ struct TennisBetRow: View {
                 TennisFigure(label: "To win", value: bet.toWin)
                 TennisFigure(label: bet.valueLabel, value: bet.value)
             }
+            if let news = bet.news {
+                Text(news)
+                    .font(DS.Font.caption)
+                    .foregroundStyle(DS.Text.label)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
@@ -332,6 +338,12 @@ struct TennisSkipRow: View {
                 .font(DS.Font.caption)
                 .foregroundStyle(DS.Text.label)
                 .fixedSize(horizontal: false, vertical: true)
+            if let news = skip.news {
+                Text(news)
+                    .font(DS.Font.caption)
+                    .foregroundStyle(DS.Text.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Text([skip.place, skip.wouldBack].compactMap { $0 }.joined(separator: " · "))
                 .font(DS.Font.caption)
                 .foregroundStyle(DS.Text.muted)

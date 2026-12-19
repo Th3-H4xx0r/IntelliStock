@@ -54,6 +54,17 @@ nonisolated enum TennisTradingFormat {
     }
 
     /// Why a match was skipped, as a sentence: `The price was too close to the model`.
+    /// The news check's one line: what it read and how far it moved the model
+    /// for the player backed, or why it failed. Nil when there is nothing to say.
+    static func newsLine(_ news: TennisNewsCheck?, backed: String, backsA: Bool) -> String? {
+        guard let news else { return nil }
+        guard !news.summary.isEmpty else { return news.error.map { "News check failed: \($0)" } }
+        let points = ((backsA ? news.shift : -news.shift) * 1000).rounded() / 10
+        guard points != 0 else { return "News: \(news.summary)" }
+        let sign = points > 0 ? "+" : minus
+        return "News: \(news.summary) Model moved \(sign)\(numberText(abs(points))) pts for \(backed)"
+    }
+
     static func skipSentence(_ reason: String?) -> String {
         guard let reason, !reason.isEmpty else { return "No reason given" }
         let words = skipReason(reason)

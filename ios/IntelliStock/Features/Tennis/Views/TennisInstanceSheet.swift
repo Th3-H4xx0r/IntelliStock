@@ -10,7 +10,8 @@ struct TennisInstanceSheetRequest: Identifiable {
 
 /// The create / edit tennis instance sheet, shaped like the web's modal:
 /// name, strategy (its about line under it), starting paper money, an
-/// optional Kalshi demo account, then the settings the preset filled.
+/// optional Kalshi demo account, then the settings the preset filled and
+/// the news check.
 struct TennisInstanceSheet: View {
     let onSaved: (String) -> Void
 
@@ -83,6 +84,18 @@ struct TennisInstanceSheet: View {
                         Text(side.label).tag(side)
                     }
                 }
+            }
+            FormField("News check", help: "An LLM reads each player's headlines from the last week before a bet") {
+                FormSelect("News check", display: model.form.newsMode.label, selection: $m.form.newsMode) {
+                    ForEach(TennisNewsMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+            }
+            FormField("News model", help: "A saved model's name, id or model id. Blank uses the server default") {
+                FormTextField("openai/gpt-5.4-nano", text: $m.form.newsModel)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
             }
             if !model.error.isEmpty {
                 FormMessage(model.error, tone: .error)

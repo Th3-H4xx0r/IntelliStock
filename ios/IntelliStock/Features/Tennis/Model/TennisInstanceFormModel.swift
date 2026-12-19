@@ -2,8 +2,9 @@ import Foundation
 import Observation
 
 /// The create and edit form's fields. The four settings it shows are typed
-/// as points and percent; every other setting (price range, confidence,
-/// tours) comes from the preset or the instance and goes back unchanged.
+/// as points and percent, beside the news check and its model; every other
+/// setting (price range, confidence, tours) comes from the preset or the
+/// instance and goes back unchanged.
 nonisolated struct TennisInstanceForm: Equatable, Sendable {
     var name: String
     /// Nil: a custom strategy (an instance saved without a preset).
@@ -19,6 +20,9 @@ nonisolated struct TennisInstanceForm: Equatable, Sendable {
     /// Percent of the money on one match.
     var maxStake: String
     var side: TennisBetSide
+    var newsMode: TennisNewsMode
+    /// A saved model's name, id or model id; blank for the server's default.
+    var newsModel: String
     /// The settings the form does not show.
     private(set) var base: TennisStrategyConfig
 
@@ -39,6 +43,8 @@ nonisolated struct TennisInstanceForm: Equatable, Sendable {
         kelly = ""
         maxStake = ""
         side = .any
+        newsMode = .off
+        newsModel = ""
         base = config
         fill(config)
     }
@@ -53,6 +59,8 @@ nonisolated struct TennisInstanceForm: Equatable, Sendable {
         kelly = ""
         maxStake = ""
         side = .any
+        newsMode = .off
+        newsModel = ""
         base = instance.config
         fill(instance.config)
     }
@@ -63,6 +71,8 @@ nonisolated struct TennisInstanceForm: Equatable, Sendable {
         kelly = TennisTradingFormat.percentText(config.kellyFraction)
         maxStake = TennisTradingFormat.percentText(config.maxStakeFrac)
         side = config.side
+        newsMode = config.newsMode
+        newsModel = config.newsModel
     }
 
     /// Choosing a preset fills every setting from it and keeps the money.
@@ -96,6 +106,8 @@ nonisolated struct TennisInstanceForm: Equatable, Sendable {
         config.kellyFraction = Self.fraction(kellyPct)
         config.maxStakeFrac = Self.fraction(stakePct)
         config.side = side
+        config.newsMode = newsMode
+        config.newsModel = newsModel.trimmingCharacters(in: .whitespacesAndNewlines)
         return TennisInstanceDraft(
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             preset: presetId,

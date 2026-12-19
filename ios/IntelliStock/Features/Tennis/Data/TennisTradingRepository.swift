@@ -21,6 +21,18 @@ nonisolated enum TennisBetSide: String, CaseIterable, Hashable, Sendable {
     }
 }
 
+/// Whether an instance reads the players' news before it bets.
+nonisolated enum TennisNewsMode: String, CaseIterable, Hashable, Sendable {
+    case off, adjust
+
+    var label: String {
+        switch self {
+        case .off: "Off"
+        case .adjust: "Adjust for news"
+        }
+    }
+}
+
 /// One strategy's settings (the instance's `tennis_config`). The server
 /// clamps every value; the app sends them all back as it read them, apart
 /// from the ones the form edits.
@@ -38,6 +50,10 @@ nonisolated struct TennisStrategyConfig: Hashable, Sendable {
     /// How sure the model must be of its pick.
     var minConfidence: Double
     var tours: [String]
+    /// `adjust`: an LLM reads both players' recent headlines and moves the model.
+    var newsMode: TennisNewsMode
+    /// A saved model's name, id or model id; empty for the server's default.
+    var newsModel: String
 
     /// The server's `DEFAULTS`, for an answer that leaves a key out.
     static let serverDefaults = TennisStrategyConfig(
@@ -47,7 +63,8 @@ nonisolated struct TennisStrategyConfig: Hashable, Sendable {
 
     init(
         bankrollDollars: Double, minEdge: Double, kellyFraction: Double, maxStakeFrac: Double,
-        minPriceCents: Int, maxPriceCents: Int, side: TennisBetSide, minConfidence: Double, tours: [String]
+        minPriceCents: Int, maxPriceCents: Int, side: TennisBetSide, minConfidence: Double, tours: [String],
+        newsMode: TennisNewsMode = .off, newsModel: String = ""
     ) {
         self.bankrollDollars = bankrollDollars
         self.minEdge = minEdge
@@ -58,6 +75,8 @@ nonisolated struct TennisStrategyConfig: Hashable, Sendable {
         self.side = side
         self.minConfidence = minConfidence
         self.tours = tours
+        self.newsMode = newsMode
+        self.newsModel = newsModel
     }
 
     /// `j`'s keys over `base`: a preset's partial settings over the
@@ -74,7 +93,9 @@ nonisolated struct TennisStrategyConfig: Hashable, Sendable {
             side: j["side"].isNull ? base.side : (j["side"].string.flatMap(TennisBetSide.init(rawValue:)) ?? .any),
             minConfidence: j["min_confidence"].double ?? base.minConfidence,
             // The server reads an empty list as both tours.
-            tours: tours.isEmpty ? base.tours : tours
+            tours: tours.isEmpty ? base.tours : tours,
+            newsMode: j["news_mode"].string.flatMap(TennisNewsMode.init(rawValue:)) ?? base.newsMode,
+            newsModel: j["news_model"].string ?? base.newsModel
         )
     }
 
@@ -89,6 +110,8 @@ nonisolated struct TennisStrategyConfig: Hashable, Sendable {
             ("side", .string(side.rawValue)),
             ("min_confidence", .double(minConfidence)),
             ("tours", .array(tours.map(JSON.string))),
+            ("news_mode", .string(newsMode.rawValue)),
+            ("news_model", .string(newsModel)),
         ]))
     }
 }
@@ -244,6 +267,23 @@ nonisolated struct TennisDemoOrder: Hashable, Sendable {
     var error: String? = nil
 }
 
+/// What the news check read before a decision (`news` on the row).
+nonisolated struct TennisNewsCheck: Hashable, Sendable {
+    /// The model's one sentence; empty when neither player had a concern.
+    let summary: String
+    /// How far it moved the model's probability of player A.
+    let shift: Double
+    /// Why the check failed; the decision then stood without news.
+    let error: String?
+
+    init?(json j: JSON) {
+        guard j.isObject else { return nil }
+        summary = j["assessment"]["summary"].stringOr("").trimmingCharacters(in: .whitespacesAndNewlines)
+        shift = j["shift"].double.flatMap { $0.isFinite ? $0 : nil } ?? 0
+        error = j["error"].string.flatMap { $0.isEmpty ? nil : $0 }
+    }
+}
+
 /// One decision: a paper bet (`action` `buy`) or a skip, with why.
 nonisolated struct TennisTrade: Hashable, Sendable, Identifiable {
     let id: String
@@ -286,6 +326,8 @@ nonisolated struct TennisTrade: Hashable, Sendable, Identifiable {
     let unrealizedCents: Int?
     /// The profit if the backed player wins, after the fee.
     let toWinCents: Int?
+    /// The news check, when the instance runs one.
+    let news: TennisNewsCheck?
 
     var isBuy: Bool { action == "buy" }
 
@@ -325,6 +367,7 @@ nonisolated struct TennisTrade: Hashable, Sendable, Identifiable {
         valueCents = tennisCents(j["value_cents"])
         unrealizedCents = tennisCents(j["unrealized_cents"])
         toWinCents = tennisCents(j["to_win_cents"])
+        news = TennisNewsCheck(json: j["news"])
     }
 }
 

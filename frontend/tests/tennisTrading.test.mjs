@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   SKIP_LABELS, betFixtures, betView, bookView, cents, configToForm, demoAccounts, demoView, dollars, equityHistory,
-  formToConfig, instanceRow, matchChip, passView, priceChange, summaryTiles,
+  formToConfig, instanceRow, matchChip, newsLine, passView, priceChange, summaryTiles,
 } from '../src/utils/tennisTrading.js'
 
 const NOW = '2026-12-18T07:00:00Z'
@@ -275,10 +275,11 @@ test('demoView reads the linked Kalshi demo account, in either response shape', 
 
 test('the form and the stored settings convert both ways', () => {
   const config = { bankroll_dollars: 1000, min_edge: 0.04, kelly_fraction: 0.25, max_stake_frac: 0.05,
-    min_price_cents: 1, max_price_cents: 99, side: 'any', min_confidence: 0.5, tours: ['atp', 'wta'] }
+    min_price_cents: 1, max_price_cents: 99, side: 'any', min_confidence: 0.5, tours: ['atp', 'wta'],
+    news_mode: 'adjust', news_model: 'Haiku 4.5 Low' }
   const form = configToForm(config)
   assert.deepEqual(form, { bankroll: 1000, minEdge: 4, kelly: 25, maxStake: 5, minPrice: 1, maxPrice: 99,
-    side: 'any', minConfidence: 50, atp: true, wta: true })
+    side: 'any', minConfidence: 50, atp: true, wta: true, newsMode: 'adjust', newsModel: 'Haiku 4.5 Low' })
   assert.deepEqual(formToConfig(form), config)
   assert.deepEqual(formToConfig({ ...form, wta: false, minEdge: '6.5' }).tours, ['atp'])
   assert.equal(formToConfig({ ...form, minEdge: '6.5' }).min_edge, 0.065)
@@ -292,4 +293,37 @@ test('only Kalshi demo accounts can be linked', () => {
     { id: 'd', brokerage_type: 'kalshi', environment: 'demo', name: 'Other demo' },
   ]
   assert.deepEqual(demoAccounts(accounts), [{ id: 'a', name: 'Tennis demo' }, { id: 'd', name: 'Other demo' }])
+})
+
+
+test('the news check is off with the server default model when the stored settings predate it', () => {
+  const form = configToForm({ bankroll_dollars: 1000, min_edge: 0.04, kelly_fraction: 0.25, max_stake_frac: 0.05,
+    min_price_cents: 1, max_price_cents: 99, side: 'any', min_confidence: 0.5, tours: ['atp'] })
+  assert.equal(form.newsMode, 'off')
+  assert.equal(form.newsModel, '')
+  const sent = formToConfig({ ...form, newsMode: 'adjust', newsModel: '  openai/gpt-5.4-nano ' })
+  assert.equal(sent.news_mode, 'adjust')
+  assert.equal(sent.news_model, 'openai/gpt-5.4-nano')
+})
+
+const NEWS = {
+  assessment: { a: { concern: 'none', kind: '', evidence: '' }, b: { concern: 'major', kind: 'injury', evidence: 'x' },
+    summary: 'Pigato retired hurt in her last match.', model: 'openai/gpt-5.4-nano' },
+  shift: 0.08, headlines: { a: [], b: [] },
+}
+
+test('newsLine says what the news check read, and how far it moved the model for the player backed', () => {
+  assert.equal(newsLine({ ...BET, news: NEWS }), 'News: Pigato retired hurt in her last match. Model moved +8 pts for Greet Minnen')
+  assert.equal(newsLine({ ...BET, side: 'b', news: NEWS }), 'News: Pigato retired hurt in her last match. Model moved −8 pts for Lisa Pigato')
+  assert.equal(newsLine({ ...BET, news: { ...NEWS, shift: 0 } }), 'News: Pigato retired hurt in her last match.')
+  assert.equal(newsLine({ ...BET, news: { error: 'RuntimeError: 401 unauthorized' } }), 'News check failed: RuntimeError: 401 unauthorized')
+  assert.equal(newsLine({ ...BET, news: { ...NEWS, assessment: { ...NEWS.assessment, summary: '' }, shift: 0 } }), '')
+  assert.equal(newsLine(BET), '')
+})
+
+test('a bet card and a passed-on row both carry the news line', () => {
+  assert.equal(betView({ ...BET, news: NEWS }, NOW).news, 'News: Pigato retired hurt in her last match. Model moved +8 pts for Greet Minnen')
+  assert.equal(betView(BET, NOW).news, '')
+  assert.equal(passView({ ...SKIP, news: { error: 'TimeoutError: read timed out' } }).news, 'News check failed: TimeoutError: read timed out')
+  assert.equal(passView(SKIP).news, '')
 })
