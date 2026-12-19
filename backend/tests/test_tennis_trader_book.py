@@ -238,3 +238,54 @@ def test_the_cautious_strategies_each_change_one_thing_from_the_default():
     assert by_id["market-blend"] == {"market_weight": 0.5}
     assert by_id["edge-cap"] == {"max_edge": 0.15}
     assert by_id["market-blend-edge-cap"] == {"market_weight": 0.5, "max_edge": 0.15}
+
+
+# news ----------------------------------------------------------------------------------------------
+def test_a_news_shift_moves_the_models_probability_before_the_edge():
+    d = decide(news_shift=-0.08)                       # 0.70 -> 0.62: edge 0.62-0.60-0.0168 = 0.0032
+    assert (d["action"], d["reason"]) == ("skip", "no_edge") and d["edge"] == pytest.approx(0.0032)
+    d = decide(forecast=forecast(p_a=0.62), news_shift=0.08)
+    # 0.62 -> 0.70 bets as an unshifted 0.70 would; the bet records the model's own p and the shifted one
+    assert (d["action"], d["contracts"]) == ("buy", 83) and d["edge"] == pytest.approx(0.0832)
+    assert d["p"] == pytest.approx(0.62) and d["p_news"] == pytest.approx(0.70)
+
+
+def test_a_news_shift_can_move_the_bet_to_the_other_player():
+    d = decide(forecast=forecast(p_a=0.45), news_shift=-0.15)      # Baker 0.55 -> 0.70 at 42c
+    assert (d["action"], d["side"], d["price_cents"]) == ("buy", "b", 42)
+    assert d["p"] == pytest.approx(0.55) and d["p_news"] == pytest.approx(0.70)
+    assert d["edge"] == pytest.approx(0.70 - 0.42 - 0.07 * 0.42 * 0.58)
+
+
+def test_a_news_shift_comes_before_the_market_blend_and_the_edge_cap():
+    d = decide(forecast=forecast(p_a=0.72), news_shift=0.08, rules={"market_weight": 0.5})
+    assert d["edge"] == pytest.approx(0.0782) and d["p"] == pytest.approx(0.72)    # as a model at 0.80
+    d = decide(news_shift=0.2, rules={"max_edge": 0.15})                          # 0.90 is 28 points away
+    assert (d["reason"], d["why"]) == ("outside_strategy", "edge")
+
+
+def test_a_shifted_probability_stays_between_one_and_ninety_nine_percent():
+    assert decide(forecast=forecast(p_a=0.95), news_shift=0.2)["p_news"] == pytest.approx(0.99)
+    d = decide(forecast=forecast(p_a=0.05), quote=quote(bid=0.50, ask=0.52), news_shift=-0.2)
+    assert (d["side"], d["p_news"]) == ("b", pytest.approx(0.99))
+
+
+def test_without_news_the_rule_is_exactly_as_before():
+    assert decide(news_shift=0.0) == decide() and "p_news" not in decide()
+    d = decide(forecast=forecast(p_a=0.995))                       # never clamped without news
+    assert d["p"] == 0.995 and d["edge"] == pytest.approx(0.995 - 0.60 - 0.0168)
+
+
+def test_the_news_settings_are_off_by_default_and_clamped():
+    rules = strategy.normalize({})
+    assert (rules["news_mode"], rules["news_model"], rules["news_max_shift"]) == ("off", "", 0.08)
+    odd = strategy.normalize({"news_mode": "panic", "news_model": 7, "news_max_shift": 3})
+    assert (odd["news_mode"], odd["news_model"], odd["news_max_shift"]) == ("off", "", 0.2)
+    set_ = strategy.normalize({"news_mode": "adjust", "news_model": "  openai/gpt-5.4-nano ", "news_max_shift": -1})
+    assert (set_["news_mode"], set_["news_model"], set_["news_max_shift"]) == ("adjust", "openai/gpt-5.4-nano", 0.0)
+
+
+def test_the_news_check_strategy_changes_one_thing_from_the_default():
+    preset = next(p for p in strategy.PRESETS if p["id"] == "news-check")
+    assert preset["name"] == "News check" and preset["config"] == {"news_mode": "adjust"}
+    assert preset["about"].endswith(".") and preset["about"].count(". ") == 0      # one plain sentence

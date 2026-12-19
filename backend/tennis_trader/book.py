@@ -6,6 +6,7 @@ the book means something even when the demo exchange has no one to trade with.
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 from kalshi.fees import DEFAULT_FEE_RATE, fee_as_prob, fee_cents_for_order
@@ -23,8 +24,12 @@ def _skip(reason: str, **extra) -> dict:
 
 
 def decide(*, forecast: dict, fixture: dict, quote, bankroll_cents: int, now: str, rules: dict,
-           cash_cents: int | None = None, fee_rate: float = DEFAULT_FEE_RATE) -> dict:
-    """What to do about one forecast under one strategy: a buy, or a skip with its reason."""
+           cash_cents: int | None = None, fee_rate: float = DEFAULT_FEE_RATE, news_shift: float = 0.0) -> dict:
+    """What to do about one forecast under one strategy: a buy, or a skip with its reason.
+
+    news_shift moves the model's probability of player A (kept within 1% to 99%) before the market
+    blend and the edge. A bet records the model's own "p", and "p_news" when the news moved it.
+    """
     if forecast.get("status") != "issued" or forecast.get("p_a") is None:
         return _skip("no_forecast")
     if _seconds(fixture["scheduled_start"], now) <= 0 or fixture.get("state", "open") != "open" \
@@ -45,22 +50,27 @@ def decide(*, forecast: dict, fixture: dict, quote, bankroll_cents: int, now: st
     # Only the first market's book is captured, so both players are bought on it: its own player with
     # Yes, the other with No. Kalshi keeps one Yes book, where No at c cents is selling Yes at 100 - c.
     seen = listing["contracts"][0]
-    sides = {"a": (forecast["p_a"], quote["ask_a"], listing["a_index"] == 0),
-             "b": (1.0 - forecast["p_a"], 1.0 - quote["bid_a"], listing["a_index"] == 1)}
+    shift = float(news_shift or 0.0)
+    shift = shift if math.isfinite(shift) else 0.0
+    used_a = min(0.99, max(0.01, forecast["p_a"] + shift)) if shift else forecast["p_a"]     # no news: untouched
+    sides = {"a": (forecast["p_a"], used_a, quote["ask_a"], listing["a_index"] == 0),
+             "b": (1.0 - forecast["p_a"], 1.0 - used_a, 1.0 - quote["bid_a"], listing["a_index"] == 1)}
     weight = rules.get("market_weight", 0.0)
     mid_a = (quote["bid_a"] + quote["ask_a"]) / 2.0
     market = {"a": mid_a, "b": 1.0 - mid_a}
     best = None
-    for side, (p, price, yes) in sides.items():
+    for side, (p, used, price, yes) in sides.items():
         cents = int(round(price * 100))
         if not 1 <= cents <= 99:
             continue
         cost = cents / 100.0 + fee_as_prob(cents, fee_rate)
-        edge = (1.0 - weight) * p + weight * market[side] - cost
+        edge = (1.0 - weight) * used + weight * market[side] - cost
         if best is None or edge > best["edge"]:
-            best = {"side": side, "p": p, "price_cents": cents, "ticker": seen, "edge": edge, "model_edge": p - cost,
+            best = {"side": side, "p": p, "price_cents": cents, "ticker": seen, "edge": edge, "model_edge": used - cost,
                     "order_action": "buy" if yes else "sell",
                     "order_limit_cents": cents if yes else 100 - cents}
+            if shift:
+                best["p_news"] = used
     if best is None:
         return _skip("no_quote")
     shown = {k: best[k] for k in ("edge", "side", "price_cents")}

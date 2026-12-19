@@ -454,3 +454,128 @@ def test_a_funding_failure_still_lets_the_order_be_tried(repo):
     demo._request = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("503"))
     service.cycle(repo, demo, T_BET, inst())
     assert len(demo.orders) == 1
+
+
+# the news check ------------------------------------------------------------------------------------
+from tennis_trader import news as news_check   # noqa: E402
+
+CALM = {"concern": "none", "kind": "", "evidence": ""}
+HEADLINES = {
+    "Alan Able": [{"title": f"Able story {n}", "source": "Desk", "published": "2026-12-19", "url": f"https://n/{n}"}
+                  for n in range(5)],
+    "Bob Baker": [{"title": "Baker pulls out of Doha with a back injury", "source": "Tennis World",
+                   "published": "2026-12-18", "url": "https://n/b"}],
+}
+
+
+def reading(a="none", b="none", summary=""):
+    side = lambda c: {"concern": c, "kind": "" if c == "none" else "injury", "evidence": ""}   # noqa: E731
+    return {"a": side(a), "b": side(b), "summary": summary}
+
+
+class News:
+    """A fake fetch and ask: who was looked up, which model was asked, and one reply."""
+
+    def __init__(self, reply=None, fail=None, found=None):
+        self.reply, self.fail = reading() if reply is None else reply, fail
+        self.found = HEADLINES if found is None else found
+        self.fetched, self.asked = [], []
+
+    def fetch(self, name, **kw):
+        self.fetched.append(name)
+        if self.fail:
+            raise self.fail
+        return self.found.get(name, [])
+
+    def ask(self, prompt, *, system, model):
+        self.asked.append(model)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+def run(repo, n, rules=None, demo=None, at=T_BET):
+    return service.cycle(repo, demo or Demo(), at, inst(**{"news_mode": "adjust", **(rules or {})}),
+                         fetch=n.fetch, ask=n.ask)
+
+
+def test_with_the_news_check_off_nothing_is_fetched_or_asked(repo):
+    n = News(reply=reading(a="major"))
+    service.cycle(repo, Demo(), T_BET, inst(), fetch=n.fetch, ask=n.ask)
+    assert (n.fetched, n.asked) == ([], []) and "news" not in repo.trade(TID)
+    assert repo.trade(TID)["action"] == "buy"
+
+
+def test_news_against_the_backed_player_turns_a_bet_into_a_pass(repo):
+    n, demo = News(reply=reading(a="major", summary="Able is carrying a wrist injury.")), Demo()
+    assert run(repo, n, demo=demo)["skips"] == 1
+    trade = repo.trade(TID)
+    assert (trade["action"], trade["reason"], demo.orders) == ("skip", "no_edge", [])     # 0.70 - 0.08 = 0.62
+    assert n.fetched == ["Alan Able", "Bob Baker"] and n.asked == [news_check.DEFAULT_MODEL]
+    assert trade["news"] == {
+        "assessment": {**reading(a="major", summary="Able is carrying a wrist injury."), "model": news_check.DEFAULT_MODEL},
+        "shift": pytest.approx(-0.08),
+        "headlines": {"a": [{"title": f"Able story {k}", "source": "Desk", "published": "2026-12-19"} for k in range(3)],
+                      "b": [{"title": "Baker pulls out of Doha with a back injury", "source": "Tennis World",
+                             "published": "2026-12-18"}]}}
+
+
+def test_news_against_the_opponent_turns_a_near_miss_into_a_bet(repo, store):
+    store.replace("TennisForecasts", FID, {**repo.forecast(FID), "p_a": 0.62})       # 3.3 points short alone
+    n, demo = News(reply=reading(b="major", summary="Baker withdrew from Doha.")), Demo()
+    assert run(repo, n, demo=demo)["bets"] == 1
+    trade = repo.trade(TID)
+    assert (trade["action"], trade["side"], trade["contracts"]) == ("buy", "a", 83)
+    assert trade["p"] == pytest.approx(0.62) and trade["p_news"] == pytest.approx(0.70)
+    assert trade["news"]["shift"] == pytest.approx(0.08) and len(demo.orders) == 1
+
+
+def test_the_largest_move_is_the_instances_own(repo, store):
+    store.replace("TennisForecasts", FID, {**repo.forecast(FID), "p_a": 0.62})
+    n = News(reply=reading(b="minor"))
+    run(repo, n, rules={"news_max_shift": 0.2, "news_model": "Haiku 4.5 Low"})
+    trade = repo.trade(TID)
+    assert trade["news"]["shift"] == pytest.approx(0.1) and trade["p_news"] == pytest.approx(0.72)
+    assert n.asked == ["Haiku 4.5 Low"] and trade["news"]["assessment"]["model"] == "Haiku 4.5 Low"
+
+
+def test_a_failed_fetch_never_stops_the_cycle(repo):
+    n, demo = News(fail=RuntimeError("Google said no")), Demo()
+    assert run(repo, n, demo=demo)["bets"] == 1                       # as if there were no news check
+    trade = repo.trade(TID)
+    assert trade["news"] == {"error": "RuntimeError: Google said no"} and "p_news" not in trade
+    assert n.asked == [] and len(demo.orders) == 1
+
+
+def test_a_failed_llm_call_bets_without_news(repo):
+    n = News(reply=RuntimeError("401 unauthorized"))
+    assert run(repo, n)["bets"] == 1
+    trade = repo.trade(TID)
+    assert trade["news"]["error"] == "RuntimeError: 401 unauthorized" and trade["news"]["shift"] == 0.0
+    assert trade["news"]["assessment"]["a"] == CALM and "p_news" not in trade
+
+
+def test_no_headlines_for_either_player_asks_nothing(repo):
+    n = News(reply=reading(a="major"), found={})
+    run(repo, n)
+    trade = repo.trade(TID)
+    assert n.asked == [] and trade["action"] == "buy" and trade["news"]["shift"] == 0.0
+    assert trade["news"]["headlines"] == {"a": [], "b": []} and "error" not in trade["news"]
+
+
+def test_a_match_is_read_once_per_instance(repo):
+    n = News(reply=reading(a="minor"))
+    run(repo, n)
+    run(repo, n, at=T_LATER)
+    service.cycle(repo, Demo(), T_LATER, inst("inst-2", news_mode="adjust"), fetch=n.fetch, ask=n.ask)
+    assert len(n.asked) == 2 and len(n.fetched) == 4                  # one reading each for two instances
+
+
+def test_only_a_bet_or_a_near_miss_is_checked(repo, store):
+    n = News(reply=reading(b="major"))
+    run(repo, n, rules={"tours": ["wta"]})                            # outside the strategy: no news needed
+    assert repo.trade(TID)["reason"] == "outside_strategy" and n.fetched == []
+    for q in repo.quotes(KEY):
+        store.delete("TennisQuotes", q["id"])
+    service.cycle(repo, Demo(), T_BET, inst("inst-2", news_mode="adjust"), fetch=n.fetch, ask=n.ask)
+    assert n.fetched == []                                            # waiting for a price

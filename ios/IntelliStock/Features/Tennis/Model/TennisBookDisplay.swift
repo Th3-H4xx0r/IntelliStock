@@ -238,6 +238,8 @@ nonisolated struct TennisBetDisplay: Equatable, Sendable, Identifiable {
     let value: String
     /// What the demo exchange did with the mirrored order.
     let demo: String?
+    /// The news check's one line, when there is one.
+    var news: String? = nil
 }
 
 extension TennisBetDisplay {
@@ -292,7 +294,8 @@ extension TennisBetDisplay {
             toWin: TennisTradingFormat.dollars(toWin),
             valueLabel: result == nil ? "Value now" : "Paid out",
             value: TennisTradingFormat.dollars(valueCents),
-            demo: TennisTradingFormat.demoLabel(t.demo, contracts: t.contracts)
+            demo: TennisTradingFormat.demoLabel(t.demo, contracts: t.contracts),
+            news: TennisTradingFormat.newsLine(t.news, backed: backsA ? a : b, backsA: backsA)
         )
     }
 }
@@ -308,6 +311,8 @@ nonisolated struct TennisSkipDisplay: Equatable, Sendable, Identifiable {
     /// `Would have backed Shuai Zhang at 91¢`, when the skip names a side and price.
     let wouldBack: String?
     let edge: TennisSigned
+    /// The news check's one line, when there is one.
+    var news: String? = nil
 }
 
 extension TennisSkipDisplay {
@@ -325,7 +330,8 @@ extension TennisSkipDisplay {
             place: tennisPlace(t.tournament, t.scheduledStart),
             reason: TennisTradingFormat.skipSentence(t.reason),
             wouldBack: player.flatMap { p in t.priceCents.map { "Would have backed \(p) at \(TennisTradingFormat.cents(Double($0)))" } },
-            edge: .pct(t.edge)
+            edge: .pct(t.edge),
+            news: TennisTradingFormat.newsLine(t.news, backed: player ?? a, backsA: t.side != "b")
         )
     }
 }

@@ -63,10 +63,45 @@ struct TennisInstanceFormTests {
             "config": [
                 "bankroll_dollars": 1000.0, "min_edge": 0.065, "kelly_fraction": 0.125, "max_stake_frac": 0.025,
                 "min_price_cents": 1, "max_price_cents": 99, "side": "underdog", "min_confidence": 0.5,
-                "tours": ["atp", "wta"],
+                "tours": ["atp", "wta"], "news_mode": "off", "news_model": "",
             ],
             "brokerage_id": .null,
         ])
+    }
+
+    @Test func theNewsCheckAndItsModelGoInTheBody() throws {
+        var form = TennisInstanceForm(new: try strategies())
+        #expect(form.newsMode == .off)
+        #expect(form.newsModel == "")
+        form.name = "News"
+        form.newsMode = .adjust
+        form.newsModel = "  Haiku 4.5 Low "
+        let config = try #require(form.draft()).json["config"]
+        #expect(config["news_mode"] == "adjust")
+        #expect(config["news_model"] == "Haiku 4.5 Low")
+        #expect(TennisNewsMode.allCases.map(\.label) == ["Off", "Adjust for news"])
+    }
+
+    @Test func aPresetOrAnInstanceSetsTheNewsCheck() throws {
+        let s = TennisStrategies(json: try JSON(data: Data(#"""
+        {"presets": [{"id": "news-check", "name": "News check", "about": "Reads the news.",
+                      "config": {"news_mode": "adjust"}}],
+         "defaults": {"bankroll_dollars": 1000.0, "min_edge": 0.04, "kelly_fraction": 0.25, "max_stake_frac": 0.05,
+                      "min_price_cents": 1, "max_price_cents": 99, "side": "any", "min_confidence": 0.5,
+                      "tours": ["atp", "wta"], "news_mode": "off", "news_model": ""}}
+        """#.utf8)))
+        #expect(TennisInstanceForm(new: s).newsMode == .adjust)
+        let instance = TennisTradingInstance(json: try JSON(data: Data(#"""
+        {"id": "t3", "name": "News", "preset": "news-check",
+         "config": {"bankroll_dollars": 1000.0, "min_edge": 0.04, "kelly_fraction": 0.25, "max_stake_frac": 0.05,
+                    "min_price_cents": 1, "max_price_cents": 99, "side": "any", "min_confidence": 0.5,
+                    "tours": ["atp", "wta"], "news_mode": "adjust", "news_model": "openai/gpt-5.4-nano"}}
+        """#.utf8)))
+        let editing = TennisInstanceForm(editing: instance)
+        #expect(editing.newsMode == .adjust)
+        #expect(editing.newsModel == "openai/gpt-5.4-nano")
+        // An instance saved before the news check reads as off.
+        #expect(TennisInstanceForm(editing: try TennisTradingFixtures.instancesValue()[0]).newsMode == .off)
     }
 
     @Test func aDemoAccountIsSentByIdAndCustomSendsNoPreset() throws {
