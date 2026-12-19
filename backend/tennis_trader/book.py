@@ -47,14 +47,18 @@ def decide(*, forecast: dict, fixture: dict, quote, bankroll_cents: int, now: st
     seen = listing["contracts"][0]
     sides = {"a": (forecast["p_a"], quote["ask_a"], listing["a_index"] == 0),
              "b": (1.0 - forecast["p_a"], 1.0 - quote["bid_a"], listing["a_index"] == 1)}
+    weight = rules.get("market_weight", 0.0)
+    mid_a = (quote["bid_a"] + quote["ask_a"]) / 2.0
+    market = {"a": mid_a, "b": 1.0 - mid_a}
     best = None
     for side, (p, price, yes) in sides.items():
         cents = int(round(price * 100))
         if not 1 <= cents <= 99:
             continue
-        edge = p - cents / 100.0 - fee_as_prob(cents, fee_rate)
+        cost = cents / 100.0 + fee_as_prob(cents, fee_rate)
+        edge = (1.0 - weight) * p + weight * market[side] - cost
         if best is None or edge > best["edge"]:
-            best = {"side": side, "p": p, "price_cents": cents, "ticker": seen, "edge": edge,
+            best = {"side": side, "p": p, "price_cents": cents, "ticker": seen, "edge": edge, "model_edge": p - cost,
                     "order_action": "buy" if yes else "sell",
                     "order_limit_cents": cents if yes else 100 - cents}
     if best is None:
@@ -64,6 +68,9 @@ def decide(*, forecast: dict, fixture: dict, quote, bankroll_cents: int, now: st
         return _skip("outside_strategy", why="side", **shown)
     if not rules["min_price_cents"] <= best["price_cents"] <= rules["max_price_cents"]:
         return _skip("outside_strategy", why="price", **shown)
+    model_edge = best.pop("model_edge")
+    if model_edge > rules.get("max_edge", 1.0):
+        return _skip("outside_strategy", why="edge", **{**shown, "edge": model_edge})
     if best["edge"] < rules["min_edge"]:
         return _skip("no_edge", edge=best["edge"], side=best["side"], price_cents=best["price_cents"])
 

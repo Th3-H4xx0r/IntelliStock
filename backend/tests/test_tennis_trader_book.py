@@ -200,3 +200,41 @@ def test_a_long_curve_is_thinned_but_keeps_its_ends():
                     for m in range(60) for s in range(0, 60, 2)]}
     points = book.curve([BET], quotes, 100_000, "2026-12-18T13:00:00Z", limit=100)
     assert len(points) <= 100 and points[0]["t"] == BET["decided_at"] and points[-1]["t"] == "2026-12-18T13:00:00Z"
+
+
+# trusting the market -------------------------------------------------------------------------------
+def test_a_market_blend_pulls_the_model_toward_the_price_before_it_measures_the_edge():
+    # mid 0.59; half model, half market: 0.70 -> 0.645, edge 0.645-0.60-0.0168 = 0.0282, under the 4-point bar
+    assert decide(rules={"market_weight": 0.5})["reason"] == "no_edge"
+    d = decide(forecast=forecast(p_a=0.80), rules={"market_weight": 0.5})
+    # 0.80 -> 0.695, edge 0.0782; the bet still records what the model itself said
+    assert d["action"] == "buy" and d["edge"] == pytest.approx(0.0782) and d["p"] == pytest.approx(0.80)
+    assert d["contracts"] == 81                         # a quarter of 0.0782/0.40 = 4.89% of $1,000 at 60c
+
+
+def test_a_market_blend_works_for_the_other_player_too():
+    d = decide(forecast=forecast(p_a=0.10), quote=quote(bid=0.38, ask=0.40), rules={"market_weight": 0.5})
+    # Baker: model 0.90, market mid 0.61 -> 0.755; price 62c, fee 0.0165; edge 0.1185
+    assert (d["side"], d["price_cents"]) == ("b", 62) and d["edge"] == pytest.approx(0.755 - 0.62 - 0.016492)
+
+
+def test_an_edge_cap_stands_aside_when_the_model_is_far_from_the_price():
+    d = decide(forecast=forecast(p_a=0.90), rules={"max_edge": 0.15})          # 28 points apart
+    assert (d["action"], d["reason"], d["why"]) == ("skip", "outside_strategy", "edge")
+    assert d["edge"] == pytest.approx(0.2832)
+    assert decide(rules={"max_edge": 0.15})["action"] == "buy"                 # 8 points: fine
+
+
+def test_the_new_settings_are_off_by_default_and_clamped():
+    rules = strategy.normalize({})
+    assert (rules["market_weight"], rules["max_edge"]) == (0.0, 1.0)
+    assert decide() == decide(rules={"market_weight": 0.0, "max_edge": 1.0})
+    odd = strategy.normalize({"market_weight": 5, "max_edge": -1})
+    assert (odd["market_weight"], odd["max_edge"]) == (0.9, 0.01)
+
+
+def test_the_cautious_strategies_each_change_one_thing_from_the_default():
+    by_id = {p["id"]: p["config"] for p in strategy.PRESETS}
+    assert by_id["market-blend"] == {"market_weight": 0.5}
+    assert by_id["edge-cap"] == {"max_edge": 0.15}
+    assert by_id["market-blend-edge-cap"] == {"market_weight": 0.5, "max_edge": 0.15}

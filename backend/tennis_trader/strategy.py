@@ -17,6 +17,8 @@ DEFAULTS = {
     "max_price_cents": 99,
     "side": "any",                # any, or only the model's favourite / underdog
     "min_confidence": 0.5,        # how sure the model must be of its pick
+    "market_weight": 0.0,         # share of the market's own price mixed into the model before the edge
+    "max_edge": 1.0,              # stand aside when the model alone is further than this from the price
     "tours": ["atp", "wta"],
 }
 
@@ -33,6 +35,15 @@ PRESETS = [
     {"id": "wide-net", "name": "Wide net",
      "about": "A lower bar: bet on a 2-point edge. More bets, thinner margin.",
      "config": {"min_edge": 0.02}},
+    {"id": "market-blend", "name": "Half model, half market",
+     "about": "Average the model with Kalshi's price before measuring the edge, so only large disagreements become bets.",
+     "config": {"market_weight": 0.5}},
+    {"id": "edge-cap", "name": "Edge cap",
+     "about": "The default, but stand aside when the model is more than 15 points from the price: a gap that big is more often a model error.",
+     "config": {"max_edge": 0.15}},
+    {"id": "market-blend-edge-cap", "name": "Half market, with edge cap",
+     "about": "Both cautions together: average with Kalshi's price, and skip gaps over 15 points.",
+     "config": {"market_weight": 0.5, "max_edge": 0.15}},
     {"id": "half-kelly", "name": "Aggressive, half Kelly",
      "about": "The same 4-point bar with twice the stake: half Kelly, 10% at most.",
      "config": {"kelly_fraction": 0.5, "max_stake_frac": 0.10}},
@@ -65,5 +76,7 @@ def normalize(raw) -> dict:
         "max_price_cents": max(low, int(_number(raw, "max_price_cents", 1, 99))),
         "side": raw.get("side") if raw.get("side") in SIDES else "any",
         "min_confidence": _number(raw, "min_confidence", 0.5, 1.0),
+        "market_weight": _number(raw, "market_weight", 0.0, 0.9),
+        "max_edge": _number(raw, "max_edge", 0.01, 1.0),
         "tours": tours or list(TOURS),
     }
