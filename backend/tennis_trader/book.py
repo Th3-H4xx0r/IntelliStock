@@ -39,6 +39,10 @@ def decide(*, forecast: dict, fixture: dict, quote, bankroll_cents: int, now: st
         return _skip("outside_strategy", why="tour")
     if max(forecast["p_a"], 1.0 - forecast["p_a"]) < rules["min_confidence"]:
         return _skip("outside_strategy", why="confidence")
+    if forecast.get("p_elo") is not None and forecast.get("p_rank") is not None:
+        view_gap = abs(forecast["p_elo"] - forecast["p_rank"])
+        if view_gap > rules.get("max_view_gap", 1.0):
+            return _skip("outside_strategy", why="views", view_gap=view_gap)
     listing = (fixture.get("listings") or {}).get("kalshi")
     if not listing or len(listing.get("contracts") or ()) != 2:
         return _skip("no_kalshi_market")
