@@ -20,6 +20,7 @@ DEFAULTS = {
     "min_confidence": 0.5,        # how sure the model must be of its pick
     "market_weight": 0.0,         # share of the market's own price mixed into the model before the edge
     "max_edge": 1.0,              # stand aside when the model alone is further than this from the price
+    "max_view_gap": 1.0,          # stand aside when the model's rating view and ranking view differ by more than this
     "news_mode": "off",           # "adjust": an LLM reads both players' recent news and moves the model's probability
     "news_model": "",             # a saved model (Settings > Models) by name, id or model id; blank: the server's default
     "news_max_shift": 0.08,       # the most the news can move the model's probability
@@ -48,6 +49,9 @@ PRESETS = [
     {"id": "market-blend-edge-cap", "name": "Half market, with edge cap",
      "about": "Both cautions together: average with Kalshi's price, and skip gaps over 15 points.",
      "config": {"market_weight": 0.5, "max_edge": 0.15}},
+    {"id": "view-gap", "name": "Views must agree",
+     "about": "The default, but stand aside when the model's rating view and its ranking view of the match are more than 20 points apart: that usually means a player's match history is thin or out of date.",
+     "config": {"max_view_gap": 0.20}},
     {"id": "news-check", "name": "News check",
      "about": "The default, plus a news check: an LLM reads each player's headlines from the last week and lowers the chances of a player who is injured, ill or worn out.",
      "config": {"news_mode": "adjust"}},
@@ -85,6 +89,7 @@ def normalize(raw) -> dict:
         "min_confidence": _number(raw, "min_confidence", 0.5, 1.0),
         "market_weight": _number(raw, "market_weight", 0.0, 0.9),
         "max_edge": _number(raw, "max_edge", 0.01, 1.0),
+        "max_view_gap": _number(raw, "max_view_gap", 0.01, 1.0),
         "news_mode": raw.get("news_mode") if raw.get("news_mode") in NEWS_MODES else "off",
         "news_model": raw["news_model"].strip()[:200] if isinstance(raw.get("news_model"), str) else "",
         "news_max_shift": _number(raw, "news_max_shift", 0.0, 0.2),

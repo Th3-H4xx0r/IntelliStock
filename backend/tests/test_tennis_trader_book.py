@@ -240,6 +240,23 @@ def test_the_cautious_strategies_each_change_one_thing_from_the_default():
     assert by_id["market-blend-edge-cap"] == {"market_weight": 0.5, "max_edge": 0.15}
 
 
+def test_a_view_gap_cap_stands_aside_when_rating_and_ranking_disagree():
+    split = forecast(p_elo=0.10, p_rank=0.41)                                   # 31 points apart
+    d = decide(forecast=split, rules={"max_view_gap": 0.20})
+    assert (d["action"], d["reason"], d["why"]) == ("skip", "outside_strategy", "views")
+    assert d["view_gap"] == pytest.approx(0.31)
+    assert decide(forecast=forecast(p_elo=0.60, p_rank=0.75), rules={"max_view_gap": 0.20})["action"] == "buy"
+    assert decide(rules={"max_view_gap": 0.20})["action"] == "buy"              # a forecast without the two views
+    assert decide(forecast=split)["action"] == "buy"                            # off by default
+
+
+def test_the_view_gap_cap_is_off_by_default_clamped_and_has_a_preset():
+    assert strategy.normalize({})["max_view_gap"] == 1.0
+    assert strategy.normalize({"max_view_gap": -3})["max_view_gap"] == 0.01
+    by_id = {p["id"]: p["config"] for p in strategy.PRESETS}
+    assert by_id["view-gap"] == {"max_view_gap": 0.20}
+
+
 # news ----------------------------------------------------------------------------------------------
 def test_a_news_shift_moves_the_models_probability_before_the_edge():
     d = decide(news_shift=-0.08)                       # 0.70 -> 0.62: edge 0.62-0.60-0.0168 = 0.0032
